@@ -39,6 +39,7 @@ end
 
 local FILES = {
   { src = "lib/maxim_ui.lua",  dst = "/home/maxim/lib/maxim_ui.lua" },
+  { src = "lib/boot.lua",      dst = "/home/maxim/boot.lua" },
   { src = "digger/config.lua", dst = "/home/maxim/digger/config.lua", keepExisting = true },
   { src = "digger/state.lua",  dst = "/home/maxim/digger/state.lua" },
   { src = "digger/tools.lua",  dst = "/home/maxim/digger/tools.lua" },
@@ -99,8 +100,12 @@ local launcherPath = targetRoot .. "/home/digger.lua"
 writeFile(launcherPath, 'dofile("/home/maxim/digger/main.lua")\n')
 print("[OK  ] Created launcher: /home/digger.lua")
 
--- Create optional /home/.shrc entry reminder
+-- Auto-boot MAXIM-ELECTRONICS BIOS POST on robot startup (/home/.shrc)
+local shrcPath = targetRoot .. "/home/.shrc"
+writeFile(shrcPath, "/home/maxim/boot.lua\n")
+print("[OK  ] Configured auto-boot: /home/.shrc")
+
 print("")
 print("Installation complete!")
-print("On the robot, run:  digger")
-print("For auto-resume after chunk unload, add '/home/digger.lua' to /home/.shrc")
+print("Reboot the robot to enter MAXIM-ELECTRONICS BIOS automatically.")
+print("Press DEL/ESC during the 3s POST screen to enter OpenOS shell.")
