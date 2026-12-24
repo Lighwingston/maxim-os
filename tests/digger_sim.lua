@@ -121,6 +121,17 @@ if P.terrain == "wild" then -- hilly forest floor: moss, trees, slopes up to 5 b
     end
   end
 end
+if P.terrain == "plain" then -- ordinary ground: P.low blocks below the dock, gentle hills of P.hill blocks, a hollow here and there
+  local f3, amp = rnd() * 6, P.hill or 0
+  for x = b.minX - PAD, b.maxX + PAD do
+    for z = b.minZ - PAD, b.maxZ + PAD do
+      local top = -1 - (P.low or 0) - math.floor((math.sin(x * 0.11 + f3) + math.cos(z * 0.13 + f3) + 2) / 4 * (amp + 0.99))
+      if math.abs(x) + math.abs(z) <= 1 then top = -1 end
+      for y = -1, top + 1, -1 do set(x, y, z, false) end
+      for y = top, top - 4, -1 do set(x, y, z, y == top and "grass" or "dirt") end
+    end
+  end
+end
 if P.terrain == "islands" then -- mostly air: scattered mounds of different height on a flat floor P.ground below the dock
   local g = P.ground or 9
   for x = b.minX - PAD, b.maxX + PAD do for z = b.minZ - PAD, b.maxZ + PAD do
@@ -203,12 +214,16 @@ function comp.move(side)
   local dx, dy, dz = offs(side)
   local nx, ny, nz = R.x + dx, R.y + dy, R.z + dz
   local k = get(nx, ny, nz)
+  if P.mob and side == 3 then -- an animal stands in the way for a while
+    S.tries = (S.tries or 0) + 1
+    if S.tries % P.mob < 26 and S.tries > P.mob then tick(1); return nil, "entity" end
+  end
   if not passable(k) then S.blockedMoves = S.blockedMoves + 1; tick(10); return nil, "solid" end
   if dy >= 0 and not (adj(R.x, R.y, R.z) or adj(nx, ny, nz) or near(R.x, R.y, R.z)) then
     S.hoverFail = S.hoverFail + 1; tick(10); return nil, "impossible move"
   end
   R.x, R.y, R.z = nx, ny, nz
-  energy = energy - 15; S.moves = S.moves + 1; tick(10)
+  energy = energy - 15 * (P.cost or 1); S.moves = S.moves + 1; tick(10)
   return true
 end
 function comp.turn(cw) R.d = (R.d + (cw and 1 or 3)) % 4; energy = energy - 2.5; S.turns = S.turns + 1; tick(10); return true end
@@ -347,7 +362,7 @@ local function w2l(wx, wz)
 end
 local geo = {
   scan = function(x, z, y, w, d, h, ign)
-    call(); S.scans = S.scans + 1; energy = energy - 10
+    call(); S.scans = S.scans + 1; energy = energy - 10 * (P.cost or 1)
     y, w, d, h = y or -32, w or 1, d or 1, h or 64
     if w * d * h > 64 then error("volume too large") end
     if math.max(math.abs(x), math.abs(x + w - 1), math.abs(z), math.abs(z + d - 1), math.abs(y), math.abs(y + h - 1)) > 32 then error("location out of bounds") end
@@ -367,7 +382,7 @@ local geo = {
     return out
   end,
   analyze = function(side)
-    call(); energy = energy - 10
+    call(); energy = energy - 10 * (P.cost or 1)
     local dx, dy, dz = offs(side)
     local k = get(R.x + dx, R.y + dy, R.z + dz)
     if not k then return { name = "minecraft:air", hardness = 0 } end

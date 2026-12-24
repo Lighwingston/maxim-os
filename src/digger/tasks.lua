@@ -232,29 +232,31 @@ function M.planPass(task, passIdx, detectedAoe)
   local aoe = M.resolveAoe(task, detectedAoe)
   local step = (task.stepY ~= 1 or aoe == 3) and 3 or 1
   local offset = (passIdx - 1) * step
-  local baseY = math.floor(task.startY or 0)
+  local top = math.floor(task.startY or 0)
+  local shift = step == 3 and task.vertical ~= "up" and task.shift or 0 -- the ground starts this much lower (found by the scanner)
+  local baseY = top - shift
 
   if task.mode == "quarry" then
     if step == 3 then
       local wy = baseY - (offset + 2)
       return {
         walkY = wy, yMin = wy - 1, yMax = wy + 1,
-        taskYMin = -9999, taskYMax = baseY - 1,
+        taskYMin = -9999, taskYMax = top - 1,
         digUp = true, digDown = true, aoe3 = (aoe == 3),
       }
     else
       local wy = baseY - (offset + 1)
       return {
         walkY = wy, yMin = wy, yMax = wy,
-        taskYMin = -9999, taskYMax = baseY - 1,
+        taskYMin = -9999, taskYMax = top - 1,
         digUp = false, digDown = false, aoe3 = false,
       }
     end
   end
 
-  local h = math.max(1, math.floor(task.height or 1))
+  local h = math.max(1, math.floor(task.height or 1) - shift)
   local taskYMin = (task.vertical == "up") and baseY or (baseY - h)
-  local taskYMax = (task.vertical == "up") and (baseY + h - 1) or (baseY - 1)
+  local taskYMax = (task.vertical == "up") and (baseY + h - 1) or (top - 1)
   local use3 = (step == 3 and h >= 3)
   if not use3 then
     if passIdx > h then return nil end

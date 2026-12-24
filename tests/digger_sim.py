@@ -94,6 +94,22 @@ def stress():
     add("islands remote charger", w=60, l=40, depth=24, terrain="islands", mode="room", h=9, energy=20000, nav=True, charger=[-20, 0, 2], seed=9, remote=True, slots=48)
     for i, t in enumerate(["wild", "mods", "normal", "wild"]): add(f"slow swings (water) {t} #{i}", w=14, l=12, depth=26, terrain=t, wetAt=5 + i * 9, seed=600 + i, yaw=i, geo=i < 3, loose=i == 3)
     for i, t in enumerate(["wild", "mods"]): add(f"excavator wears out {t}", w=16, l=16, depth=26, terrain=t, wear=60, seed=610 + i)
+    # ground below the dock: the robot must stand in the middle of the wall; animals in the way; servers with other energy costs
+    for i, (w, l) in enumerate([(14, 12), (24, 9), (50, 14), (9, 45)]):
+        add(f"ground 1 lower {w}x{l}", w=w, l=l, depth=16, terrain="plain", low=1, mode="room", h=7, seed=620 + i, yaw=i, slots=48, centred=True)
+        add(f"ground 2 lower {w}x{l}", w=w, l=l, depth=16, terrain="plain", low=2, mode="room", h=8, seed=630 + i, yaw=i, slots=48, centred=True, origin=("top_left", "bot_right")[i % 2])
+        add(f"hills quarry {w}x{l}", w=w, l=l, depth=16, terrain="plain", low=i % 3, hill=i, seed=640 + i, yaw=i, slots=48, crashAt=(None, 900, 260, 3000)[i])
+        add(f"animals {w}x{l}", w=w, l=l, depth=16, terrain="plain", hill=1, mode="room", h=6, mob=130 + i * 40, seed=650 + i, yaw=i, slots=48)
+        add(f"energy costs x{i % 3 + 1} {w}x{l}", w=w, l=l, depth=16, terrain=("wild", "plain")[i % 2], mode="room", h=6, cost=i % 3 + 1, energy=30000, seed=660 + i, yaw=i, slots=48, nav=True, charger=[-14, 0, 3] if i % 2 else None)
+    for i, lw in enumerate((3, 4, 5, 7)): add(f"ground {lw} lower", w=15, l=20, depth=18, terrain="plain", low=lw, mode=("quarry", "room")[i % 2], h=11, seed=680 + i, yaw=i, slots=48, centred=i % 2 == 1, crashAt=(None, 200, None, 1500)[i])
+    for i, cut in enumerate((None, 60, 200, 311, 420)):
+        add(f"deep pit, charger trip, cut {cut}", w=14, l=9, depth=34, seed=78599, yaw=3, lua="52", energy=30000, nav=False, onBlock=True, charger=[-15, 5, 23], geo=True, slots=16, crashTrip=cut, maxTicks=45000)
+        add(f"deep pit, 45 down {i}", w=9 + i, l=8, depth=45, terrain=("caves", "normal")[i % 2], seed=690 + i, yaw=i % 4, slots=16, energy=30000, crashAt=(9000, 11000, 13000, 15000, 12000)[i])
+    add("small battery, energy x3, far charger", w=44, l=28, depth=16, terrain='wild', ground=7, mode='room', h=3, energy=20000, slots=16, seed=4055, yaw=1, cost=3, nav=True, charger=[-28, 0, -15], maxTicks=250000)
+    add("small battery, energy x3, big area", w=50, l=40, depth=16, terrain="caves", mode="room", h=6, energy=20000, cost=3, seed=699, slots=48, maxTicks=250000)
+    add("stripe over a cave", w=53, l=10, depth=17, terrain="caves", mode="room", h=4, origin="bot_right", seed=65616, yaw=3, slots=48, lua="52")
+    add("stripe over a cave, big", w=42, l=38, depth=26, terrain="caves", mode="room", h=4, origin="center", seed=74869, yaw=1, slots=16)
+    add("room h3 on low ground", w=12, l=12, depth=16, terrain="plain", low=2, mode="room", h=3, seed=670, slots=48)
     add("ravine no geo", w=14, l=14, depth=34, ravine=20, geo=False, loose=True)
     add("wild surface fluxbore", w=12, l=12, depth=20, terrain="wild", tools=["fluxbore"], seed=5)
     add("wild surface no geo", w=12, l=12, depth=20, terrain="wild", geo=False, loose=True)
@@ -129,6 +145,7 @@ def problems(o, r):
     if o.get("trash", True) and r.get("chestJunk", 0) > 8: bad.append(f"JUNK IN CHEST {r['chestJunk']}")
     if o.get("sealed"): return bad
     if r.get("dirtWrong", 0) > 6 + r.get("dirt", 0) * 0.05 and len(r_tools(o)) > 1 and r["geo"]: bad.append(f"HAMMER ON DIRT {r['dirtWrong']} of {r['dirt']}")
+    if o.get("centred") and r.get("offLow", 0) > 3 + r.get("front", 0) * 0.05: bad.append(f"TOO HIGH IN FRONT OF THE WALL {r['offLow']} of {r['front']}")
     if o.get("wear") and not r.get("newTools"): bad.append("NEVER ASKED FOR A NEW EXCAVATOR")
     if r.get("behind", 0) > 8 and not o.get("loose") and not o.get("ravine") and not o.get("crashAt"): bad.append(f"LEFT {r['behind']} BEHIND UNTIL THE CLEANUP")
     if o.get("remote") and not r.get("charged"): bad.append("NEVER CHARGED")

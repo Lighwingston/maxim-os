@@ -100,18 +100,28 @@ function M.setPass(plan, passInfo, up, keepLeft)
   if radar then radar.setPass(plan.bounds, passInfo.yMin, passInfo.yMax, keepLeft) end
 end
 
--- Exact worst-case energy needed to safely walk home from current (x, y, z) with buffer
-function M.returnEnergyNeeded()
-  local dist = math.abs(M.pos.x) + math.abs(M.pos.y) + math.abs(M.pos.z)
+-- Exact worst-case energy needed to safely walk home from (x, y, z) with buffer, by default from here
+M.thrift = 1 -- 1 = full safety margin; smaller after trips on which nothing was dug (big area, small battery)
+local function perBlock() return math.max(26, M.moveCost * (1.2 + 0.3 * M.thrift)) end
+-- Second result = the part of it that is only a safety margin
+function M.returnEnergyNeeded(x, y, z)
+  x, y, z = x or M.pos.x, y or M.pos.y, z or M.pos.z
+  local dist, per = math.abs(x) + math.abs(y) + math.abs(z), perBlock()
   local pillar = 0 -- a dock in the middle of the pit without a Hover Upgrade: the way up is built block by block
-  if zone and not cfg.hasHoverUpgrade and not tasks.isOnBoundaryXZ(zone.b, 0, 0) then pillar = math.abs(M.pos.y) * 300 end
-  return (dist * 26) + pillar + 2500 + M.reserve
+  if zone and not cfg.hasHoverUpgrade and not tasks.isOnBoundaryXZ(zone.b, 0, 0) then pillar = math.abs(y) * 300 * per / 26 end
+  local slack = math.min(2500 * per / 26, math.max(2500, (computer.maxEnergy() or 0) * 0.2)) * M.thrift
+  return dist * per + pillar + slack + M.reserve, slack
 end
 
-function M.needsLowEnergyReturn()
+-- With a target: is there enough to go there first and home from there?
+function M.needsLowEnergyReturn(tx, ty, tz)
   local maxE = computer.maxEnergy() or 1
   local curE = computer.energy() or 0
   local pct = (maxE > 0) and ((curE / maxE) * 100) or 100
+  if tx and pct < 90 then
+    local way = math.abs(tx - M.pos.x) + math.abs(ty - M.pos.y) + math.abs(tz - M.pos.z)
+    if curE <= M.returnEnergyNeeded(tx, ty, tz) + way * perBlock() then return true end
+  end
   return (pct <= (cfg.lowEnergyPct or 18)) or (curE <= M.returnEnergyNeeded())
 end
 
@@ -163,6 +173,13 @@ function M.nudge(sign)
   local ok = (sign > 0 and robot.forward or robot.back)()
   if ok then M.pos.x, M.pos.z = x, z; crumb() else posed() end
   return ok
+end
+
+-- What a move really costs on this server is measured, not assumed: its settings may differ from the usual ones.
+M.moveCost = 18
+local function pay(e0)
+  local d = e0 - computer.energy()
+  if d > 0 and d < 1000 then M.moveCost = M.moveCost + (d - M.moveCost) * 0.1 end -- (not while it is being charged)
 end
 
 local function turn(fn, delta)
@@ -331,8 +348,10 @@ local function step(side, wide, open)
   end
   for _ = 1, 24 do
     logPose(nx, ny, nz, M.dir)
+    local e0 = computer.energy()
     local ok, reason = MOVE[side][1]()
     if ok then
+      pay(e0)
       M.pos.x, M.pos.y, M.pos.z = nx, ny, nz
       crumb()
       return true
@@ -362,8 +381,9 @@ function M.fly(side)
   local x, y, z = M.pos.x, M.pos.y, M.pos.z
   if s == sides.up then y = y + 1 elseif s == sides.down then y = y - 1 else x, z = x + DX[M.dir], z + DZ[M.dir] end
   logPose(x, y, z, M.dir)
+  local e0 = computer.energy()
   local ok, reason = MOVE[s][1]()
-  if ok then M.pos.x, M.pos.y, M.pos.z = x, y, z else posed() end
+  if ok then pay(e0); M.pos.x, M.pos.y, M.pos.z = x, y, z else posed() end
   return ok, reason
 end
 
@@ -535,7 +555,11 @@ function M.cross(dir, n, y)
   local done = 0
   M.face(dir)
   while done < n do
-    if M.pos.y == y and done > 0 and robot.detect() then return done, true end
+    if M.pos.y == y and done > 0 then -- blocks anywhere in this part of the lane, not only straight ahead: go on digging
+      local near = M.isCompassCalibrated() and radar.anyNear(dir)
+      if near or near == nil and (robot.detect() or robot.detectDown()) then return done, true end
+      if near == false and robot.detect() then return done, true end
+    end
     local r = crossStep(y)
     if not r then return done, false end
     if r == true then done = done + 1 end
@@ -599,8 +623,11 @@ local function crossAxis(plan) return (plan and plan.axis == "x") and "z" or "x"
 
 -- Climb to height ty along the pit wall. Where a cave opened the wall there is nothing to hold on to:
 -- drop back to the last grip, walk along the edge and try the next column.
+-- Every try costs energy: stop looking while there is still enough for the safe way (dock column, pillar of filler).
 local function climb(ty, b)
   for _ = 1, 40 do
+    local need, slack = M.returnEnergyNeeded()
+    if (computer.energy() or 0) < need - M.reserve - slack * 0.6 then return false end
     local ok, err = M.moveToY(ty)
     if ok then return true end
     if err ~= "hover_limit" or not step(sides.down) then return false end

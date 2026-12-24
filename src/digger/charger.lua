@@ -48,6 +48,7 @@ function M.ready(job) return target(job) ~= nil end
 -- in case somebody walled it off. job.chargeCost = what the last trip really took.
 function M.reserve(job)
   if not M.ready(job) then return 0 end
+  autopilot.STEP_ENERGY = math.max(26, nav.moveCost * 1.7) -- measured on this server
   if job.chargeCost then return math.ceil(job.chargeCost * 2.1 + 1000) end
   local t = target(job)
   return math.ceil(autopilot.estimate(job.world, { x = t[1], y = t[2], z = t[3] }) * 2.5 + 500)

@@ -283,6 +283,13 @@ local function hitPlane(side, idx)
   return r
 end
 
+-- Is there anything to dig in the slice the robot stands in, or in the next one? nil = no scan
+function M.anyNear(dir)
+  if not loadWindow(dir, true) then return nil end
+  for i = win.i * 9 + 1, win.i * 9 + 18 do if solid(win.v[i]) then return true end end
+  return false
+end
+
 local function anySolid(v, a, b, c) return solid(v[a]) or solid(v[b]) or solid(v[c]) end
 
 local function forget(k) -- slice k is behind us: remember what is still standing there
@@ -366,7 +373,7 @@ function M.newMap(plan, yMin, yMax)
   local b, ax = plan.bounds, plan.axis == "x"
   local lo, hi = ax and b.minX or b.minZ, ax and b.maxX or b.maxZ
   local L = math.min(16, math.floor(64 / ((plan.aoe == 3 and 3 or 1) * (yMax - yMin + 1))))
-  local map = { ax = ax, lo = lo, hi = hi, L = L, n = math.ceil((hi - lo + 1) / L), yMin = yMin, yMax = yMax, lanes = {}, had = {}, count = 0, seen = 0 }
+  local map = { ax = ax, lo = lo, hi = hi, L = L, n = math.ceil((hi - lo + 1) / L), yMin = yMin, yMax = yMax, lanes = {}, had = {}, redone = {}, rows = {}, count = 0, seen = 0 }
   for i = 1, plan.segCount do
     local sg = plan.segments[i]
     local ln = { v = ax and sg.z1 or sg.x1, wide = sg.wide }
@@ -428,7 +435,13 @@ local function inBox(box, u, v) return not box or (u >= box.u0 and u <= box.u1 a
 
 local function see(map, i, k)
   local ln, bits, sum = map.lanes[i], {}, 0
-  if ln[k] or not scanPiece(map, ln, k, function(c) bits[c] = true; map.count = map.count + 1 end) then return end
+  if ln[k] or not scanPiece(map, ln, k, function(c, x, y, z)
+    bits[c] = true; map.count = map.count + 1
+    local r = map.yMax - y + 1
+    map.rows[r] = (map.rows[r] or 0) + 1
+    local high = map.high and map.high[r]
+    if high and #high < 300 then high[#high + 1] = keyOf(x, y, z) end
+  end) then return end
   for c = 0, map.L - 1 do if bits[c] then sum = sum + 2 ^ c end end
   ln[k] = sum
   if sum > 0 then map.had[(i - 1) * map.n + k] = true end
@@ -439,10 +452,13 @@ end
 -- map.ahead = maps of the next layers, filled on the same flight.
 function M.look(map, box)
   if map.unseen == 0 then return end
+  local n = 0
   for i = 1, #map.lanes do
     local ln = map.lanes[i]
     for k = 1, map.n do
       if ln[k] == false and inBox(box, map.lo + (k - 1) * map.L + math.floor(map.L / 2), ln.v) then
+        n = n + 1
+        if n % 8 == 0 and nav.needsLowEnergyReturn() then return end -- a look around a big area takes thousands: charge first
         see(map, i, k)
         for a = 1, ln[k] and map.ahead and #map.ahead or 0 do see(map.ahead[a], i, k) end
       end
@@ -530,11 +546,11 @@ function M.fill(map, box)
 end
 
 -- Cheapest next thing to do from here: a run of blocks { x, z, dir, n (moves), wide, i, a, e, cost } or a place to look
--- from { x, z, look = true, cost }; nil = nothing left in this layer.
-function M.nextRun(map, box)
+-- from { x, z, look = true, cost }; nil = nothing left in this layer. lookOnly = only places to look from.
+function M.nextRun(map, box, lookOnly)
   local ax, best, r = map.ax, math.huge, nil
   local pu, pv = ax and nav.pos.x or nav.pos.z, ax and nav.pos.z or nav.pos.x
-  eachRun(map, box, function(i, a, e)
+  eachRun(map, lookOnly and { u0 = 1, u1 = 0, v0 = 1, v1 = 0 } or box, function(i, a, e)
     local ln = map.lanes[i]
     local lo, hi = map.lo + (ln.wide and 1 or 0), map.hi - (ln.wide and 1 or 0)
     for back = 0, 1 do
@@ -574,23 +590,36 @@ end
 -- before a run: drop what was dug meanwhile (true = the run changed, choose again)
 -- done = true: the run is finished, remember what it could not take
 -- clean = true: every slice of it was walked through and looked at on the way, no need to scan it again
-function M.checkRun(map, run, done, clean)
+-- redo = blocks further than 8 away that still stand stay on the map once (from there bedrock looks like stone)
+-- stopAt = the run was interrupted there: the blocks behind that place stay on the map and are dug next
+function M.checkRun(map, run, done, clean, stopAt, redo)
+  if stopAt then
+    local s = run.dir < 2 and 1 or -1
+    local a = stopAt + s * 3
+    if s > 0 and a <= run.e then run = { i = run.i, a = run.a, e = a - 1 }
+    elseif s < 0 and a >= run.a then run = { i = run.i, a = a + 1, e = run.e } end
+    if run.a > run.e then return false end
+  end
   local ln, changed = map.lanes[run.i], false
   for k = math.floor((run.a - map.lo) / map.L) + 1, math.floor((run.e - map.lo) / map.L) + 1 do
-    local bits, first = {}, map.lo + (k - 1) * map.L
+    local bits, first, far = {}, map.lo + (k - 1) * map.L, false
+    local id = (run.i - 1) * map.n + k
     local ok = not clean and scanPiece(map, ln, k, function(c, x, y, z, near) -- further away bedrock cannot be told from stone
       bits[c] = true
+      far = not near
       if done and near and first + c >= run.a and first + c <= run.e then mark(keyOf(x, y, z)) end
     end)
     local m, sum = ln[k] or 0, 0
     for c = 0, map.L - 1 do
       if m % 2 >= 1 then
         local mine = first + c >= run.a and first + c <= run.e
-        if (done and mine) or (ok and not bits[c]) then changed = changed or mine else sum = sum + 2 ^ c end
+        local keep = redo and ok and far and bits[c] and not map.redone[id]
+        if (done and mine and not keep) or (ok and not bits[c]) then changed = changed or mine else sum = sum + 2 ^ c end
       end
       m = math.floor(m / 2)
     end
     ln[k] = sum
+    if done and far then map.redone[id] = true end
   end
   return changed
 end
@@ -630,10 +659,26 @@ function M.giveUp(map, run) -- a place that cannot be reached to look from
   map.unseen = map.unseen - 1
 end
 
--- Last look at a finished layer: remember every block that still stands within reach. false = blocks out of reach.
+function M.isGround(map) return map.count >= map.seen / 9 * 0.5 end -- not just scattered piles
+-- How many rows at the top of this layer are (nearly) empty: 0..most. Needs map.high = { {}, {} } before the first look.
+function M.emptyRows(map, most)
+  local n = 0
+  if not M.isGround(map) then return 0 end
+  while n < most and map.count > 0 and #map.high[n + 1] < 300 and (map.rows[n + 1] or 0) <= map.seen / 3 * 0.04 do n = n + 1 end
+  return n
+end
+-- Remember the few blocks in the first n rows for the cleanup
+function M.markHigh(map, n)
+  for r = 1, n do for _, k in ipairs(map.high[r]) do mark(k) end end
+  map.high = nil
+end
+
+-- Last look at a finished layer: remember every block that still stands within reach. false = blocks out of
+-- reach; false, true = stopped because the battery is low: charge and look again.
 function M.checkLayer(map)
   local all = true
   for i = 1, #map.lanes do
+    if nav.needsLowEnergyReturn() then return false, true end
     for k = 1, map.n do
       local m = map.had[(i - 1) * map.n + k] and map.lanes[i][k] -- pieces that were air from the start stay air
       if m and not scanPiece(map, map.lanes[i], k, function(_, x, y, z) mark(keyOf(x, y, z)) end) and m > 0 then all = false end
