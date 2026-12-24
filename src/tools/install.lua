@@ -170,7 +170,7 @@ if targetRoot ~= "" then
     '  else',
     '    print("[MISS] " .. src)',
     '  end',
-    '  collectgarbage("collect")',
+    '  os.sleep(0)',
     'end',
     'local f = io.open("/home/.shrc", "w")',
     'if f then f:write("/home/maxim/boot.lua\\n"); f:close() end',

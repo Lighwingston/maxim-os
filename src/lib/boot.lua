@@ -70,8 +70,8 @@ local function runPost()
   end
 
   if filesystem.exists(TARGET_APP) then
-    -- Free bootloader memory before handing off (important on 512 KB T2 RAM robots)
-    collectgarbage("collect")
+    -- Free bootloader memory before handing off (OpenComputers triggers GC via freeMemory)
+    computer.freeMemory()
     local chunk, err = loadfile(TARGET_APP)
     if chunk then
       return chunk()

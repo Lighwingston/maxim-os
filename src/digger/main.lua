@@ -45,7 +45,6 @@ local function saveCheckpoint()
   job.pose = nav.getPose()
   job.blocksDug = nav.blocksDug
   stateStore.save(cfg.statePath, job)
-  collectgarbage("step")
 end
 
 local function clearCheckpoint()
@@ -283,7 +282,7 @@ local function runTask(task)
     job.rowIdx = 0
     job.colIdx = 0
     saveCheckpoint()
-    collectgarbage("collect")
+    computer.freeMemory()
   end
 end
 
@@ -584,7 +583,7 @@ local function main()
   sound.enabled = (cfg.soundEnabled ~= false)
   tools.init()
   nav.init(cfg, tools)
-  collectgarbage("collect")
+  computer.freeMemory()
 
   -- Check for interrupted job (chunk unload / server restart recovery)
   local saved = stateStore.load(cfg.statePath)
