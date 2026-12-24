@@ -339,46 +339,290 @@ function M.work(dir, last)
   return ahead
 end
 
--- Whole-layer look: total blocks + first/last solid step of every lane, so empty lanes and lane ends are skipped.
--- Returns nil when part of the layer is out of scanner range.
--- markAll = the final check of a finished layer: remember every block that still stands (parts out of range are skipped).
-function M.surveyPass(plan, markAll)
-  if not geo or not worldYaw then return nil end
-  local b, p = pass.b, nav.pos
-  local x0, x1, z0, z1 = b.minX - p.x, b.maxX - p.x, b.minZ - p.z, b.maxZ - p.z
-  local y0, y1 = pass.yMin - p.y, pass.yMax - p.y
-  if not markAll and math.max(-x0, x1, -z0, z1, -y0, y1) > 32 then return nil end
-  local out = { count = 0, first = {}, last = {} }
-  local few = math.min(24, math.floor((x1 - x0 + 1) * (z1 - z0 + 1) * (y1 - y0 + 1) / 4)) -- nearly empty layer
-  local h = y1 - y0 + 1
-  local tw = math.min(8, x1 - x0 + 1)
-  local td = math.floor(64 / h / tw)
-  for x = x0, x1, tw do
-    for z = z0, z1, td do
-      local xe, ze = math.min(x + tw - 1, x1), math.min(z + td - 1, z1)
-      local ok = math.max(-x, xe, -z, ze) > 32 or scanBox(x, xe, y0, y1, z, ze, function(cx, cy, cz, cv)
-        local key = keyOf(cx, cy, cz)
-        if cv == 0 then unmark(key); return end
-        if rock[key] then return end
-        out.count = out.count + 1
-        if markAll then mark(key); return end
-        if out.count <= few then mark(key) end
-        for i = 1, plan.segCount do
-          local sg = plan.segments[i]
-          local alongX = sg.dir == 0 or sg.dir == 2
-          if math.abs((alongX and cz or cx) - (alongX and sg.z1 or sg.x1)) <= (sg.wide and 1 or 0) then
-            local s = ((alongX and cx or cz) - (alongX and sg.x1 or sg.z1)) * (sg.dir < 2 and 1 or -1)
-            if not out.first[i] or s < out.first[i] then out.first[i] = s end
-            if not out.last[i] or s > out.last[i] then out.last[i] = s end
-          end
-        end
-      end)
-      if not ok then return nil end
+-------------------------------------------------------------------------------
+-- Layer map: which slices of which lane hold blocks. Scanned in pieces of L cells as far as the scanner reaches (32),
+-- so the robot flies only to blocks or to places it has not seen yet, never through empty lanes.
+-- lanes[i][k] = bits of the cells with blocks, false = not seen yet.
+local GAP = 2       -- air cells inside a run that are simply walked through
+local LOOK = 100    -- known blocks are dug before unseen places are visited, unless those are this much (ticks) closer
+local LANE = 3      -- slight preference for the first lanes, so no single lane is left behind
+
+function M.newMap(plan, yMin, yMax)
+  local b, ax = plan.bounds, plan.axis == "x"
+  local lo, hi = ax and b.minX or b.minZ, ax and b.maxX or b.maxZ
+  local L = math.min(16, math.floor(64 / ((plan.aoe == 3 and 3 or 1) * (yMax - yMin + 1))))
+  local map = { ax = ax, lo = lo, hi = hi, L = L, n = math.ceil((hi - lo + 1) / L), yMin = yMin, yMax = yMax, lanes = {}, count = 0, seen = 0 }
+  for i = 1, plan.segCount do
+    local sg = plan.segments[i]
+    local ln = { v = ax and sg.z1 or sg.x1, wide = sg.wide }
+    for k = 1, map.n do ln[k] = false end
+    map.lanes[i] = ln
+  end
+  map.unseen = map.n * plan.segCount
+  return map
+end
+
+-- Offsets of piece k of lane ln from the robot: along the lane u0..u1, across v0..v1
+local function piece(map, ln, k)
+  local pu, pv = map.ax and nav.pos.x or nav.pos.z, map.ax and nav.pos.z or nav.pos.x
+  local u0, half = map.lo + (k - 1) * map.L, ln.wide and 1 or 0
+  return u0 - pu, math.min(u0 + map.L - 1, map.hi) - pu, ln.v - half - pv, ln.v + half - pv
+end
+local function farther(a, c) return math.abs(a) > math.abs(c) and a or c end
+
+-- Parts of the world the server has not loaded look like air. Loaded ones always show some ground in a 64 high column,
+-- so the far corner of each view quarter is checked once per position; without ground there only 15 blocks are believed.
+local view = {}
+local function quarter(map, fu, fv)
+  if view.x ~= nav.pos.x or view.z ~= nav.pos.z then view = { x = nav.pos.x, z = nav.pos.z } end
+  local fx, fz = map.ax and fu or fv, map.ax and fv or fu
+  return (fx < 0 and 1 or 2) + (fz < 0 and 0 or 2)
+end
+local function reach(map, fu, fv)
+  if math.max(math.abs(fu), math.abs(fv)) <= 15 then return 32 end
+  local q = quarter(map, fu, fv)
+  if not view[q] then
+    local b = pass.b
+    local x = q % 2 == 1 and math.max(-32, b.minX - nav.pos.x) or math.min(32, b.maxX - nav.pos.x)
+    local z = q < 3 and math.max(-32, b.minZ - nav.pos.z) or math.min(32, b.maxZ - nav.pos.z)
+    local wx, wz = localToWorldXZ(x, z)
+    local data = M.geoScan(wx, wz, -32, 1, 1, 64)
+    view[q] = 15
+    for i = 1, data and #data or 0 do if data[i] ~= 0 then view[q] = 32; break end end
+  end
+  return view[q]
+end
+
+-- fn(cell number 0..L-1, x, y, z, hardness) for every block that still stands in the piece; false = out of reach
+local function scanPiece(map, ln, k, fn)
+  local u0, u1, v0, v1 = piece(map, ln, k)
+  local y0, y1 = map.yMin - nav.pos.y, map.yMax - nav.pos.y
+  local far = math.max(-u0, u1, -v0, v1)
+  if math.max(far, -y0, y1) > 32 or far > reach(map, farther(u0, u1), farther(v0, v1)) then return false end
+  local first = map.lo + (k - 1) * map.L
+  local near = far <= 8
+  local ax = map.ax
+  return scanBox(ax and u0 or v0, ax and u1 or v1, y0, y1, ax and v0 or u0, ax and v1 or u1, function(x, y, z, h)
+    if h == 0 then unmark(keyOf(x, y, z)); return end
+    if near and h <= BEDROCK_MAX then rock[keyOf(x, y, z)] = true end
+    if not rock[keyOf(x, y, z)] then fn((ax and x or z) - first, x, y, z, near) end
+  end)
+end
+
+local function inBox(box, u, v) return not box or (u >= box.u0 and u <= box.u1 and v >= box.v0 and v <= box.v1) end
+
+local function see(map, i, k)
+  local ln, bits, sum = map.lanes[i], {}, 0
+  if ln[k] or not scanPiece(map, ln, k, function(c) bits[c] = true; map.count = map.count + 1 end) then return end
+  for c = 0, map.L - 1 do if bits[c] then sum = sum + 2 ^ c end end
+  ln[k] = sum
+  map.unseen, map.seen = map.unseen - 1, map.seen + math.min(map.L, map.hi - map.lo + 1 - (k - 1) * map.L) * (ln.wide and 3 or 1) * (map.yMax - map.yMin + 1)
+end
+
+-- Look at everything in reach that was not seen yet. box = only this part of the layer.
+-- map.ahead = maps of the next layers, filled on the same flight.
+function M.look(map, box)
+  if map.unseen == 0 then return end
+  for i = 1, #map.lanes do
+    local ln = map.lanes[i]
+    for k = 1, map.n do
+      if ln[k] == false and inBox(box, map.lo + (k - 1) * map.L + math.floor(map.L / 2), ln.v) then
+        see(map, i, k)
+        for a = 1, ln[k] and map.ahead and #map.ahead or 0 do see(map.ahead[a], i, k) end
+      end
     end
   end
-  out.few = out.count <= few
-  if not out.few and not markAll then left, leftCount = {}, 0 end
-  return out
+end
+
+-- fn(lane, first cell, last cell) for every run of blocks
+local function eachRun(map, box, fn)
+  for i = 1, #map.lanes do
+    local ln, a, e = map.lanes[i], nil, nil
+    for k = 1, map.n do
+      local m, u = ln[k] or 0, map.lo + (k - 1) * map.L
+      while m > 0 do
+        if m % 2 >= 1 and inBox(box, u, ln.v) then
+          if a and u - e > GAP + 1 then fn(i, a, e); a = nil end
+          a, e = a or u, u
+        end
+        m, u = math.floor(m / 2), u + 1
+      end
+    end
+    if a then fn(i, a, e) end
+  end
+end
+
+function M.firstOpen(map) -- the first lane that still holds blocks or was not seen completely
+  for i = 1, #map.lanes do
+    for k = 1, map.n do if map.lanes[i][k] ~= 0 then return i end end
+  end
+  return #map.lanes
+end
+
+-- The cell under the robot is done: keeps the picture on COMPLEX live while a long run is dug
+function M.passed(map, run, u)
+  if u < run.a or u > run.e then return end
+  local ln, k, bit = map.lanes[run.i], math.floor((u - map.lo) / map.L) + 1, 2 ^ ((u - map.lo) % map.L)
+  local m = ln[k] or 0
+  if math.floor(m / bit) % 2 == 1 then ln[k] = m - bit end
+end
+
+-- What the robot knows about the layer, for the map on COMPLEX: cells of q x q blocks, row by row from (minX, minZ),
+-- 0 = not seen, 1 = air or dug, 2 = blocks; three cells per letter ("a" = 0 .. "{" = 26).
+function M.picture(map)
+  local b = pass.b
+  local q = math.ceil(math.max(b.maxX - b.minX + 1, b.maxZ - b.minZ + 1) / 32)
+  local nz = math.floor((b.maxZ - b.minZ) / q) + 1
+  local n, c = nz * (math.floor((b.maxX - b.minX) / q) + 1), {}
+  for i = 1, #map.lanes do
+    local ln = map.lanes[i]
+    local half = ln.wide and 1 or 0
+    for k = 1, map.n do
+      local m = ln[k]
+      if m then
+        for u = map.lo + (k - 1) * map.L, math.min(map.lo + k * map.L - 1, map.hi) do
+          local st = m % 2 >= 1 and 2 or 1
+          for v = ln.v - half, ln.v + half do
+            local x, z = map.ax and u or v, map.ax and v or u
+            local p = math.floor((x - b.minX) / q) * nz + math.floor((z - b.minZ) / q) + 1
+            if (c[p] or 0) < st then c[p] = st end
+          end
+          m = math.floor(m / 2)
+        end
+      end
+    end
+  end
+  local out = {}
+  for p = 1, n, 3 do out[#out + 1] = string.char(97 + (c[p] or 0) + (c[p + 1] or 0) * 3 + (c[p + 2] or 0) * 9) end
+  return q, table.concat(out)
+end
+
+-- Share of the seen slices in the box that hold blocks: 0 = air, 1 = solid ground
+function M.fill(map, box)
+  local n, all = 0, 0
+  for i = 1, #map.lanes do
+    local ln = map.lanes[i]
+    for k = 1, map.n do
+      local m, u = ln[k], map.lo + (k - 1) * map.L
+      for c = u, m and math.min(u + map.L - 1, map.hi) or u - 1 do
+        if inBox(box, c, ln.v) then all = all + 1; if m % 2 >= 1 then n = n + 1 end end
+        m = math.floor(m / 2)
+      end
+    end
+  end
+  return all > 0 and n / all or 0
+end
+
+-- Cheapest next thing to do from here: a run of blocks { x, z, dir, n (moves), wide, i, a, e, cost } or a place to look
+-- from { x, z, look = true, cost }; nil = nothing left in this layer.
+function M.nextRun(map, box)
+  local ax, best, r = map.ax, math.huge, nil
+  local pu, pv = ax and nav.pos.x or nav.pos.z, ax and nav.pos.z or nav.pos.x
+  eachRun(map, box, function(i, a, e)
+    local ln = map.lanes[i]
+    local lo, hi = map.lo + (ln.wide and 1 or 0), map.hi - (ln.wide and 1 or 0)
+    for back = 0, 1 do
+      local from, to = back == 0 and a - 1 or e + 1, back == 0 and e or a
+      from, to = math.max(lo, math.min(hi, from)), math.max(lo, math.min(hi, to))
+      local dir = (ax and 0 or 1) + back * 2
+      local t = (dir - nav.dir) % 4
+      local cost = (math.abs(from - pu) + math.abs(ln.v - pv) + (t == 3 and 1 or t)) * 10 + i * LANE
+      if cost < best then
+        best = cost
+        r = { x = ax and from or ln.v, z = ax and ln.v or from, dir = dir, n = math.abs(to - from), wide = ln.wide, i = i, a = a, e = e, cost = cost }
+      end
+    end
+  end)
+  if map.unseen > 0 then
+    for i = 1, #map.lanes do
+      local ln = map.lanes[i]
+      for k = 1, map.n do
+        if ln[k] == false and inBox(box, map.lo + (k - 1) * map.L + math.floor(map.L / 2), ln.v) then
+          local u0, u1, v0, v1 = piece(map, ln, k)
+          local fu, fv = farther(u0, u1), farther(v0, v1)
+          local R = view[quarter(map, fu, fv)] or 32
+          local du, dv = math.max(0, math.abs(fu) - R), math.max(0, math.abs(fv) - R)
+          local cost = (du + dv) * 10 + LOOK
+          if cost < best then
+            best = cost
+            local tu, tv = pu + (fu < 0 and -du or du), pv + (fv < 0 and -dv or dv)
+            r = { x = ax and tu or tv, z = ax and tv or tu, look = true, cost = cost, i = i, k = k }
+          end
+        end
+      end
+    end
+  end
+  return r
+end
+
+-- before a run: drop what was dug meanwhile (true = the run changed, choose again)
+-- done = true: the run is finished, remember what it could not take
+function M.checkRun(map, run, done)
+  local ln, changed = map.lanes[run.i], false
+  for k = math.floor((run.a - map.lo) / map.L) + 1, math.floor((run.e - map.lo) / map.L) + 1 do
+    local bits, first = {}, map.lo + (k - 1) * map.L
+    local ok = scanPiece(map, ln, k, function(c, x, y, z, near) -- further away bedrock cannot be told from stone
+      bits[c] = true
+      if done and near and first + c >= run.a and first + c <= run.e then mark(keyOf(x, y, z)) end
+    end)
+    local m, sum = ln[k] or 0, 0
+    for c = 0, map.L - 1 do
+      if m % 2 >= 1 then
+        local mine = first + c >= run.a and first + c <= run.e
+        if (done and mine) or (ok and not bits[c]) then changed = changed or mine else sum = sum + 2 ^ c end
+      end
+      m = math.floor(m / 2)
+    end
+    ln[k] = sum
+  end
+  return changed
+end
+
+-- A run failed (cave, no way there): forget it for now; again() brings all of them back once, when the rest is done.
+function M.fail(map, run)
+  if map.retried then return end
+  map.failed = map.failed or {}
+  map.failed[#map.failed + 1] = run
+end
+function M.again(map)
+  if map.retried or not map.failed then return false end
+  map.retried = true
+  for _, r in ipairs(map.failed) do
+    for u = r.a, r.e do
+      local k = math.floor((u - map.lo) / map.L) + 1
+      local bit = 2 ^ ((u - map.lo) % map.L)
+      local m = map.lanes[r.i][k] or 0
+      if math.floor(m / bit) % 2 == 0 then map.lanes[r.i][k] = m + bit end
+    end
+  end
+  map.failed = nil
+  return true
+end
+
+-- Is there something in the way on the straight line along the robot's own lane to cell u?
+function M.laneBlocked(map, u)
+  local pu, pv = map.ax and nav.pos.x or nav.pos.z, map.ax and nav.pos.z or nav.pos.x
+  if pu <= map.lo or pu >= map.hi then return false end -- a 3x3 swing sideways from here would leave the area
+  local a, e, hit = math.min(u, pu), math.max(u, pu), false
+  eachRun(map, { u0 = a, u1 = e, v0 = pv - 1, v1 = pv + 1 }, function() hit = true end)
+  return hit
+end
+
+function M.giveUp(map, run) -- a place that cannot be reached to look from
+  map.lanes[run.i][run.k] = 0
+  map.unseen = map.unseen - 1
+end
+
+-- Last look at a finished layer: remember every block that still stands within reach. false = blocks out of reach.
+function M.checkLayer(map)
+  local all = true
+  for i = 1, #map.lanes do
+    for k = 1, map.n do
+      local m = map.lanes[i][k]
+      if m and not scanPiece(map, map.lanes[i], k, function(_, x, y, z) mark(keyOf(x, y, z)) end) and m > 0 then all = false end
+    end
+  end
+  return all
 end
 
 local ADJ = {

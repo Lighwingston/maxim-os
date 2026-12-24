@@ -17,6 +17,7 @@ local C_ERR       = 0xEF4444
 local C_ERR_BG    = 0x2A0909
 local C_AREA_TODO = 0x1E56C8 -- Active unmined zone (clean solid blue squares)
 local C_AREA_DONE = 0x0C234E -- Cleared zone (deep navy solid squares)
+local C_AREA_DARK = 0x3C3C3C -- Not seen yet by the robot's scanner
 local C_AREA_OUT  = 0x090909 -- Outside task bounds
 local C_HOME_SQ   = 0xF5B800 -- Dock (0,0,0) solid industrial yellow square
 local C_UNIT_SQ   = 0x000000 -- Robot position: clean solid black square (with red fallback if outside zone)
@@ -59,6 +60,22 @@ local function isBlockClearedInPass(t, bx, bz)
   return tasks.isCleared(mapPlan, t.lIdx or 0, t.sIdx or 0, bx, bz)
 end
 
+-- What the robot has seen of this layer: 0 = nothing yet, 1 = air or dug, 2 = blocks (nil = robot sends no picture)
+local function seenState(t, xLo, xHi, zLo, zHi)
+  if not t.active or type(t.sm) ~= "string" or not t.sq then return nil end
+  local q, x0, z0 = t.sq, t.minX or 0, t.minZ or 0
+  local nz = math.floor(((t.maxZ or 0) - z0) / q) + 1
+  local best = 0
+  for x = math.floor((math.max(xLo, x0) - x0) / q), math.floor((math.min(xHi, t.maxX or 0) - x0) / q) do
+    for z = math.floor((math.max(zLo, z0) - z0) / q), math.floor((math.min(zHi, t.maxZ or 0) - z0) / q) do
+      local p = x * nz + z
+      local c = (string.byte(t.sm, math.floor(p / 3) + 1) or 97) - 97
+      best = math.max(best, math.floor(c / 3 ^ (p % 3)) % 3)
+    end
+  end
+  return best
+end
+
 -- Square solid-block Zone Map (2-char cells `"  "` so each block renders as a true 1:1 square!)
 local function drawTaskAreaMap(ui, unit, mx, my, mw, mh, danger)
   local gpu = ui.getGpu()
@@ -66,7 +83,8 @@ local function drawTaskAreaMap(ui, unit, mx, my, mw, mh, danger)
   local isColor = ui.isColor()
   local t = unit.telem or {}
 
-  ui.box(mx, my, mw, mh, "ZONE MAP", danger and C_ERR or nil)
+  local eye = t.active and t.eye or nil
+  ui.box(mx, my, mw, mh, "ZONE MAP" .. (eye and (eye > 0 and (" | SEES " .. eye .. " BLOCKS") or " | BLIND: NO GEOLYZER") or ""), danger and C_ERR or nil)
   local innerX, innerY = mx + 2, my + 1
   local innerW, innerH = mw - 4, mh - 3
 
@@ -129,13 +147,16 @@ local function drawTaskAreaMap(ui, unit, mx, my, mw, mh, danger)
           gpu.set(sx, sy, "[]")
         end
       elseif inTask then
-        local cleared = isBlockClearedInPass(t, bxLo, bzLo)
+        local seen = seenState(t, bxLo, bxHi, bzLo, bzHi) or (isBlockClearedInPass(t, bxLo, bzLo) and 1 or 2)
+        -- Frame of the visible square: cells that hold its border, drawn as brackets on top of the cell
+        local edge = eye and eye > 0 and bxHi >= rx - eye and bxLo <= rx + eye and bzHi >= rz - eye and bzLo <= rz + eye
+          and (bxLo <= rx - eye or bxHi >= rx + eye or bzLo <= rz - eye or bzHi >= rz + eye)
         if isColor then
-          setCol(gpu, cleared and C_AREA_DONE or C_AREA_TODO, C_BG)
-          gpu.set(sx, sy, "  ")
+          setCol(gpu, seen == 0 and C_AREA_DARK or seen == 1 and C_AREA_DONE or C_AREA_TODO, C_FG)
+          gpu.set(sx, sy, edge and "::" or "  ")
         else
           setCol(gpu, 0x000000, 0xFFFFFF)
-          gpu.set(sx, sy, cleared and ". " or "##")
+          gpu.set(sx, sy, edge and "::" or seen == 0 and "??" or seen == 1 and ". " or "##")
         end
       else
         setCol(gpu, isColor and C_AREA_OUT or C_BG, C_BG)
@@ -149,19 +170,21 @@ local function drawTaskAreaMap(ui, unit, mx, my, mw, mh, danger)
   setCol(gpu, C_BG, C_DIM)
   gpu.set(mx + 2, legY, padRight("", mw - 4))
   if isColor then
-    setCol(gpu, C_AREA_TODO, C_BG); gpu.set(mx + 2, legY, "  ")
-    setCol(gpu, C_BG, C_DIM);       gpu.set(mx + 4, legY, " Zone ")
-    setCol(gpu, C_AREA_DONE, C_BG); gpu.set(mx + 10, legY, "  ")
-    setCol(gpu, C_BG, C_DIM);       gpu.set(mx + 12, legY, " Done ")
-    setCol(gpu, C_UNIT_SQ, C_FG);   gpu.set(mx + 18, legY, "[]")
-    setCol(gpu, C_BG, C_DIM);       gpu.set(mx + 20, legY, " Unit ")
-    setCol(gpu, C_HOME_SQ, C_BG);   gpu.set(mx + 26, legY, "  ")
-    setCol(gpu, C_BG, C_DIM);       gpu.set(mx + 28, legY, " Dock")
-    if step > 1 then
-      gpu.set(mx + 34, legY, string.format(" (1:%d)", step))
+    local x, right = mx + 2, mx + mw - 2
+    local function item(bg, sym, label)
+      if x + 2 + #label > right then return end
+      setCol(gpu, bg, C_FG); gpu.set(x, legY, sym)
+      setCol(gpu, C_BG, C_DIM); gpu.set(x + 2, legY, label)
+      x = x + 2 + #label
     end
+    item(C_AREA_TODO, "  ", " Dig ")
+    item(C_AREA_DONE, "  ", " Clear ")
+    if t.sm then item(C_AREA_DARK, "  ", " Unseen "); item(C_BG, "::", " Sight ") end
+    item(C_UNIT_SQ, "[]", " Unit ")
+    item(C_HOME_SQ, "  ", " Dock ")
+    if step > 1 then item(C_BG, "1:", step .. " ") end
   else
-    ui.dimText(mx + 2, legY, "## Zone  . Done  [] Unit", mw - 4)
+    ui.dimText(mx + 2, legY, "## Dig  . Clear  ?? Unseen  :: Sight", mw - 4)
   end
 end
 
@@ -201,7 +224,7 @@ local function promptRemoteTaskModal(ui, sound, unit, sendCmdFn)
     local actionRow = #fields + 1
     if sel > actionRow then sel = actionRow end
 
-    ui.box(bx, by, bw, bh, "ASSIGN TASK // " .. (unit.name or "UNIT"))
+    ui.box(bx, by, bw, bh, "ASSIGN TASK // " .. (unit.name or "UNIT") .. " | SHIFT = x10")
     for i = 1, #fields do
       ui.menuRow(bx + 2, by + 1 + i, bw - 4, fields[i].label, fields[i].val, sel == i, 12)
     end
@@ -227,6 +250,7 @@ local function promptRemoteTaskModal(ui, sound, unit, sendCmdFn)
       if sel == actionRow then btnSel = (btnSel - 1 + d) % #btns + 1
       else
         local fk = fields[sel].key
+        if fk == "width" or fk == "length" or fk == "height" or fk == "startY" then d = d * ui.step() end
         if fk == "mode" then draft.mode = isRoom and "quarry" or "room"
         elseif fk == "width" then draft.width = math.max(1, math.min(128, draft.width + d))
         elseif fk == "length" then draft.length = math.max(1, math.min(128, draft.length + d))
@@ -353,7 +377,7 @@ function M.showUnitDetail(ctx, unit)
         rowY = rowY + 2
       end
 
-      local stColor = (not online and C_ERR) or ((st == "DIGGING" or st == "MOVING") and C_YELLOW) or C_OK
+      local stColor = (not online and C_ERR) or ((st == "DIGGING" or st == "MOVING" or st == "SCOUTING") and C_YELLOW) or C_OK
       ui.text(rx, rowY, "Unit  : " .. padRight(unit.name or "UNIT", 16), false, rw)
       ui.colorText(rx + 25, rowY, "[" .. st .. "]", stColor, C_BG, math.max(0, rw - 25))
       ui.text(rx, rowY + 1, string.format("Task  : %s", t.task or "NONE"), false, rw)
@@ -506,7 +530,7 @@ function M.drawConnectionsView(ctx, selIdx)
           ui.badge(stX, ry, "!", isCrit and 0xFFFFFF or 0x000000, isCrit and C_ERR or C_YELLOW)
           ui.colorText(stX + 4, ry, padRight(st, colStatW - 5), isCrit and C_ERR or C_YELLOW, C_BG)
         else
-          local stCol = (st == "DIGGING" or st == "MOVING") and C_YELLOW or C_OK
+          local stCol = (st == "DIGGING" or st == "MOVING" or st == "SCOUTING") and C_YELLOW or C_OK
           ui.colorText(stX + 1, ry, "*", stCol, C_BG)
           ui.colorText(stX + 4, ry, padRight(st, colStatW - 5), stCol, C_BG)
         end

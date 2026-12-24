@@ -121,6 +121,18 @@ if P.terrain == "wild" then -- hilly forest floor: moss, trees, slopes up to 5 b
     end
   end
 end
+if P.terrain == "islands" then -- mostly air: scattered mounds of different height on a flat floor P.ground below the dock
+  local g = P.ground or 9
+  for x = b.minX - PAD, b.maxX + PAD do for z = b.minZ - PAD, b.maxZ + PAD do
+    if math.abs(x) + math.abs(z) > 2 then for y = -1, -g, -1 do set(x, y, z, false) end end
+  end end
+  for _ = 1, math.max(2, math.floor((b.maxX - b.minX + 1) * (b.maxZ - b.minZ + 1) / (P.per or 260))) do
+    local cx, cz, r, top = ri(b.minX, b.maxX), ri(b.minZ, b.maxZ), 0.6 + rnd() * 3.2, ri(1, g - 1)
+    for dx = -4, 4 do for dz = -4, 4 do
+      if dx * dx + dz * dz <= r * r then for y = -top - math.floor(math.sqrt(dx * dx + dz * dz)), -g, -1 do set(cx + dx, y, cz + dz, y > -5 and "dirt" or "stone") end end
+    end end
+  end
+end
 if P.ravine then P.ravine = math.min(P.ravine, depth - 6) end -- never through the bedrock
 if P.ravine then -- a cleft through the area, open to the sky, with lava on its floor; the dock stands on solid ground
   local mid = b.minX + math.floor((b.maxX - b.minX) * 0.6)
@@ -336,6 +348,7 @@ local geo = {
     for iy = 0, h - 1 do for iz = 0, d - 1 do for ix = 0, w - 1 do
       local lx, lz = w2l(x + ix, z + iz)
       local k = get(R.x + lx, R.y + y + iy, R.z + lz)
+      if P.loadR and math.max(math.abs(lx), math.abs(lz)) > P.loadR then k = nil end -- not loaded by the server: looks like air
       local v = 0
       if lx == 0 and lz == 0 and y + iy == 0 then v = 2 + 0 -- the robot itself is a block
       elseif k then
@@ -501,6 +514,7 @@ local mainFn = assert(load(P.files.main, "@main", "t", env))
 local ok, err = pcall(mainFn)
 if S.crashed then -- reboot: fresh modules, same world and disk, auto-resume
   S.crashed, S.rebooted, S.err = false, true, nil
+  if not disk["/maxim/digger_state.lua"] and not disk["/maxim/digger_state.lua.tmp"] then finished = true end -- the job was already done: it waits in the menu
   S.crashPose = R.x .. "," .. R.y .. "," .. R.z
   S.believed = nv.pos.x .. "," .. nv.pos.y .. "," .. nv.pos.z; S.log[#S.log + 1] = "[POWER CUT] at " .. S.crashPose
   for _, n in ipairs({ "tools", "tasks", "nav", "radar", "state", "config", "loot", "charger", "autopilot" }) do loaded[n] = nil end

@@ -55,8 +55,10 @@ local function getRadar()
   return radar
 end
 
+M.map = nil -- the layer map the digger works with right now (shown on COMPLEX)
+
 function M.releaseRadar()
-  radar = nil
+  radar, M.map = nil, nil
   package.loaded["radar"] = nil
   computer.freeMemory()
 end
@@ -82,7 +84,7 @@ function M.calibrateCompassByMove()
   end
   return r.calibrateCompassByMove()
 end
-function M.surveyPass(plan, markAll) return M.isCompassCalibrated() and radar.surveyPass(plan, markAll) or nil end
+function M.eyes() return M.isCompassCalibrated() and radar or nil end -- scanner module, once it knows its direction
 function M.leftCount() return radar and radar.leftCount() or 0 end
 function M.cleanLeftovers(wideOk, onStatus, checkServiceFn, minHits)
   if not M.isCompassCalibrated() then return 0, "ok" end
@@ -101,7 +103,9 @@ end
 -- Exact worst-case energy needed to safely walk home from current (x, y, z) with buffer
 function M.returnEnergyNeeded()
   local dist = math.abs(M.pos.x) + math.abs(M.pos.y) + math.abs(M.pos.z)
-  return (dist * 26) + 2500 + M.reserve
+  local pillar = 0 -- a dock in the middle of the pit without a Hover Upgrade: the way up is built block by block
+  if zone and not cfg.hasHoverUpgrade and not tasks.isOnBoundaryXZ(zone.b, 0, 0) then pillar = math.abs(M.pos.y) * 300 end
+  return (dist * 26) + pillar + 2500 + M.reserve
 end
 
 function M.needsLowEnergyReturn()
@@ -631,7 +635,8 @@ local function walkHome(plan, ctx)
       if not M.moveToXZ(0, 0, first) then M.moveToXZ(0, 0, first == "x" and "z" or "x") end
     else
       local top = math.min(-1, ctx.startY - 1)
-      if ctx.passIdx > 1 then M.moveToY(math.min(top, M.pos.y + 3)) end -- finished layer above: free way
+      if ctx.baseY then M.moveToY(math.min(top, ctx.baseY + (ctx.passIdx > 1 and 3 or 0))) -- below the layer: back up first
+      elseif ctx.passIdx > 1 then M.moveToY(math.min(top, M.pos.y + 3)) end -- finished layer above: free way
       local sx, sz = shaftXZ(b)
       if not M.moveToXZ(sx, sz, first) then M.moveToXZ(sx, sz, first == "x" and "z" or "x") end
       if not climb(top, b) then pillar(top) end -- then along the wall / under the ceiling to the dock column
@@ -699,8 +704,9 @@ function M.goToWork(target, plan, passInfo, ctx, fresh, wide)
     local lvl = passInfo.walkY
     if up then
       if ctx.passIdx > 1 then lvl = (passInfo.walkY > 8) and passInfo.yMax or passInfo.walkY - 3 end
-    elseif ctx.passIdx > 1 then
-      lvl = math.min(ctx.startY - 1, passInfo.walkY + 3)
+    else
+      lvl = ctx.baseY or lvl
+      if ctx.passIdx > 1 then lvl = math.min(ctx.startY - 1, lvl + 3) end
     end
     local ok, err = M.moveToY(lvl)
     if not ok then return false, err end

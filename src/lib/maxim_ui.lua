@@ -280,6 +280,9 @@ end
 local MENU_KEYS = {}
 for _, n in ipairs({ "up", "down", "left", "right", "w", "a", "s", "d" }) do MENU_KEYS[keyboard.keys[n]] = true end
 
+-- Step for number fields: 1, or 10 while Shift is held
+function M.step() return keyboard.isShiftDown() and 10 or 1 end
+
 function M.waitKey(timeout, textMode)
   local deadline = (timeout ~= nil) and (computer.uptime() + timeout) or nil
   while true do

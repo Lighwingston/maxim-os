@@ -74,6 +74,8 @@ function M.sendTelemetry(job, curPlan, curPassInfo, logs, stateLabel, force)
     end
   end
 
+  local eyes, seenQ, seen = nav.eyes(), nil, nil
+  if eyes and nav.map and job.active then seenQ, seen = eyes.picture(nav.map) end
   local logTail = {}
   for i = math.max(1, #logs - 4), #logs do
     table.insert(logTail, logs[i])
@@ -101,6 +103,7 @@ function M.sendTelemetry(job, curPlan, curPassInfo, logs, stateLabel, force)
     pSteps = totalSteps, pDone = doneSteps,
     axis = plan and plan.axis or "x",
     aoe = plan and plan.aoe or tools.getMaxAoe(),
+    eye = eyes and 32 or 0, sq = seenQ, sm = seen, -- how far it sees, and what it has seen of this layer
     pk = plan and plan.key or 1, -- serpentine variant, lets COMPLEX redraw the same lanes
     task = activeTask and tasks.formatSummary(activeTask) or "NONE",
     mode = activeTask and activeTask.mode or "idle",

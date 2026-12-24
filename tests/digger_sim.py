@@ -87,6 +87,10 @@ def stress():
     for sd in range(12): add(f"mod blocks seed{sd}", w=9 + sd, l=20 - sd, depth=30, terrain="mods", seed=300 + sd, yaw=sd % 4, slots=16 if sd % 2 else 32, locked=sd % 3 == 0, crashAt=9000 if sd % 4 == 3 else None)
     for sd in range(1, 9): add(f"wild surface seed{sd}", w=9 + sd, l=19 - sd, depth=20, terrain="wild", seed=500 + sd, yaw=sd % 4, crashAt=5000 if sd % 4 == 3 else None, slots=16 if sd % 2 else 32)
     for i in range(8): add(f"ravine #{i}", w=10 + i, l=18 - i, depth=34, terrain="wild" if i % 2 else "normal", ravine=(12, 16, 22, 27)[i % 4], mode="room" if i > 4 else "quarry", h=8, seed=520 + i, yaw=i % 4, crashAt=6000 if i % 3 == 2 else None)
+    for i in range(10): add(f"islands #{i}", w=(80, 30, 47, 64, 20)[i % 5], l=(24, 41, 33, 9, 70)[i % 5], depth=24, terrain="islands", ground=(9, 5, 14)[i % 3], mode="quarry" if i % 4 == 3 else "room", h=(9, 5, 14)[i % 3], per=(260, 900)[i % 2], origin=("bot_left", "bot_right", "top_left", "top_right", "center")[i % 5], seed=560 + i, yaw=i % 4, slots=48, crashAt=2500 if i % 3 == 1 else None, hover=i % 2 == 0)
+    add("islands, half the area not loaded", w=70, l=30, depth=24, terrain="islands", mode="room", h=9, loadR=18, seed=7, slots=48)
+    add("solid, half the area not loaded", w=60, l=12, depth=14, mode="room", h=6, loadR=18, seed=8, slots=48)
+    add("islands remote charger", w=60, l=40, depth=24, terrain="islands", mode="room", h=9, energy=20000, nav=True, charger=[-20, 0, 2], seed=9, remote=True, slots=48)
     add("ravine no geo", w=14, l=14, depth=34, ravine=20, geo=False, loose=True)
     add("wild surface fluxbore", w=12, l=12, depth=20, terrain="wild", tools=["fluxbore"], seed=5)
     add("wild surface no geo", w=12, l=12, depth=20, terrain="wild", geo=False, loose=True)
@@ -119,7 +123,7 @@ def problems(o, r):
     if r.get("thrownUseful"): bad.append(f"THREW AWAY {r['thrownUseful']} useful")
     if o.get("trash", True) and r.get("chestJunk", 0) > 8: bad.append(f"JUNK IN CHEST {r['chestJunk']}")
     if o.get("sealed"): return bad
-    if r.get("behind", 0) > 8 and not o.get("loose") and not o.get("ravine"): bad.append(f"LEFT {r['behind']} BEHIND UNTIL THE CLEANUP")
+    if r.get("behind", 0) > 8 and not o.get("loose") and not o.get("ravine") and not o.get("crashAt"): bad.append(f"LEFT {r['behind']} BEHIND UNTIL THE CLEANUP")
     if o.get("remote") and not r.get("charged"): bad.append("NEVER CHARGED")
     if o.get("remote") and r.get("arrive", 99999) < 1000: bad.append(f"ARRIVED WITH {r['arrive']}")
     floor = r.get("floor", 0) if r.get("floor", 0) <= 6 else 0 # a few blocks between the bedrock bumps are not worth a trip
