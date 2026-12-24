@@ -128,8 +128,8 @@ function M.header(title, rightText)
   if isColor then
     setColors(0x16140D, 0xE6E6E6)
     gpu.set(1, 1, padRight(line, screenW))
-    setColors(0xF5B800, 0x000000)
-    gpu.set(1, 1, " " .. M.BRAND .. " ")
+    setColors(0x16140D, 0xF5B800)
+    gpu.set(2, 1, M.BRAND)
   else
     setColors(theme.invBg, theme.invFg)
     gpu.set(1, 1, padRight(line, screenW))
@@ -262,7 +262,7 @@ local function inputFilter(ev, _, arg1)
   return false
 end
 
-function M.waitKey(timeout)
+function M.waitKey(timeout, textMode)
   local deadline = (timeout ~= nil) and (computer.uptime() + timeout) or nil
   while true do
     local waitT = deadline and math.max(0, deadline - computer.uptime()) or nil
@@ -283,17 +283,25 @@ function M.waitKey(timeout)
       return "touch", math.floor(p2 or 0), math.floor(p3 or 0)
     elseif ev == "key_down" then
       local char, code = p2, p3
-      if code == keyboard.keys.up or code == keyboard.keys.w then return "up" end
-      if code == keyboard.keys.down or code == keyboard.keys.s then return "down" end
-      if code == keyboard.keys.left or code == keyboard.keys.a then return "left" end
-      if code == keyboard.keys.right or code == keyboard.keys.d then return "right" end
       if code == keyboard.keys.enter or code == keyboard.keys.numpadenter then return "enter" end
-      if code == keyboard.keys.back or code == keyboard.keys.escape then return "back" end
-      if code == keyboard.keys.space then return "space" end
-      if code == keyboard.keys.tab then return "tab" end
+      if code == keyboard.keys.back then return "back" end
+      if code == keyboard.keys.escape then return "esc" end
       if code == keyboard.keys.delete then return "delete" end
+      if code == keyboard.keys.tab then return "tab" end
+      if not textMode then
+        if code == keyboard.keys.up or code == keyboard.keys.w then return "up" end
+        if code == keyboard.keys.down or code == keyboard.keys.s then return "down" end
+        if code == keyboard.keys.left or code == keyboard.keys.a then return "left" end
+        if code == keyboard.keys.right or code == keyboard.keys.d then return "right" end
+        if code == keyboard.keys.space then return "space" end
+      else
+        if code == keyboard.keys.up then return "up" end
+        if code == keyboard.keys.down then return "down" end
+        if code == keyboard.keys.left then return "left" end
+        if code == keyboard.keys.right then return "right" end
+      end
       if char and char >= 32 and char <= 126 then
-        return string.lower(string.char(char))
+        return textMode and string.char(char) or string.lower(string.char(char))
       end
       return nil
     end
@@ -358,7 +366,7 @@ function M.modal(title, lines, buttons, countdownSec, opts)
       deadline = nil; sel = sel % #buttons + 1
     elseif key == "enter" or key == "space" then
       return sel
-    elseif key == "back" or key == "q" then
+    elseif key == "back" or key == "esc" or key == "q" then
       return #buttons
     elseif key ~= nil and key ~= "touch" and key ~= "pair_req" and key ~= "pair_done" then
       deadline = nil

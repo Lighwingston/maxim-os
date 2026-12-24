@@ -308,7 +308,7 @@ local function promptRenameModal(ui, sound, unit, sendCmdFn, saveFleetFn)
     ui.text(bx + 2, by + 2, "Callsign (max 16):", false, bw - 4)
     ui.colorText(bx + 2, by + 4, " " .. padRight(buf .. "_", bw - 6), 0x000000, C_YELLOW, bw - 4)
     ui.dimText(bx + 2, by + 6, "[Enter] Save  [Bksp] Del  [Esc] Cancel", bw - 4)
-    local k = ui.waitKey(0.5)
+    local k = ui.waitKey(0.5, true)
     if k == "enter" then
       if #buf > 0 then
         unit.name = buf
@@ -318,8 +318,10 @@ local function promptRenameModal(ui, sound, unit, sendCmdFn, saveFleetFn)
         sound.confirm()
       end
       return
+    elseif k == "esc" then
+      return
     elseif k == "back" then
-      if #buf > 0 then buf = buf:sub(1, #buf - 1) else return end
+      if #buf > 0 then buf = buf:sub(1, #buf - 1) end
     elseif k and #k == 1 and #buf < 16 then
       buf = buf .. string.upper(k)
     end

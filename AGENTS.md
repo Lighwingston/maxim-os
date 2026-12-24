@@ -104,4 +104,4 @@
 
 ## Latest change
 
-Shipped `BUILD 0.3.5`: fixed robot reconnect after picking up & re-placing (persistent `unitId` + HMAC lookup + broadcast signed `PING` when offline or pressing `[G] Ping`, auto-healing new computer/modem UUIDs in `paired.lua`), and eliminated `COMPLEX` screen flickering by switching to dirty-flag in-place redraws (no full `ui.clear()` every second).
+Shipped `BUILD 0.3.6`: replaced automatic pairing with manual Host Discovery (`DISCOVER` -> `HOST_INFO` list on robot) + Mutual Dual-PIN Verification (robot & PC each generate a 4-digit PIN, both must be entered on the opposite machine to derive the shared session secret), added `3: SETTINGS` tab to `COMPLEX` (visible host name, discoverable toggle, sound, timeout, exit confirmation), and changed `MAXIM-ELECTRONICS` header title to yellow text (`#F5B800`) on dark bar (`#16140D`).
