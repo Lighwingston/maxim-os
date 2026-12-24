@@ -137,7 +137,7 @@ end
 if targetRoot == "" then
   -- Direct local install
   writeFile("/home/digger.lua", 'dofile("/maxim/digger.lua")\n')
-  writeFile("/home/.shrc", "/maxim/boot.lua && /maxim/digger.lua\n")
+  writeFile("/home/.shrc", "/maxim/boot.lua\n/maxim/digger.lua\n")
   print("[OK  ] Installed locally. Reboot to start.")
 else
   -- Floppy install: generate self-contained robot deploy script
@@ -206,7 +206,7 @@ else
     'local fl = io.open("/home/digger.lua", "wb")',
     'if fl then fl:write(\'dofile("/maxim/digger.lua")\\n\'); fl:close() end',
     'local fs_sh = io.open("/home/.shrc", "wb")',
-    'if fs_sh then fs_sh:write("/maxim/boot.lua && /maxim/digger.lua\\n"); fs_sh:close() end',
+    'if fs_sh then fs_sh:write("/maxim/boot.lua\\n/maxim/digger.lua\\n"); fs_sh:close() end',
     'if fs.exists("/home/maxim") then pcall(fs.remove, "/home/maxim") end',
     'for name in fs.list("/maxim") do if name and name:sub(-4) == ".tmp" then pcall(fs.remove, "/maxim/" .. name) end end',
     'if failed == 0 and fs.exists("/maxim/boot.lua") then',

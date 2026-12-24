@@ -1,6 +1,14 @@
 -- MAXIM-ELECTRONICS // DIGGER
 -- 3x3 AoE & 1x1 excavation controller with strict task-area tracking & resume.
 
+do
+  local fs = require("filesystem")
+  if fs.exists("/tmp/.maxim_shell") then
+    fs.remove("/tmp/.maxim_shell")
+    return
+  end
+end
+
 package.path = "/maxim/?.lua;" .. package.path
 
 local computer = require("computer")
