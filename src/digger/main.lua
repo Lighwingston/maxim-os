@@ -106,7 +106,7 @@ local function performHomeService(task, plan, reason)
     sound.homeTrip()
   end
 
-  nav.returnHome(plan.bounds)
+  nav.returnHome(plan.bounds, plan.aoe == 3)
   job.atHome = true
   job.trips = job.trips + 1
   saveCheckpoint()
@@ -230,12 +230,10 @@ local function runTask(task)
           end
         end
 
-        -- Vertical clearing (instant no-op on air; catches mixed dirt/stone leftovers)
-        if passInfo.digUp then
-          nav.digUp()
-        end
-        if passInfo.digDown then
-          local okD, errD = nav.digDown()
+        -- Smart vertical clearing: if 3x3 just swept forward, pre-swaps to opposite tool
+        -- BEFORE swinging on leftover dirt/stone above/below (zero wasted hammer-on-dirt swings).
+        if passInfo.digUp or passInfo.digDown then
+          local okD, errD = nav.digVerticalAfterForward(passInfo.digUp, passInfo.digDown, plan.aoe == 3)
           if not okD and errD == "bedrock" then
             bedrockHits = bedrockHits + 1
           end
@@ -268,13 +266,13 @@ local function runTask(task)
         if key == "p" then
           addLog("Paused -> Home")
           -- Return Home FIRST, then save checkpoint so saved pose is (0,0,0,0) with exact lane/step!
-          nav.returnHome(plan.bounds)
+          nav.returnHome(plan.bounds, plan.aoe == 3)
           job.atHome = true
           saveCheckpoint()
           return "paused"
         elseif key == "h" then
           addLog("Aborted -> Home")
-          nav.returnHome(plan.bounds)
+          nav.returnHome(plan.bounds, plan.aoe == 3)
           job.atHome = true
           return "aborted"
         end
@@ -355,8 +353,9 @@ local function runQueue(isFreshStart)
     end
   end
 
-  local lastBounds = tasks.computeBounds(job.queue[#job.queue])
-  nav.returnHome(lastBounds)
+  local lastTask = job.queue[#job.queue]
+  local lastPlan = tasks.buildScanPlan(lastTask, tools.getMaxAoe())
+  nav.returnHome(lastPlan.bounds, lastPlan.aoe == 3)
   nav.dumpToChest()
   clearCheckpoint()
   sound.complete()

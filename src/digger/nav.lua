@@ -134,6 +134,51 @@ function M.digDown()
   return smartDig(robot.detectDown, robot.swingDown)
 end
 
+-- Smart vertical cleanup after stepping into a cell in 3x3 mode:
+-- If our 3x3 tool just swept this column forward (M.lastMoveDug == true), any block
+-- STILL detected directly above or below MUST be the opposite material (e.g., dirt/gravel
+-- left behind by a 3x3 Hammer, or stone left behind by a 3x3 Excavator).
+-- Pre-swap BEFORE swinging so we clear the entire 3x3 patch in 1 swing, then restore
+-- the forward tool if solid rock/dirt waits ahead.
+function M.digVerticalAfterForward(wantUp, wantDown, isAoe3)
+  local hasUp = wantUp and select(1, robot.detectUp())
+  local hasDown = wantDown and select(1, robot.detectDown())
+  if not hasUp and not hasDown then
+    return true, "clear"
+  end
+
+  local preSwapped = false
+  local prevKind = nil
+  if isAoe3 and M.lastMoveDug and tools and tools.hasController() then
+    prevKind = tools.getCurrentType()
+    local alt = (prevKind == "stone") and "soft" or "stone"
+    if tools.hasKind(alt, cfg.minToolDurability) then
+      if tools.equipKind(alt, cfg.minToolDurability) then
+        preSwapped = true
+      end
+    end
+  end
+
+  if hasUp then
+    M.digUp()
+  end
+
+  local okD, errD = true, "clear"
+  if hasDown then
+    okD, errD = M.digDown()
+  end
+
+  -- Restore forward lane tool immediately if we pre-swapped and a block is ahead
+  if preSwapped and prevKind and tools.getCurrentType() ~= prevKind then
+    local ahead = robot.detect()
+    if ahead then
+      tools.equipKind(prevKind, cfg.minToolDurability)
+    end
+  end
+
+  return okD, errD
+end
+
 -- Place 1 temporary block below if hover flight limit is reached over a deep cave
 local function tryBridgeDown()
   if not component.isAvailable("inventory_controller") then return false end
@@ -287,36 +332,59 @@ function M.moveToY(ty, canDig)
   return true
 end
 
--- Find nearest solid boundary wall for hoverless vertical climbing
-local function nearestWallXZ(x, z, bounds)
-  local dMinX = math.abs(x - bounds.minX)
-  local dMaxX = math.abs(x - bounds.maxX)
-  local dMinZ = math.abs(z - bounds.minZ)
-  local dMaxZ = math.abs(z - bounds.maxZ)
+-- Clamp (x, z) to the safe inner box [minX+1..maxX-1, minZ+1..maxZ-1] when 3x3 AoE is active,
+-- guaranteeing vertical climbs/descents can NEVER dig outside the requested WxL bounds.
+local function safeInnerXZ(x, z, bounds, isAoe3)
+  if not bounds then return x, z end
+  local loX, hiX = bounds.minX, bounds.maxX
+  local loZ, hiZ = bounds.minZ, bounds.maxZ
+  if isAoe3 and bounds.width >= 3 then
+    loX, hiX = bounds.minX + 1, bounds.maxX - 1
+  end
+  if isAoe3 and bounds.length >= 3 then
+    loZ, hiZ = bounds.minZ + 1, bounds.maxZ - 1
+  end
+  return math.max(loX, math.min(hiX, x)), math.max(loZ, math.min(hiZ, z))
+end
+
+-- Find nearest safe-inner wall coordinate for hoverless vertical climbing
+local function nearestWallXZ(x, z, bounds, isAoe3)
+  local loX, hiX = bounds.minX, bounds.maxX
+  local loZ, hiZ = bounds.minZ, bounds.maxZ
+  if isAoe3 and bounds.width >= 3 then
+    loX, hiX = bounds.minX + 1, bounds.maxX - 1
+  end
+  if isAoe3 and bounds.length >= 3 then
+    loZ, hiZ = bounds.minZ + 1, bounds.maxZ - 1
+  end
+  local dMinX = math.abs(x - loX)
+  local dMaxX = math.abs(x - hiX)
+  local dMinZ = math.abs(z - loZ)
+  local dMaxZ = math.abs(z - hiZ)
   local best = math.min(dMinX, dMaxX, dMinZ, dMaxZ)
-  local cx = math.max(bounds.minX, math.min(bounds.maxX, x))
-  local cz = math.max(bounds.minZ, math.min(bounds.maxZ, z))
-  if best == dMinX then return bounds.minX, cz end
-  if best == dMaxX then return bounds.maxX, cz end
-  if best == dMinZ then return cx, bounds.minZ end
-  return cx, bounds.maxZ
+  local cx = math.max(loX, math.min(hiX, x))
+  local cz = math.max(loZ, math.min(hiZ, z))
+  if best == dMinX then return loX, cz end
+  if best == dMaxX then return hiX, cz end
+  if best == dMinZ then return cx, loZ end
+  return cx, hiZ
 end
 
 -- Safe Return-to-Home:
--- With Hover Upgrade: fly straight to shaft (0, y, 0) and climb to (0, 0, 0).
--- Without Hover Upgrade: climb nearest solid boundary wall up to Y=0 (surface), then walk to (0,0,0)
--- without digging horizontally at Y=0 so Home Chest/Charger are never broken.
-function M.returnHome(bounds)
+-- ALL vertical climbing happens strictly inside safeInnerXZ so a 3x3 tool can NEVER
+-- punch through the outer wall (fixes 17x17 over-dig on 16x16 areas).
+-- Final surface step to (0, 0, 0) at Y=0 uses canDig=false to protect Home Chest/Charger.
+function M.returnHome(bounds, isAoe3)
   if M.pos.y < 0 then
+    local sx, sz
     if not cfg.hasHoverUpgrade and bounds and M.pos.y < -6 then
-      local wx, wz = nearestWallXZ(M.pos.x, M.pos.z, bounds)
-      M.moveToXZ(wx, wz, true)
-      M.moveToY(0, true)
-      M.moveToXZ(0, 0, false)
+      sx, sz = nearestWallXZ(M.pos.x, M.pos.z, bounds, isAoe3)
     else
-      M.moveToXZ(0, 0, true)
-      M.moveToY(0, true)
+      sx, sz = safeInnerXZ(0, 0, bounds, isAoe3)
     end
+    M.moveToXZ(sx, sz, true)
+    M.moveToY(0, true)
+    M.moveToXZ(0, 0, false)
   else
     M.moveToY(0, true)
     M.moveToXZ(0, 0, false)
@@ -326,23 +394,18 @@ function M.returnHome(bounds)
 end
 
 -- Safe Go-to-Work:
--- When descending from Home (0,0,0) into a downward pit:
--- - If 3x3 AoE and Home (0,0) sits on a corner/edge of bounds, step inward along surface Y=0
---   to target's inner column FIRST so swinging down never breaks blocks outside the corner.
--- - Otherwise descend straight down Home shaft (0,0,0) to protect Y=0 dock blocks.
+-- When descending from Home (0,0,0) into a downward pit, always step along clear surface Y=0
+-- into the safe inner box FIRST so 3x3 downward swings stay 100% inside [minX..maxX, minZ..maxZ].
 function M.goToWork(target, bounds, isAoe3)
   if M.pos.y == 0 and M.pos.x == 0 and M.pos.z == 0 and target.y < 0 then
-    local onEdge = bounds and (0 == bounds.minX or 0 == bounds.maxX or 0 == bounds.minZ or 0 == bounds.maxZ)
-    if isAoe3 and onEdge then
-      -- Move horizontally along clear Y=0 surface into the inner starting column before descending
-      M.moveToXZ(target.x, target.z, false)
-      M.moveToY(target.y, true)
-    else
-      M.moveToY(target.y, true)
-      M.moveToXZ(target.x, target.z, true)
+    local sx, sz = safeInnerXZ(0, 0, bounds, isAoe3)
+    if sx ~= 0 or sz ~= 0 then
+      M.moveToXZ(sx, sz, false)
     end
+    M.moveToY(target.y, true)
+    M.moveToXZ(target.x, target.z, true)
   elseif not cfg.hasHoverUpgrade and bounds and target.y < -6 and M.pos.y > target.y + 6 then
-    local wx, wz = nearestWallXZ(target.x, target.z, bounds)
+    local wx, wz = nearestWallXZ(target.x, target.z, bounds, isAoe3)
     M.moveToXZ(wx, wz, true)
     M.moveToY(target.y, true)
     M.moveToXZ(target.x, target.z, true)

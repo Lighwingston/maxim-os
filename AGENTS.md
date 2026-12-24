@@ -103,4 +103,4 @@
 
 ## Latest change
 
-Upgraded `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.106`): corner-first default (`BOT-LEFT`, `BOT-RIGHT`, `TOP-LEFT`, `TOP-RIGHT`, `CENTER`), nearest-corner pass start + inner-column 3×3 descent (zero backwards digging), surface Excavator pre-equip, and instant pickup-based Hammer ↔ Excavator switching.
+Upgraded `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.107`): strict inner-shaft `returnHome`/`goToWork` (eliminates 17×17 boundary over-dig on 16×16 areas) and deductive 3×3 vertical tool pre-swap (switches Hammer ↔ Excavator *before* swinging on leftover dirt/stone above/below).
