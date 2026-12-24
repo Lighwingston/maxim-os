@@ -65,22 +65,24 @@ local function runBoot()
       sound.bootShell()
       ui.cleanup()
       print("MAXIM-ELECTRONICS: Shell mode. Run 'digger' to start.")
-      os.exit(1)
-      return
+      return false
     elseif k == "enter" or k == "space" then
       break
     end
   end
 
-  -- Exit cleanly so OpenOS frees 100% of boot.lua's RAM before .shrc launches /maxim/digger.lua!
+  -- Release boot-only modules so OpenOS frees 100% of boot.lua's RAM before .shrc launches digger.lua
   package.loaded["updater"] = nil
   updater = nil
   computer.freeMemory()
-  os.exit(0)
+  return true
 end
 
-local ok, err = xpcall(runBoot, debug.traceback)
+local ok, res = xpcall(runBoot, debug.traceback)
 if not ok then
   ui.cleanup()
-  io.stderr:write("SYSTEM FAULT:\n" .. tostring(err) .. "\n")
+  io.stderr:write("SYSTEM FAULT:\n" .. tostring(res) .. "\n")
+  os.exit(1)
+elseif not res then
+  os.exit(1)
 end
