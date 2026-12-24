@@ -1,25 +1,56 @@
--- MAXIM-ELECTRONICS // Media & Network Auto-Updater
--- Detects newer builds on inserted floppies (/mnt/*) and applies updates via BIOS UI.
+-- MAXIM-ELECTRONICS // Universal Media & Network Auto-Updater (DIGGER & COMPLEX)
+-- Detects machine role (`digger` vs `complex`), checks mounted floppies (/mnt/*)
+-- for newer builds, and updates only the files needed for that unit (keeps robot disk tiny!).
 
 local filesystem = require("filesystem")
+local component = require("component")
 local computer = require("computer")
 
 local M = {}
 
-local UPDATE_FILES = {
-  "/maxim/version.lua",
-  "/maxim/ui.lua",
-  "/maxim/sound.lua",
-  "/maxim/updater.lua",
-  "/maxim/boot.lua",
-  "/maxim/config.lua",
-  "/maxim/state.lua",
-  "/maxim/tools.lua",
-  "/maxim/radar.lua",
-  "/maxim/nav.lua",
-  "/maxim/tasks.lua",
-  "/maxim/digger.lua",
+local FILES_COMMON = {
+  { dst = "/maxim/version.lua" },
+  { dst = "/maxim/ui.lua" },
+  { dst = "/maxim/sound.lua" },
+  { dst = "/maxim/net.lua" },
+  { dst = "/maxim/updater.lua" },
+  { dst = "/maxim/boot.lua" },
+  { dst = "/maxim/tasks.lua" },
 }
+
+local FILES_DIGGER = {
+  { dst = "/maxim/config.lua", keep = true },
+  { dst = "/maxim/state.lua" },
+  { dst = "/maxim/tools.lua" },
+  { dst = "/maxim/radar.lua" },
+  { dst = "/maxim/nav.lua" },
+  { dst = "/maxim/remote.lua" },
+  { dst = "/maxim/digger.lua" },
+}
+
+local FILES_COMPLEX = {
+  { dst = "/maxim/complex_config.lua", keep = true },
+  { dst = "/maxim/complex_robots.lua" },
+  { dst = "/maxim/complex.lua" },
+}
+
+function M.detectRole()
+  if filesystem.exists("/maxim/role.lua") then
+    local ok, r = pcall(dofile, "/maxim/role.lua")
+    if ok and type(r) == "string" then return r end
+  end
+  if component.isAvailable("robot") then return "digger" end
+  if filesystem.exists("/maxim/complex.lua") then return "complex" end
+  return "digger"
+end
+
+local function getRoleFiles(role)
+  local out = {}
+  for i = 1, #FILES_COMMON do table.insert(out, FILES_COMMON[i]) end
+  local extra = (role == "complex") and FILES_COMPLEX or FILES_DIGGER
+  for i = 1, #extra do table.insert(out, extra[i]) end
+  return out
+end
 
 local function loadVersionFile(path)
   if not filesystem.exists(path) then return nil end
@@ -45,19 +76,21 @@ function M.localVersion()
   }
 end
 
--- Scan mounted removable media (/mnt/*) for a newer MAXIM-ELECTRONICS build
 function M.checkMedia()
   local cur = M.localVersion()
+  local role = M.detectRole()
+  local reqFile = (role == "complex") and "/maxim/complex.lua" or "/maxim/digger.lua"
   local rootFs = filesystem.get("/")
   local rootAddr = rootFs and rootFs.address or nil
   for proxy, path in filesystem.mounts() do
     if path and path:sub(1, 5) == "/mnt/" and (not rootAddr or proxy.address ~= rootAddr) then
       local ver = loadVersionFile(path .. "/maxim/version.lua")
-      if ver and ver.build > cur.build then
+      if ver and ver.build > cur.build and filesystem.exists(path .. reqFile) then
         return {
           mount = path,
           remote = ver,
           current = cur,
+          role = role,
         }
       end
     end
@@ -87,20 +120,18 @@ local function copyFile(src, dst)
   return true
 end
 
--- Remove temporary/obsolete files on robot drive to save disk space
 function M.cleanupDrive()
   local junk = {
     "/home/maxim",
     "/maxim/digger_state.lua.tmp",
-    "/tmp",
+    "/maxim/paired.lua.tmp",
   }
   for i = 1, #junk do
     local p = junk[i]
-    if p ~= "/tmp" and filesystem.exists(p) then
+    if filesystem.exists(p) then
       pcall(filesystem.remove, p)
     end
   end
-  -- Clean any leftover *.tmp files inside /maxim/
   if filesystem.exists("/maxim") then
     for name in filesystem.list("/maxim") do
       if name and name:sub(-4) == ".tmp" then
@@ -110,20 +141,22 @@ function M.cleanupDrive()
   end
 end
 
--- Apply update from media with live BIOS UI progress bar; preserves /maxim/config.lua
 function M.applyFromMedia(ui, sound, info, forceConfig)
   local w, h = ui.size()
   local mount = info.mount
-  local total = #UPDATE_FILES
+  local role = info.role or M.detectRole()
+  local files = getRoleFiles(role)
+  local total = #files
   local failed = 0
 
   for i = 1, total do
-    local rel = UPDATE_FILES[i]
+    local item = files[i]
+    local rel = item.dst
     local src = mount .. rel
-    local skip = (rel == "/maxim/config.lua" and filesystem.exists(rel) and not forceConfig)
+    local skip = (item.keep and filesystem.exists(rel) and not forceConfig)
 
     ui.header("SYSTEM UPDATE", info.remote.label)
-    ui.box(1, 2, w, h - 3, "INSTALLING UPDATE")
+    ui.box(1, 2, w, h - 3, "INSTALLING UPDATE (" .. string.upper(role) .. ")")
     ui.text(3, 4, "From : " .. info.current.label, false, w - 4)
     ui.text(3, 5, "To   : " .. info.remote.label, false, w - 4)
     ui.text(3, 7, (skip and "Keep : " or "Copy : ") .. rel, false, w - 4)
@@ -141,18 +174,27 @@ function M.applyFromMedia(ui, sound, info, forceConfig)
     os.sleep(0)
   end
 
-  -- Refresh launcher and auto-boot entry, then clean obsolete/temp files
-  local fl = io.open("/home/digger.lua", "wb")
-  if fl then fl:write('dofile("/maxim/digger.lua")\n'); fl:close() end
-  local fs_sh = io.open("/home/.shrc", "wb")
-  if fs_sh then fs_sh:write("/maxim/boot.lua\n/maxim/digger.lua\n"); fs_sh:close() end
+  local fr = io.open("/maxim/role.lua", "wb")
+  if fr then fr:write(string.format('return "%s"\n', role)); fr:close() end
+
+  if role == "complex" then
+    local fl = io.open("/home/complex.lua", "wb")
+    if fl then fl:write('dofile("/maxim/complex.lua")\n'); fl:close() end
+    local fs_sh = io.open("/home/.shrc", "wb")
+    if fs_sh then fs_sh:write("/maxim/boot.lua\n/maxim/complex.lua\n"); fs_sh:close() end
+  else
+    local fl = io.open("/home/digger.lua", "wb")
+    if fl then fl:write('dofile("/maxim/digger.lua")\n'); fl:close() end
+    local fs_sh = io.open("/home/.shrc", "wb")
+    if fs_sh then fs_sh:write("/maxim/boot.lua\n/maxim/digger.lua\n"); fs_sh:close() end
+  end
   M.cleanupDrive()
 
   if failed == 0 then
     if sound then sound.complete() end
     ui.modal("UPDATE COMPLETE", {
       "Updated to " .. info.remote.label,
-      "Config preserved. Drive cleaned.",
+      "Config & pairing preserved.",
       "System will reboot now.",
     }, { "REBOOT" }, 3)
     computer.shutdown(true)
@@ -167,13 +209,13 @@ function M.applyFromMedia(ui, sound, info, forceConfig)
   end
 end
 
--- Check for update and prompt user with BIOS dialog window if found
 function M.promptIfAvailable(ui, sound)
   local info = M.checkMedia()
   if not info then return false end
 
   if sound then sound.homeTrip() end
   local choice = ui.modal("UPDATE DETECTED", {
+    "Unit Role : " .. string.upper(info.role),
     "Installed : " .. info.current.label,
     "Available : " .. info.remote.label,
     "Install update from media?",

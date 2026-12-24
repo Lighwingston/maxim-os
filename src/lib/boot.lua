@@ -1,5 +1,6 @@
--- MAXIM-ELECTRONICS // System Bootloader
--- Launched via /home/.shrc. Checks for media updates, waits 3s for shell interrupt, then boots DIGGER.
+-- MAXIM-ELECTRONICS // Universal System Bootloader (Robot & Base PC)
+-- Launched via /home/.shrc. Checks for media updates, shows hardware POST,
+-- waits 3s for [DEL/ESC/Q] OpenOS shell escape, then boots DIGGER (robot) or COMPLEX (PC)!
 
 package.path = "/maxim/?.lua;" .. package.path
 
@@ -10,14 +11,31 @@ local ui = require("ui")
 local sound = require("sound")
 local updater = require("updater")
 
-local TARGET_APP = "/maxim/digger.lua"
-local TARGET_NAME = "DIGGER"
-local STATE_PATH = "/maxim/digger_state.lua"
 local BOOT_DELAY_SEC = 3
 
+local function detectRole()
+  if filesystem.exists("/maxim/role.lua") then
+    local ok, r = pcall(dofile, "/maxim/role.lua")
+    if ok and type(r) == "string" then return r end
+  end
+  if component.isAvailable("robot") then
+    return "digger"
+  end
+  if filesystem.exists("/maxim/complex.lua") then
+    return "complex"
+  end
+  return "digger"
+end
+
 local function runBoot()
+  local role = detectRole()
+  local isComplex = (role == "complex")
+  local targetApp = isComplex and "/maxim/complex.lua" or "/maxim/digger.lua"
+  local targetName = isComplex and "COMPLEX" or "DIGGER"
+  local cmdHint = isComplex and "complex" or "digger"
+
   if not ui.init() then
-    dofile(TARGET_APP)
+    dofile(targetApp)
     return
   end
 
@@ -31,29 +49,45 @@ local function runBoot()
   local totalMemKB = math.floor((computer.totalMemory() or 0) / 1024)
   local freeMemKB = math.floor((computer.freeMemory() or 0) / 1024)
   local bat = ui.batteryPct()
+  local hasModem = component.isAvailable("modem")
+  local hasTunnel = component.isAvailable("tunnel")
+  local radioStr = (hasModem and hasTunnel and "MODEM + LINKED")
+    or (hasTunnel and "LINKED TUNNEL")
+    or (hasModem and "WIRELESS MODEM")
+    or "NONE"
+
+  local hasRobot = component.isAvailable("robot")
   local hasIC = component.isAvailable("inventory_controller")
   local hasGeo = component.isAvailable("geolyzer")
-  local hasRobot = component.isAvailable("robot")
-  local hasState = filesystem.exists(STATE_PATH)
+  local hasData = component.isAvailable("data")
+  local hasState = filesystem.exists("/maxim/digger_state.lua")
+  local hasPaired = filesystem.exists("/maxim/paired.lua")
 
   local deadline = computer.uptime() + BOOT_DELAY_SEC
   sound.bootPost()
 
   while true do
     local rem = math.max(0, math.ceil(deadline - computer.uptime()))
-    ui.header("SYSTEM BOOT", string.format("BAT:%3d%%", bat))
-    ui.box(1, 2, w, h - 3, "HARDWARE CHECK")
+    ui.header("SYSTEM BOOT // " .. targetName, string.format("PWR:%3d%%", bat))
+    ui.box(1, 2, w, h - 3, "HARDWARE POST")
 
     ui.text(3, 4, string.format("RAM      : %d / %d KB FREE", freeMemKB, totalMemKB), false, w - 4)
-    ui.text(3, 5, string.format("DISPLAY  : %dx%d", w, h), false, w - 4)
-    ui.text(3, 6, "CHASSIS  : " .. (hasRobot and "ROBOT OK" or "NO ROBOT"), false, w - 4)
-    ui.text(3, 7, "INV-CTRL : " .. (hasIC and "ONLINE" or "MISSING"), false, w - 4)
-    ui.text(3, 8, "GEOLYZER : " .. (hasGeo and "ONLINE" or "NONE"), false, w - 4)
-    ui.text(3, 9, "SESSION  : " .. (hasState and "RESUME PENDING" or "CLEAN"), false, w - 4)
+    ui.text(3, 5, string.format("DISPLAY  : %dx%d (%s)", w, h, ui.isColor() and "COLOR" or "MONO"), false, w - 4)
+    ui.text(3, 6, "RADIO    : " .. radioStr, false, w - 4)
+
+    if isComplex then
+      ui.text(3, 7, "ROLE     : BASE CONTROL STATION", false, w - 4)
+      ui.text(3, 8, "SECURITY : " .. (hasData and "DATA CARD SHA-256" or "BIT32 KEYED MAC"), false, w - 4)
+      ui.text(3, 9, "FLEET DB : " .. (hasPaired and "LOADED (/maxim/paired.lua)" or "EMPTY"), false, w - 4)
+    else
+      ui.text(3, 7, "CHASSIS  : " .. (hasRobot and "ROBOT OK" or "NO ROBOT") .. " | INV:" .. (hasIC and "OK" or "NO"), false, w - 4)
+      ui.text(3, 8, "GEOLYZER : " .. (hasGeo and "ONLINE (3D+CORNERS)" or "NONE"), false, w - 4)
+      ui.text(3, 9, "SESSION  : " .. (hasState and "RESUME PENDING" or "CLEAN"), false, w - 4)
+    end
 
     ui.footer(
-      string.format("Loading %s in %ds...", TARGET_NAME, rem),
-      "[DEL/ESC] Shell  [ENT] Boot"
+      string.format("Loading %s in %ds...", targetName, rem),
+      "[DEL/ESC] OpenOS Shell  [ENT] Boot"
     )
 
     if rem <= 0 then
@@ -66,7 +100,7 @@ local function runBoot()
       ui.cleanup()
       local f = io.open("/tmp/.maxim_shell", "w")
       if f then f:write("1"); f:close() end
-      print("MAXIM-ELECTRONICS: Shell mode. Run 'digger' to start.")
+      print(string.format("MAXIM-ELECTRONICS: OpenOS shell mode. Run '%s' to start.", cmdHint))
       return
     elseif k == "enter" or k == "space" then
       break
@@ -77,7 +111,7 @@ local function runBoot()
     filesystem.remove("/tmp/.maxim_shell")
   end
   ui.cleanup()
-  print("MAXIM-ELECTRONICS: Loading DIGGER...")
+  print("MAXIM-ELECTRONICS: Loading " .. targetName .. "...")
   package.loaded["updater"] = nil
   updater = nil
   computer.freeMemory()

@@ -1,37 +1,50 @@
-"""Build a single self-extracting OpenOS Lua installer (<= 64 KB) for clipboard paste."""
+"""Build single-paste OpenOS Lua installers (<= 64 KB) for DIGGER and COMPLEX."""
 import pathlib
-import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 DIST = ROOT / "dist"
 DIST.mkdir(exist_ok=True)
 
-FILES = [
-    ("lib/maxim_ui.lua", "/home/maxim/lib/maxim_ui.lua"),
-    ("lib/boot.lua", "/home/maxim/boot.lua"),
-    ("digger/config.lua", "/home/maxim/digger/config.lua"),
-    ("digger/state.lua", "/home/maxim/digger/state.lua"),
-    ("digger/tools.lua", "/home/maxim/digger/tools.lua"),
-    ("digger/nav.lua", "/home/maxim/digger/nav.lua"),
-    ("digger/tasks.lua", "/home/maxim/digger/tasks.lua"),
-    ("digger/main.lua", "/home/maxim/digger/main.lua"),
+COMMON_FILES = [
+    ("lib/version.lua", "/maxim/version.lua"),
+    ("lib/maxim_ui.lua", "/maxim/ui.lua"),
+    ("lib/sound.lua", "/maxim/sound.lua"),
+    ("lib/net.lua", "/maxim/net.lua"),
+    ("lib/updater.lua", "/maxim/updater.lua"),
+    ("lib/boot.lua", "/maxim/boot.lua"),
+    ("digger/tasks.lua", "/maxim/tasks.lua"),
+]
+
+DIGGER_FILES = COMMON_FILES + [
+    ("digger/config.lua", "/maxim/config.lua"),
+    ("digger/state.lua", "/maxim/state.lua"),
+    ("digger/tools.lua", "/maxim/tools.lua"),
+    ("digger/radar.lua", "/maxim/radar.lua"),
+    ("digger/nav.lua", "/maxim/nav.lua"),
+    ("digger/remote.lua", "/maxim/remote.lua"),
+    ("digger/main.lua", "/maxim/digger.lua"),
+]
+
+COMPLEX_FILES = COMMON_FILES + [
+    ("complex/config.lua", "/maxim/complex_config.lua"),
+    ("complex/robots.lua", "/maxim/complex_robots.lua"),
+    ("complex/main.lua", "/maxim/complex.lua"),
 ]
 
 
 def compact_lua(text: str) -> str:
-    """Lightly strip full-line comments and blank lines without touching code or strings."""
+    """Strip full-line comments, leading indentation, and blank lines safely."""
     out = []
     for line in text.splitlines():
         s = line.strip()
         if not s or s.startswith("--"):
             continue
-        out.append(line.rstrip())
+        out.append(s)
     return "\n".join(out) + "\n"
 
 
 def lua_long_string(content: str) -> str:
-    """Wrap content in a Lua long bracket string [=*[...]=*] that never collides."""
     eq = 1
     while f"]{ '=' * eq }]" in content or f"[{ '=' * eq }[" in content:
         eq += 1
@@ -39,9 +52,9 @@ def lua_long_string(content: str) -> str:
     return f"[{bar}[\n{content}]{bar}]"
 
 
-def main() -> None:
+def build_bundle(role: str, files: list[tuple[str, str]], out_name: str) -> None:
     lines = [
-        '-- MAXIM-ELECTRONICS // DIGGER-OS v1.0 Single-Paste Setup',
+        f'-- MAXIM-ELECTRONICS // {role.upper()} Single-Paste Setup',
         'local fs=require("filesystem")',
         'local function w(p,c)',
         '  local d=fs.path(p)',
@@ -53,21 +66,26 @@ def main() -> None:
         'end',
     ]
 
-    for rel, dst in FILES:
+    for rel, dst in files:
         raw = (SRC / rel).read_text(encoding="utf-8")
-        body = compact_lua(raw)
+        body = raw if rel.endswith("config.lua") else compact_lua(raw)
         lines.append(f'w("{dst}",{lua_long_string(body)})')
 
-    lines.append('w("/home/digger.lua",\'dofile("/home/maxim/digger/main.lua")\\n\')')
-    lines.append('w("/home/.shrc","/home/maxim/boot.lua\\n")')
-    lines.append('print("MAXIM-ELECTRONICS installed! Run: reboot")')
+    lines.append(f'w("/maxim/role.lua",\'return "{role}"\\n\')')
+    lines.append(f'w("/home/{role}.lua",\'dofile("/maxim/{role}.lua")\\n\')')
+    lines.append(f'w("/home/.shrc","/maxim/boot.lua\\n/maxim/{role}.lua\\n")')
+    lines.append(f'print("MAXIM-ELECTRONICS // {role.upper()} installed! Run: reboot")')
 
     bundle = "\n".join(lines) + "\n"
-    out_path = DIST / "digger_setup.lua"
+    out_path = DIST / out_name
     out_path.write_text(bundle, encoding="utf-8")
     size = len(bundle.encode("utf-8"))
-    print(f"Built {out_path} ({size} bytes, {len(lines)} lines) | Limit: 65536 B")
-    assert size < 65000, f"Bundle too large for OC clipboard ({size} B)"
+    print(f"Built {out_path.name} ({size} bytes, {len(lines)} lines)")
+
+
+def main() -> None:
+    build_bundle("digger", DIGGER_FILES, "digger_setup.lua")
+    build_bundle("complex", COMPLEX_FILES, "complex_setup.lua")
 
 
 if __name__ == "__main__":

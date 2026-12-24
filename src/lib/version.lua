@@ -1,7 +1,7 @@
 -- MAXIM-ELECTRONICS // System Build Metadata
 return {
   system = "MAXIM-ELECTRONICS",
-  version = "0.2.117",
-  build = 117,
-  label = "BUILD 0.2.117",
+  version = "0.3.0",
+  build = 120,
+  label = "BUILD 0.3.0",
 }

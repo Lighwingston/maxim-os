@@ -8,13 +8,6 @@ local computer = require("computer")
 
 local M = {}
 
-M.BRAND = "MAXIM-ELECTRONICS"
-M.BUILD_LABEL = ""
-
-local gpu = nil
-local screenW, screenH = 50, 16
-local isColor = false
-
 local THEME_MONO = {
   bg = 0x000000,
   fg = 0xFFFFFF,
@@ -45,15 +38,30 @@ local function setColors(bg, fg)
   end
 end
 
-function M.init()
+M.BRAND = "MAXIM-ELECTRONICS"
+M.BUILD_LABEL = ""
+
+local gpu = nil
+local screenW, screenH = 50, 16
+local isColor = false
+local msgHandler = nil
+
+function M.getGpu() return gpu end
+function M.isColor() return isColor end
+function M.setMessageHandler(fn) msgHandler = fn end
+
+function M.init(opts)
   if not component.isAvailable("gpu") then
     return false, "No GPU available"
   end
+  opts = opts or {}
   gpu = component.gpu
   local maxW, maxH = gpu.maxResolution()
-  -- Keep compact 50x16 on T1; cap T2/T3 at 80x25 for crisp BIOS readability
-  screenW = math.min(maxW, 80)
-  screenH = math.min(maxH, 25)
+  -- Robots/BIOS default to 50x16 / 80x25; COMPLEX on T3 GPU can request wider desktop (e.g. 120x38 or full max)
+  local capW = opts.maxW or 80
+  local capH = opts.maxH or 25
+  screenW = math.min(maxW, capW)
+  screenH = math.min(maxH, capH)
   gpu.setResolution(screenW, screenH)
   isColor = (gpu.maxDepth() >= 4)
   theme = isColor and THEME_COLOR or THEME_MONO
@@ -220,40 +228,53 @@ function M.batteryPct()
   return math.floor((computer.energy() / maxE) * 100 + 0.5)
 end
 
--- Normalize OpenComputers key_down event (also returns "media_added" on floppy insert)
+-- Normalize OpenComputers key_down event (also handles floppy insert & optional background modem messages)
 local function keyOrMediaFilter(ev, _, arg1)
   if ev == "key_down" then return true end
   if ev == "component_added" and arg1 == "filesystem" then return true end
+  if msgHandler and ev == "modem_message" then return true end
   return false
 end
 
 function M.waitKey(timeout)
-  local ev, _, arg1, arg2
-  if timeout ~= nil then
-    ev, _, arg1, arg2 = event.pullFiltered(timeout, keyOrMediaFilter)
-  else
-    ev, _, arg1, arg2 = event.pullFiltered(keyOrMediaFilter)
+  local deadline = (timeout ~= nil) and (computer.uptime() + timeout) or nil
+  while true do
+    local waitT = nil
+    if deadline ~= nil then
+      waitT = math.max(0, deadline - computer.uptime())
+    end
+    local ev, p1, p2, p3, p4, p5
+    if waitT ~= nil then
+      ev, p1, p2, p3, p4, p5 = event.pullFiltered(waitT, keyOrMediaFilter)
+    else
+      ev, p1, p2, p3, p4, p5 = event.pullFiltered(keyOrMediaFilter)
+    end
+    if not ev then
+      return nil
+    end
+    if ev == "modem_message" and msgHandler then
+      local wake = msgHandler(ev, p1, p2, p3, p4, p5)
+      if wake then return wake end
+      if timeout == 0 then return nil end
+    elseif ev == "component_added" then
+      return "media_added"
+    elseif ev == "key_down" then
+      local char, code = p2, p3
+      if code == keyboard.keys.up or code == keyboard.keys.w then return "up" end
+      if code == keyboard.keys.down or code == keyboard.keys.s then return "down" end
+      if code == keyboard.keys.left or code == keyboard.keys.a then return "left" end
+      if code == keyboard.keys.right or code == keyboard.keys.d then return "right" end
+      if code == keyboard.keys.enter or code == keyboard.keys.numpadenter then return "enter" end
+      if code == keyboard.keys.back or code == keyboard.keys.escape then return "back" end
+      if code == keyboard.keys.space then return "space" end
+      if code == keyboard.keys.tab then return "tab" end
+      if code == keyboard.keys.delete then return "delete" end
+      if char and char >= 32 and char <= 126 then
+        return string.lower(string.char(char))
+      end
+      return nil
+    end
   end
-  if not ev then
-    return nil
-  end
-  if ev == "component_added" then
-    return "media_added"
-  end
-  local char, code = arg1, arg2
-  if code == keyboard.keys.up or code == keyboard.keys.w then return "up" end
-  if code == keyboard.keys.down or code == keyboard.keys.s then return "down" end
-  if code == keyboard.keys.left or code == keyboard.keys.a then return "left" end
-  if code == keyboard.keys.right or code == keyboard.keys.d then return "right" end
-  if code == keyboard.keys.enter or code == keyboard.keys.numpadenter then return "enter" end
-  if code == keyboard.keys.back or code == keyboard.keys.escape then return "back" end
-  if code == keyboard.keys.space then return "space" end
-  if code == keyboard.keys.tab then return "tab" end
-  if code == keyboard.keys.delete then return "delete" end
-  if char and char >= 32 and char <= 126 then
-    return string.lower(string.char(char))
-  end
-  return nil
 end
 
 -- Blocking modal dialog with optional countdown auto-confirm

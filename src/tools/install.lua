@@ -1,10 +1,11 @@
--- MAXIM-ELECTRONICS // Deployment Installer v1.2
--- Run on a PC with Internet Card to write MAXIM-OS onto a Floppy Disk.
---
--- Usage:
---   install.lua                   (auto-detects floppy, uses default repo)
---   install.lua <mount_path>      (explicit target mount)
---   install.lua <url> <mount> [--force-config]
+-- MAXIM-ELECTRONICS // Universal Deployment Installer v2.0 (DIGGER + COMPLEX)
+-- Run on a Base PC with Internet Card to:
+--   1) Write universal MAXIM-OS media onto a Floppy Disk (installs DIGGER on robots, COMPLEX on PCs!):
+--        install.lua
+--   2) Install COMPLEX Base Control System directly onto this Base PC's HDD:
+--        install.lua --local --complex
+--   3) Install DIGGER directly onto local HDD:
+--        install.lua --local --digger
 
 local component = require("component")
 local filesystem = require("filesystem")
@@ -54,18 +55,18 @@ if targetRoot == "" and not opts["local"] then
   if detected then
     targetRoot = detected
   else
-    io.stderr:write("ERROR: No writable floppy detected (never installs to PC HDD without --local).\n")
-    io.stderr:write("Insert a floppy disk into a Disk Drive, or pass mount path: install.lua /mnt/xxx\n")
+    io.stderr:write("ERROR: No writable floppy detected.\n")
+    io.stderr:write("  - To create a universal Robot/PC Floppy: insert floppy and run: install.lua\n")
+    io.stderr:write("  - To install COMPLEX Base OS on this PC: run: install.lua --local --complex\n")
     return
   end
 end
 
--- Safety guard: refuse to overwrite PC's root HDD unless --local was explicitly passed
 if not opts["local"] and targetRoot ~= "" then
   local rootFs = filesystem.get("/")
   local tgtFs = filesystem.get(targetRoot)
   if rootFs and tgtFs and rootFs.address == tgtFs.address then
-    io.stderr:write("ERROR: Target '" .. targetRoot .. "' is this PC's root drive! Pass --local to force.\n")
+    io.stderr:write("ERROR: Target '" .. targetRoot .. "' is this PC's root drive! Pass --local --complex (or --digger) to install locally.\n")
     return
   end
 end
@@ -73,23 +74,37 @@ end
 if baseUrl:sub(-1) == "/" then baseUrl = baseUrl:sub(1, -2) end
 if targetRoot ~= "" and targetRoot:sub(-1) == "/" then targetRoot = targetRoot:sub(1, -2) end
 
--- Flat /maxim/ layout on target device
-local FILES = {
-  { src = "lib/version.lua",   dst = "/maxim/version.lua" },
-  { src = "lib/maxim_ui.lua",  dst = "/maxim/ui.lua" },
-  { src = "lib/sound.lua",     dst = "/maxim/sound.lua" },
-  { src = "lib/updater.lua",   dst = "/maxim/updater.lua" },
-  { src = "lib/boot.lua",      dst = "/maxim/boot.lua" },
-  { src = "digger/config.lua", dst = "/maxim/config.lua", keepExisting = true },
-  { src = "digger/state.lua",  dst = "/maxim/state.lua" },
-  { src = "digger/tools.lua",  dst = "/maxim/tools.lua" },
-  { src = "digger/radar.lua",  dst = "/maxim/radar.lua" },
-  { src = "digger/nav.lua",    dst = "/maxim/nav.lua" },
-  { src = "digger/tasks.lua",  dst = "/maxim/tasks.lua" },
-  { src = "digger/main.lua",   dst = "/maxim/digger.lua" },
+local localRole = nil
+if opts["local"] then
+  if opts["complex"] then
+    localRole = "complex"
+  elseif opts["digger"] then
+    localRole = "digger"
+  else
+    localRole = component.isAvailable("robot") and "digger" or "complex"
+  end
+end
+
+local ALL_FILES = {
+  { src = "lib/version.lua",    dst = "/maxim/version.lua",        roles = { digger = true, complex = true } },
+  { src = "lib/maxim_ui.lua",   dst = "/maxim/ui.lua",             roles = { digger = true, complex = true } },
+  { src = "lib/sound.lua",      dst = "/maxim/sound.lua",          roles = { digger = true, complex = true } },
+  { src = "lib/net.lua",        dst = "/maxim/net.lua",            roles = { digger = true, complex = true } },
+  { src = "lib/updater.lua",    dst = "/maxim/updater.lua",        roles = { digger = true, complex = true } },
+  { src = "lib/boot.lua",       dst = "/maxim/boot.lua",           roles = { digger = true, complex = true } },
+  { src = "digger/tasks.lua",   dst = "/maxim/tasks.lua",          roles = { digger = true, complex = true } },
+  { src = "digger/config.lua",  dst = "/maxim/config.lua",         roles = { digger = true }, keepExisting = true },
+  { src = "digger/state.lua",   dst = "/maxim/state.lua",          roles = { digger = true } },
+  { src = "digger/tools.lua",   dst = "/maxim/tools.lua",          roles = { digger = true } },
+  { src = "digger/radar.lua",   dst = "/maxim/radar.lua",          roles = { digger = true } },
+  { src = "digger/nav.lua",     dst = "/maxim/nav.lua",            roles = { digger = true } },
+  { src = "digger/remote.lua",  dst = "/maxim/remote.lua",         roles = { digger = true } },
+  { src = "digger/main.lua",    dst = "/maxim/digger.lua",         roles = { digger = true } },
+  { src = "complex/config.lua", dst = "/maxim/complex_config.lua", roles = { complex = true }, keepExisting = true },
+  { src = "complex/robots.lua", dst = "/maxim/complex_robots.lua", roles = { complex = true } },
+  { src = "complex/main.lua",   dst = "/maxim/complex.lua",        roles = { complex = true } },
 }
 
--- Safe Lua 5.2 comment/blank-line/indent stripper (cuts disk & 512KB RAM compile peaks by ~35%!)
 local function stripLua(src)
   local out = {}
   for line in (src .. "\n"):gmatch("([^\r\n]*)\r?\n") do
@@ -123,54 +138,71 @@ local function writeFile(fullPath, content)
   return filesystem.exists(fullPath)
 end
 
-print("MAXIM-ELECTRONICS // INSTALLER v1.3")
-print("TARGET: " .. (targetRoot == "" and "/ (local)" or targetRoot))
+print("MAXIM-ELECTRONICS // INSTALLER v2.0")
+if targetRoot == "" then
+  print("TARGET: / (local HDD) — Role: " .. string.upper(localRole))
+else
+  print("TARGET: " .. targetRoot .. " (Universal DIGGER + COMPLEX Media)")
+end
 
-for i = 1, #FILES do
-  local item = FILES[i]
-  local fullDst = targetRoot .. item.dst
-  if item.keepExisting and filesystem.exists(fullDst) and not opts["force-config"] then
-    print("[SKIP] " .. item.dst)
-  else
-    local url = baseUrl .. "/" .. item.src
-    io.write("[GET ] " .. item.dst .. " ... ")
-    local ok, body = pcall(download, url)
-    if not ok or not body or #body == 0 then
-      print("FAIL")
-      io.stderr:write("  URL: " .. url .. "\n")
-      return
+for i = 1, #ALL_FILES do
+  local item = ALL_FILES[i]
+  if (not localRole) or item.roles[localRole] then
+    local fullDst = targetRoot .. item.dst
+    if item.keepExisting and filesystem.exists(fullDst) and not opts["force-config"] then
+      print("[SKIP] " .. item.dst)
+    else
+      local url = baseUrl .. "/" .. item.src
+      io.write("[GET ] " .. item.dst .. " ... ")
+      local ok, body = pcall(download, url)
+      if not ok or not body or #body == 0 then
+        print("FAIL")
+        io.stderr:write("  URL: " .. url .. "\n")
+        return
+      end
+      if not item.keepExisting then
+        body = stripLua(body)
+      end
+      local wok, werr = writeFile(fullDst, body)
+      if not wok then
+        print("WRITE ERROR: " .. tostring(werr))
+        return
+      end
+      print("OK (" .. #body .. " B)")
     end
-    if not item.keepExisting then
-      body = stripLua(body)
-    end
-    local wok, werr = writeFile(fullDst, body)
-    if not wok then
-      print("WRITE ERROR: " .. tostring(werr))
-      return
-    end
-    print("OK (" .. #body .. " B)")
   end
 end
 
 if targetRoot == "" then
-  -- Direct local install
-  writeFile("/home/digger.lua", 'dofile("/maxim/digger.lua")\n')
-  writeFile("/home/.shrc", "/maxim/boot.lua\n/maxim/digger.lua\n")
-  print("[OK  ] Installed locally. Reboot to start.")
+  writeFile("/maxim/role.lua", string.format('return "%s"\n', localRole))
+  if localRole == "complex" then
+    writeFile("/home/complex.lua", 'dofile("/maxim/complex.lua")\n')
+    writeFile("/home/.shrc", "/maxim/boot.lua\n/maxim/complex.lua\n")
+    print("[OK  ] COMPLEX Base Control System installed! Run: reboot (or 'complex')")
+  else
+    writeFile("/home/digger.lua", 'dofile("/maxim/digger.lua")\n')
+    writeFile("/home/.shrc", "/maxim/boot.lua\n/maxim/digger.lua\n")
+    print("[OK  ] DIGGER Robot System installed! Run: reboot (or 'digger')")
+  end
 else
-  -- Floppy install: generate self-contained robot deploy script
-  -- Explicitly skips the root HDD proxy so deploy can NEVER overwrite files with themselves!
+  -- Generate smart deploy.lua on floppy: auto-detects Robot (-> DIGGER) vs Computer (-> COMPLEX),
+  -- or accepts `deploy.lua complex` / `deploy.lua digger`!
   local deployLines = {
-    '-- MAXIM-ELECTRONICS // Robot Deploy Utility v1.3',
+    '-- MAXIM-ELECTRONICS // Universal Deploy Utility v2.0',
     'local fs = require("filesystem")',
+    'local component = require("component")',
+    'local args = { ... }',
+    'local role = args[1]',
+    'if role ~= "digger" and role ~= "complex" then',
+    '  role = component.isAvailable("robot") and "digger" or "complex"',
+    'end',
     'local rootFs = fs.get("/")',
     'local rootAddr = rootFs and rootFs.address or nil',
     'local srcRoot = nil',
     'for proxy, path in fs.mounts() do',
     '  if path and path:sub(1, 5) == "/mnt/" and (not rootAddr or proxy.address ~= rootAddr) then',
     '    if fs.exists(path .. "/maxim/boot.lua") and fs.size(path .. "/maxim/boot.lua") > 0 then',
-    '      srcRoot = path',
-    '      break',
+    '      srcRoot = path; break',
     '    end',
     '  end',
     'end',
@@ -178,62 +210,62 @@ else
     '  io.stderr:write("ERROR: MAXIM-OS floppy not found in /mnt/.\\n")',
     '  return',
     'end',
-    'local files = {',
-    '  "/maxim/version.lua",',
-    '  "/maxim/ui.lua",',
-    '  "/maxim/sound.lua",',
-    '  "/maxim/updater.lua",',
-    '  "/maxim/boot.lua",',
-    '  "/maxim/config.lua",',
-    '  "/maxim/state.lua",',
-    '  "/maxim/tools.lua",',
-    '  "/maxim/radar.lua",',
-    '  "/maxim/nav.lua",',
-    '  "/maxim/tasks.lua",',
-    '  "/maxim/digger.lua",',
+    'local common = {',
+    '  { "/maxim/version.lua" }, { "/maxim/ui.lua" }, { "/maxim/sound.lua" },',
+    '  { "/maxim/net.lua" }, { "/maxim/updater.lua" }, { "/maxim/boot.lua" }, { "/maxim/tasks.lua" },',
     '}',
-    'print("MAXIM-ELECTRONICS // DEPLOY (" .. srcRoot .. " -> /maxim)")',
+    'local extra = (role == "complex") and {',
+    '  { "/maxim/complex_config.lua", true }, { "/maxim/complex_robots.lua" }, { "/maxim/complex.lua" },',
+    '} or {',
+    '  { "/maxim/config.lua", true }, { "/maxim/state.lua" }, { "/maxim/tools.lua" },',
+    '  { "/maxim/radar.lua" }, { "/maxim/nav.lua" }, { "/maxim/remote.lua" }, { "/maxim/digger.lua" },',
+    '}',
+    'local files = {}',
+    'for i = 1, #common do files[#files + 1] = common[i] end',
+    'for i = 1, #extra do files[#files + 1] = extra[i] end',
+    'print("MAXIM-ELECTRONICS // DEPLOY [" .. string.upper(role) .. "] (" .. srcRoot .. " -> /maxim)")',
     'if not fs.exists("/maxim") then fs.makeDirectory("/maxim") end',
     'local failed = 0',
     'for i = 1, #files do',
-    '  local dst = files[i]',
-    '  local src = srcRoot .. dst',
-    '  local fin = io.open(src, "rb")',
-    '  if not fin then',
-    '    print("[ERR ] Missing " .. src)',
-    '    failed = failed + 1',
+    '  local dst, keep = files[i][1], files[i][2]',
+    '  if keep and fs.exists(dst) then',
+    '    print("[KEEP] " .. dst)',
     '  else',
-    '    local fout = io.open(dst, "wb")',
-    '    if not fout then',
-    '      fin:close()',
-    '      print("[ERR ] Cannot write " .. dst)',
-    '      failed = failed + 1',
+    '    local src = srcRoot .. dst',
+    '    local fin = io.open(src, "rb")',
+    '    if not fin then',
+    '      print("[ERR ] Missing " .. src); failed = failed + 1',
     '    else',
-    '      while true do',
-    '        local buf = fin:read(4096)',
-    '        if not buf then break end',
-    '        fout:write(buf)',
+    '      local fout = io.open(dst, "wb")',
+    '      if not fout then',
+    '        fin:close(); print("[ERR ] Cannot write " .. dst); failed = failed + 1',
+    '      else',
+    '        while true do local b = fin:read(4096); if not b then break end; fout:write(b) end',
+    '        fin:close(); fout:close(); print("[OK  ] " .. dst)',
     '      end',
-    '      fin:close()',
-    '      fout:close()',
-    '      print("[OK  ] " .. dst)',
     '    end',
     '  end',
     '  os.sleep(0)',
     'end',
-    'local fl = io.open("/home/digger.lua", "wb")',
-    'if fl then fl:write(\'dofile("/maxim/digger.lua")\\n\'); fl:close() end',
-    'local fs_sh = io.open("/home/.shrc", "wb")',
-    'if fs_sh then fs_sh:write("/maxim/boot.lua\\n/maxim/digger.lua\\n"); fs_sh:close() end',
-    'if fs.exists("/home/maxim") then pcall(fs.remove, "/home/maxim") end',
-    'for name in fs.list("/maxim") do if name and name:sub(-4) == ".tmp" then pcall(fs.remove, "/maxim/" .. name) end end',
-    'if failed == 0 and fs.exists("/maxim/boot.lua") then',
-    '  print("[DONE] Verified /maxim/boot.lua and /home/.shrc.")',
-    '  print("Remove floppy and run: reboot")',
+    'local fr = io.open("/maxim/role.lua", "wb")',
+    'if fr then fr:write(string.format(\'return "%s"\\n\', role)); fr:close() end',
+    'if role == "complex" then',
+    '  local fl = io.open("/home/complex.lua", "wb")',
+    '  if fl then fl:write(\'dofile("/maxim/complex.lua")\\n\'); fl:close() end',
+    '  local sh = io.open("/home/.shrc", "wb")',
+    '  if sh then sh:write("/maxim/boot.lua\\n/maxim/complex.lua\\n"); sh:close() end',
+    'else',
+    '  local fl = io.open("/home/digger.lua", "wb")',
+    '  if fl then fl:write(\'dofile("/maxim/digger.lua")\\n\'); fl:close() end',
+    '  local sh = io.open("/home/.shrc", "wb")',
+    '  if sh then sh:write("/maxim/boot.lua\\n/maxim/digger.lua\\n"); sh:close() end',
+    'end',
+    'if failed == 0 then',
+    '  print("[DONE] Installed " .. string.upper(role) .. ". Remove floppy and run: reboot")',
     'else',
     '  io.stderr:write("DEPLOY INCOMPLETE (" .. failed .. " errors).\\n")',
     'end',
   }
   writeFile(targetRoot .. "/deploy.lua", table.concat(deployLines, "\n") .. "\n")
-  print("[OK  ] Media ready. Insert floppy into robot and run: <floppy>/deploy.lua")
+  print("[OK  ] Universal Floppy ready! Run <floppy>/deploy.lua on any Robot (-> DIGGER) or PC (-> COMPLEX)!")
 end

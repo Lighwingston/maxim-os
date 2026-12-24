@@ -29,8 +29,9 @@
 ## Hardware Tiers, Deployment & Runtime Constraints
 
 - **Match hardware to stage & budget:** Do not demand Tier 3 Server Racks, multiple T3 GPUs, or maxed RAM when a Tier 1–2 case, single screen, or Microcontroller solves the task. Always state minimum required OC components and tier before/with each script.
-- **Deployment workflow (Local Workspace -> GitHub/Pastebin -> In-Game OpenOS):**
+- **Deployment workflow (Local Workspace -> GitHub -> In-Game OpenOS):**
   - Author, format, and organize scripts locally in this repository.
+  - **Auto-push & Ready Commands:** After finishing and verifying any code change, always `git add`, `git commit`, and `git push` to `origin main` automatically without waiting to be asked, then finish the response with exact, ready-to-paste OpenOS commands (`wget -f ...`, `install.lua ...`, etc.) for updating the Base PC and Robots.
   - Deploy/update in-game cleanly via `wget -f <raw_url> <target>` (or a small project installer/updater script) rather than manual in-game `edit` pasting.
   - Keep user-editable `config.lua` (nicknames, thresholds, component UUIDs, webhooks) separate from core code so updates never overwrite local settings.
 - **Runtime resilience rules:**
@@ -103,4 +104,4 @@
 
 ## Latest change
 
-Fixed 512KB RAM boot & runtime OOM (`BUILD 0.2.114`): split `nav.lua` into compact `nav.lua` + lazy-loaded `radar.lua` (cuts peak `loadfile` compile spike in half), decoupled `boot.lua` from `digger.lua` via `.shrc` (`boot.lua && digger.lua`), lazy-loaded `updater`, added `stripLua` minifier in `install.lua`, and forced grid GC between passes (`0` missed across all 7 benchmark scenarios).
+Shipped `BUILD 0.3.0`: upgraded Digger Engine v6 with native Shift+Dig `1x1` (`robot.swing(nil, true)`) surgical boundary swings, 27-voxel `3x3x3` omnidirectional corner radar (`clearLocal3x3Corners`, `0` missed corners & `0` over-dig), safe chest container check, lazy-loaded Bluetooth-like pairing (`remote.lua` + `net.lua` over Wireless Modem `4810` & Linked Cards), and `MAXIM-ELECTRONICS // COMPLEX` Base Control System (`src/complex/`) with Fleet overview, Tier 3 color block-by-block Blue task-area map + Red robot dot HUD, live logs, remote commands, and POST `[DEL/ESC]` OpenOS shell exit on both Robot & PC.

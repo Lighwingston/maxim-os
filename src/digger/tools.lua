@@ -1,7 +1,7 @@
--- MAXIM-ELECTRONICS // Smart Tool Manager v3.0
+-- MAXIM-ELECTRONICS // Smart Tool Manager v3.1
 -- Auto-detects equipped & stored tools via Inventory Controller,
--- supports O(1) in-memory slot tracking on swap, 3x3 vs 1x1 tool preference,
--- and exact Geolyzer block-to-tool classification.
+-- supports sneaky (Shift+Dig) 1x1 surgical breaking with 3x3 tools,
+-- O(1) in-memory slot tracking on swap, and exact Geolyzer block-to-tool classification.
 
 local component = require("component")
 local robot = require("robot")
@@ -11,7 +11,7 @@ local M = {}
 local ic = nil
 local invSize = 16
 local currentType = "stone" -- "stone" | "soft" | "wood" | "unknown"
-local currentAoe = 1        -- 3 for 3x3 tools (Hammer/Excavator), 1 for 1x1 tools
+local currentAoe = 1        -- 3 for 3x3 tools (Hammer/Excavator/Fluxbore), 1 for 1x1 tools
 local currentLabel = "TOOL"
 local currentName = ""
 local currentDamage = 0
@@ -89,6 +89,32 @@ function M.toolKindForBlock(info)
   return "stone"
 end
 
+-- Does the currently equipped 3x3 tool support Shift+Dig (sneaky=true) for 1x1 breaking?
+-- Verified in bytecode: CoFH Hammers/Excavators & Thermal Fluxbore check isSneaking() natively;
+-- GraviSuite Advanced Drill does not use sneak-left-click for 1x1.
+function M.supportsSneak1x1()
+  if currentAoe <= 1 then return true end
+  local n = string.lower(currentName or "")
+  if n:find("gravisuite", 1, true) or n:find("draconicevolution", 1, true) then
+    return false
+  end
+  return true
+end
+
+-- Can we safely break a single 1x1 block of `kind` without 3x3 over-digging?
+function M.canBreak1x1(kind, minDurability)
+  if kind == "soft" then
+    if M.hasKind("soft", minDurability, 1) then return true end
+    if M.hasKind("soft", minDurability) and M.supportsSneak1x1() then return true end
+    if M.hasKind("stone", minDurability, 1) then return true end
+    if M.hasKind("stone", minDurability) and M.supportsSneak1x1() then return true end
+    return true -- soft blocks can always fallback to hand if needed
+  end
+  if M.hasKind("stone", minDurability, 1) then return true end
+  if M.hasKind("stone", minDurability) and M.supportsSneak1x1() then return true end
+  return false
+end
+
 -- Equip the exact right tool BEFORE swinging based on Geolyzer block info.
 function M.prepareForBlock(info, minDurability, preferAoe)
   local kind = M.toolKindForBlock(info)
@@ -102,7 +128,10 @@ function M.prepareForBlock(info, minDurability, preferAoe)
     end
     return true, "wood"
   end
-  M.equipKind(kind, minDurability, preferAoe)
+  if not M.equipKind(kind, minDurability, preferAoe) and kind == "soft" then
+    -- Fallback to stone tool (e.g. Fluxbore/Drill/Hammer) if no shovel/excavator present
+    M.equipKind("stone", minDurability, preferAoe)
+  end
   return true, kind
 end
 
@@ -133,19 +162,10 @@ function M.classifyItem(stack)
   return nil, 1
 end
 
-function M.hasController()
-  return ic ~= nil
-end
+function M.hasController() return ic ~= nil end
+function M.getCurrentType() return currentType end
+function M.getCurrentAoe() return currentAoe end
 
-function M.getCurrentType()
-  return currentType
-end
-
-function M.getCurrentAoe()
-  return currentAoe
-end
-
--- Returns best available AoE across equipped + stored tools (3 if any 3x3 tool present)
 function M.getMaxAoe()
   local best = currentAoe
   for _, info in pairs(toolSlots) do
@@ -173,14 +193,12 @@ function M.hasToolEquipped()
   return true
 end
 
--- Briefly swap equipped tool into an empty slot (if available) to read its exact item ID & AoE
 function M.inspectEquipped()
   if not ic or not M.hasToolEquipped() then
     return false
   end
-  local size = invSize
   local emptySlot = nil
-  for slot = 1, size do
+  for slot = 1, invSize do
     if robot.count(slot) == 0 then
       emptySlot = slot
       break
@@ -206,18 +224,16 @@ function M.inspectEquipped()
         currentMaxDamage = stack.maxDamage or 0
       end
     end
-    pcall(ic.equip) -- put tool right back
+    pcall(ic.equip)
   end
   robot.select(prev)
   return true
 end
 
--- Scan internal inventory to locate all tools and protect them from dumping
 function M.scanInventory()
   toolSlots = {}
   if not ic then return toolSlots end
-  local size = invSize
-  for slot = 1, size do
+  for slot = 1, invSize do
     if robot.count(slot) > 0 then
       local ok, stack = pcall(ic.getStackInInternalSlot, slot)
       if ok and stack then
@@ -254,8 +270,6 @@ function M.isProtectedSlot(slot)
   return toolSlots[slot] ~= nil
 end
 
--- Find a usable tool of targetKind in cached toolSlots (O(1) table lookup, no world ticks).
--- preferAoe: 3 prefers 3x3 tools, 1 prefers 1x1 tools (defaults to 3).
 local function findToolSlot(targetKind, minDurability, preferAoe)
   minDurability = minDurability or 0.04
   preferAoe = preferAoe or 3
@@ -292,11 +306,10 @@ function M.equipKind(targetKind, minDurability, preferAoe)
     local dur = M.getDurability()
     local healthy = (dur == nil or dur > minDurability)
     if healthy then
-      -- Already holding exact kind & preferred AoE -> zero-cost fast return
-      if currentAoe == preferAoe then
+      -- If caller wants 1x1 and our 3x3 tool supports Shift+Dig (sneaky), keep it equipped (0-tick swap!)
+      if currentAoe == preferAoe or (preferAoe == 1 and M.supportsSneak1x1()) then
         return true
       end
-      -- Check if a better AoE match exists; if not, keep current tool
       local betterSlot, betterInfo = findToolSlot(targetKind, minDurability, preferAoe)
       if not betterSlot or betterInfo.aoe ~= preferAoe then
         return true
@@ -306,7 +319,6 @@ function M.equipKind(targetKind, minDurability, preferAoe)
 
   local slot, info = findToolSlot(targetKind, minDurability, preferAoe)
   if not slot then
-    -- Cache miss fallback: rescan once in case user inserted a new tool
     M.scanInventory()
     slot, info = findToolSlot(targetKind, minDurability, preferAoe)
     if not slot then
@@ -314,7 +326,6 @@ function M.equipKind(targetKind, minDurability, preferAoe)
     end
   end
 
-  -- Snapshot currently equipped tool durability before swapping into `slot`
   local prevDur = M.getDurability()
   local hadEquipped = M.hasToolEquipped()
   local prevInfo = nil
@@ -345,7 +356,6 @@ function M.equipKind(targetKind, minDurability, preferAoe)
     currentName = info.name or ""
     currentDamage = info.damage or 0
     currentMaxDamage = info.maxDamage or 0
-    -- O(1) cache update: old equipped tool is now sitting in `slot`
     toolSlots[slot] = prevInfo
     return true
   end
@@ -359,8 +369,11 @@ end
 
 function M.hasKind(targetKind, minDurability, exactAoe)
   if currentType == targetKind and M.hasToolEquipped() then
-    if not exactAoe or currentAoe == exactAoe then
-      return true
+    local dur = M.getDurability()
+    if dur == nil or dur > (minDurability or 0.04) then
+      if not exactAoe or currentAoe == exactAoe then
+        return true
+      end
     end
   end
   local slot, info = findToolSlot(targetKind, minDurability, exactAoe or 3)
@@ -369,13 +382,10 @@ function M.hasKind(targetKind, minDurability, exactAoe)
   return true
 end
 
--- Temporarily unequip current tool into an empty slot (e.g. to break a single corner
--- soft block by hand without 3x3 over-digging). Returns slot number or nil.
 function M.unequipToEmpty()
   if not ic or not M.hasToolEquipped() then return nil end
-  local size = invSize
   local emptySlot = nil
-  for slot = 1, size do
+  for slot = 1, invSize do
     if robot.count(slot) == 0 and not toolSlots[slot] then
       emptySlot = slot
       break
@@ -432,7 +442,6 @@ function M.reEquipFromSlot(slot)
   return false
 end
 
--- Lightweight inventory count snapshot (no world ticks)
 function M.snapshotCounts()
   if not ic then return nil end
   local counts = {}
@@ -442,8 +451,6 @@ function M.snapshotCounts()
   return counts
 end
 
--- Inspect ONLY the single slot whose count increased after a swing,
--- and auto-switch Hammer <-> Excavator based on the actual block drop.
 function M.adaptFromPickup(prevCounts, minDurability, preferAoe)
   if not ic or not prevCounts then return false end
   for slot = 1, invSize do
@@ -480,6 +487,14 @@ function M.ensureHealthy(minDurability, preferAoe)
     return true
   end
   return M.equipKind(currentType, minDurability, preferAoe)
+end
+
+function M.toolPct()
+  local dur = M.getDurability()
+  if dur then
+    return math.floor(dur * 100 + 0.5)
+  end
+  return M.hasToolEquipped() and 100 or 0
 end
 
 function M.statusText()
