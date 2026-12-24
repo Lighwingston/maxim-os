@@ -32,6 +32,7 @@ local function runBoot()
   local freeMemKB = math.floor((computer.freeMemory() or 0) / 1024)
   local bat = ui.batteryPct()
   local hasIC = component.isAvailable("inventory_controller")
+  local hasGeo = component.isAvailable("geolyzer")
   local hasRobot = component.isAvailable("robot")
   local hasState = filesystem.exists(STATE_PATH)
 
@@ -47,7 +48,8 @@ local function runBoot()
     ui.text(3, 5, string.format("DISPLAY  : %dx%d", w, h), false, w - 4)
     ui.text(3, 6, "CHASSIS  : " .. (hasRobot and "ROBOT OK" or "NO ROBOT"), false, w - 4)
     ui.text(3, 7, "INV-CTRL : " .. (hasIC and "ONLINE" or "MISSING"), false, w - 4)
-    ui.text(3, 8, "SESSION  : " .. (hasState and "RESUME PENDING" or "CLEAN"), false, w - 4)
+    ui.text(3, 8, "GEOLYZER : " .. (hasGeo and "ONLINE" or "NONE"), false, w - 4)
+    ui.text(3, 9, "SESSION  : " .. (hasState and "RESUME PENDING" or "CLEAN"), false, w - 4)
 
     ui.footer(
       string.format("Loading %s in %ds...", TARGET_NAME, rem),

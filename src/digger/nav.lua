@@ -1,9 +1,10 @@
--- MAXIM-ELECTRONICS // Navigation, Fast Digging & Home Dock Engine v2.0
+-- MAXIM-ELECTRONICS // Navigation, Geolyzer 6-Side Vision & Safe Digging v3.0
 -- Coordinate system: Home = (0, 0, 0), dir: 0=+X, 1=+Z, 2=-X, 3=-Z, y=vertical.
 
 local robot = require("robot")
 local computer = require("computer")
 local component = require("component")
+local sides = require("sides")
 
 local M = {}
 
@@ -17,10 +18,39 @@ M.lastMoveDug = false
 
 local cfg = nil
 local tools = nil
+local geo = nil
 
 function M.init(config, toolsMod)
   cfg = config
   tools = toolsMod
+  if component.isAvailable("geolyzer") then
+    geo = component.geolyzer
+  else
+    geo = nil
+  end
+end
+
+function M.hasGeolyzer()
+  return geo ~= nil
+end
+
+-- Safe Geolyzer analyze on any robot-relative side (0 turns, zero noise)
+function M.analyze(side)
+  if not geo then return nil end
+  local ok, info = pcall(geo.analyze, side)
+  if ok and type(info) == "table" then
+    return info
+  end
+  return nil
+end
+
+-- Convert absolute target compass direction (0..3) into robot-relative side
+function M.relSide(targetDir)
+  local diff = (targetDir - M.dir) % 4
+  if diff == 0 then return sides.front end
+  if diff == 1 then return sides.right end
+  if diff == 2 then return sides.back end
+  return sides.left
 end
 
 function M.setPose(x, y, z, dir)
@@ -65,12 +95,27 @@ function M.face(targetDir)
   end
 end
 
--- Smart dig helper: skips air immediately, handles gravel/sand/mobs, auto-swaps Hammer <-> Excavator
--- Includes anti-ping-pong guard so hard ores (Obsidian/Uranium) never endlessly swap tools.
-local function smartDig(detectFn, swingFn)
-  local blocked, what = detectFn()
-  if not blocked and what ~= "solid" and what ~= "entity" then
-    return true, "clear"
+-- Smart dig helper:
+-- With Geolyzer: inspects block BEFORE swinging -> instant bedrock skip + exact Hammer/Excavator pre-equip!
+-- Without Geolyzer: falls back to pickup-based & swing-time tool adaptation.
+local function smartDig(side, detectFn, swingFn)
+  if geo then
+    local info = M.analyze(side)
+    local kind = tools and tools.toolKindForBlock(info) or nil
+    if not kind then
+      -- Check for entity blocking even when block is air
+      local blocked, what = detectFn()
+      if not blocked and what ~= "entity" then
+        return true, "clear"
+      end
+    elseif kind == "bedrock" then
+      return false, "bedrock"
+    end
+  else
+    local blocked, what = detectFn()
+    if not blocked and what ~= "solid" and what ~= "entity" then
+      return true, "clear"
+    end
   end
 
   local retries = 0
@@ -78,7 +123,22 @@ local function smartDig(detectFn, swingFn)
   local swappedSlow = false
 
   while retries < 24 do
-    local prevCounts = (tools and tools.hasController()) and tools.snapshotCounts() or nil
+    -- With Geolyzer: always equip the EXACT right tool BEFORE every swing
+    if geo and tools then
+      local info = M.analyze(side)
+      local prepOk, prepKind = tools.prepareForBlock(info, cfg.minToolDurability)
+      if not prepOk and prepKind == "bedrock" then
+        return false, "bedrock"
+      end
+      if prepKind == "clear" then
+        local blocked, what = detectFn()
+        if not blocked and what ~= "entity" then
+          return true, (retries > 0) and "dug" or "clear"
+        end
+      end
+    end
+
+    local prevCounts = (not geo and tools and tools.hasController()) and tools.snapshotCounts() or nil
     local t0 = computer.uptime()
     local ok = swingFn()
     local dt = computer.uptime() - t0
@@ -86,21 +146,23 @@ local function smartDig(detectFn, swingFn)
     if ok then
       local aoe = (tools and tools.getCurrentAoe() == 3) and 9 or 1
       M.blocksDug = M.blocksDug + aoe
-      local adapted = false
       if prevCounts then
-        adapted = tools.adaptFromPickup(prevCounts, cfg.minToolDurability)
-      end
-      if not adapted and not swappedSlow and dt >= (cfg.slowSwingSec or 1.25) and tools and tools.hasController() then
-        swappedSlow = true
-        tools.swapAlternate(cfg.minToolDurability)
+        local adapted = tools.adaptFromPickup(prevCounts, cfg.minToolDurability)
+        if not adapted and not swappedSlow and dt >= (cfg.slowSwingSec or 1.25) then
+          swappedSlow = true
+          tools.swapAlternate(cfg.minToolDurability)
+        end
       end
       triedAlt = false
       retries = retries + 1
-      blocked, what = detectFn()
+
+      -- Re-check immediately (handles falling sand/gravel cleanly)
+      local blocked, what = detectFn()
       if not blocked and what ~= "solid" and what ~= "entity" then
         return true, "dug"
       end
     else
+      local _, what = detectFn()
       if what == "entity" then
         os.sleep(0.2)
         retries = retries + 1
@@ -112,8 +174,8 @@ local function smartDig(detectFn, swingFn)
       else
         return false, "bedrock"
       end
-      blocked, what = detectFn()
-      if not blocked and what ~= "solid" and what ~= "entity" then
+      local blocked2, what2 = detectFn()
+      if not blocked2 and what2 ~= "solid" and what2 ~= "entity" then
         return true, "clear"
       end
     end
@@ -123,60 +185,116 @@ local function smartDig(detectFn, swingFn)
 end
 
 function M.digForward()
-  return smartDig(robot.detect, robot.swing)
+  return smartDig(sides.front, robot.detect, robot.swing)
 end
 
 function M.digUp()
-  return smartDig(robot.detectUp, robot.swingUp)
+  return smartDig(sides.up, robot.detectUp, robot.swingUp)
 end
 
 function M.digDown()
-  return smartDig(robot.detectDown, robot.swingDown)
+  return smartDig(sides.down, robot.detectDown, robot.swingDown)
 end
 
--- Smart vertical cleanup after stepping into a cell in 3x3 mode:
--- If our 3x3 tool just swept this column forward (M.lastMoveDug == true), any block
--- STILL detected directly above or below MUST be the opposite material (e.g., dirt/gravel
--- left behind by a 3x3 Hammer, or stone left behind by a 3x3 Excavator).
--- Pre-swap BEFORE swinging so we clear the entire 3x3 patch in 1 swing, then restore
--- the forward tool if solid rock/dirt waits ahead.
-function M.digVerticalAfterForward(wantUp, wantDown, isAoe3)
-  local hasUp = wantUp and select(1, robot.detectUp())
-  local hasDown = wantDown and select(1, robot.detectDown())
-  if not hasUp and not hasDown then
-    return true, "clear"
+-- Inspect a compass direction (0..3) using Geolyzer WITHOUT turning first.
+-- Only turns and digs if a breakable solid block is actually present!
+local function digDirectionIfSolid(targetDir)
+  if geo then
+    local info = M.analyze(M.relSide(targetDir))
+    local kind = tools and tools.toolKindForBlock(info) or nil
+    if not kind then
+      return true, "clear"
+    end
+    if kind == "bedrock" then
+      return false, "bedrock"
+    end
+    -- Pre-equip exact tool before turning
+    tools.prepareForBlock(info, cfg.minToolDurability)
+    M.face(targetDir)
+    return M.digForward()
   end
+  -- Fallback without Geolyzer
+  M.face(targetDir)
+  return M.digForward()
+end
 
-  local preSwapped = false
-  local prevKind = nil
-  if isAoe3 and M.lastMoveDug and tools and tools.hasController() then
-    prevKind = tools.getCurrentType()
-    local alt = (prevKind == "stone") and "soft" or "stone"
-    if tools.hasKind(alt, cfg.minToolDurability) then
-      if tools.equipKind(alt, cfg.minToolDurability) then
-        preSwapped = true
+-- Complete 3x3 cell cleaner using Geolyzer 6-side zero-turn vision:
+-- 1. Checks UP and DOWN (pre-equips exact tool via Geolyzer, 0 wasted swings).
+-- 2. In 3x3 mode with Geolyzer: checks LEFT and RIGHT of the lane WITHOUT TURNING!
+--    If air -> 0 turns, 0 swings. If leftover dirt/stone -> equips exact tool, turns, 1 swing!
+-- 3. At lane ends (stepMin/stepMax): checks end-cap wall via Geolyzer WITHOUT TURNING;
+--    only turns & swings if solid blocks remain.
+function M.cleanCell(plan, tx, tz, wantUp, wantDown, skipBackCap)
+  local bedrockHit = false
+  local isAoe3 = (plan.aoe == 3)
+
+  -- 1) Vertical cleanup (Up / Down)
+  if geo then
+    if wantUp then
+      local okU, errU = M.digUp()
+      if not okU and errU == "bedrock" then bedrockHit = true end
+    end
+    if wantDown then
+      local okD, errD = M.digDown()
+      if not okD and errD == "bedrock" then bedrockHit = true end
+    end
+  else
+    -- Non-Geolyzer deductive pre-swap fallback
+    local hasUp = wantUp and select(1, robot.detectUp())
+    local hasDown = wantDown and select(1, robot.detectDown())
+    if hasUp or hasDown then
+      local preSwapped = false
+      local prevKind = nil
+      if isAoe3 and M.lastMoveDug and tools and tools.hasController() then
+        prevKind = tools.getCurrentType()
+        local alt = (prevKind == "stone") and "soft" or "stone"
+        if tools.hasKind(alt, cfg.minToolDurability) and tools.equipKind(alt, cfg.minToolDurability) then
+          preSwapped = true
+        end
+      end
+      if hasUp then M.digUp() end
+      if hasDown then
+        local okD, errD = M.digDown()
+        if not okD and errD == "bedrock" then bedrockHit = true end
+      end
+      if preSwapped and prevKind and tools.getCurrentType() ~= prevKind and robot.detect() then
+        tools.equipKind(prevKind, cfg.minToolDurability)
       end
     end
   end
 
-  if hasUp then
-    M.digUp()
+  if not isAoe3 then
+    return not bedrockHit, bedrockHit and "bedrock" or "ok"
   end
 
-  local okD, errD = true, "clear"
-  if hasDown then
-    okD, errD = M.digDown()
+  -- 2) Geolyzer zero-turn side inspection: catches ANY dirt/stone left on left/right of 3x3 lane!
+  -- Because tx/tz are strictly inside [min+1..max-1], both cross neighbors are guaranteed in bounds.
+  if geo then
+    local posCross = (plan.axis == "x") and 1 or 0
+    local negCross = (plan.axis == "x") and 3 or 2
+    local okN, errN = digDirectionIfSolid(negCross)
+    if not okN and errN == "bedrock" then bedrockHit = true end
+    local okP, errP = digDirectionIfSolid(posCross)
+    if not okP and errP == "bedrock" then bedrockHit = true end
   end
 
-  -- Restore forward lane tool immediately if we pre-swapped and a block is ahead
-  if preSwapped and prevKind and tools.getCurrentType() ~= prevKind then
-    local ahead = robot.detect()
-    if ahead then
-      tools.equipKind(prevKind, cfg.minToolDurability)
+  -- 3) End-cap walls at walkMin / walkMax (zero turns if already air via Geolyzer!)
+  local posAxis = (plan.axis == "x") and 0 or 1
+  local negAxis = (plan.axis == "x") and 2 or 3
+  local coord = (plan.axis == "x") and tx or tz
+
+  if not skipBackCap then
+    if coord == plan.stepMin and plan.capNeg then
+      local okC, errC = digDirectionIfSolid(negAxis)
+      if not okC and errC == "bedrock" then bedrockHit = true end
+    end
+    if coord == plan.stepMax and plan.capPos then
+      local okC, errC = digDirectionIfSolid(posAxis)
+      if not okC and errC == "bedrock" then bedrockHit = true end
     end
   end
 
-  return okD, errD
+  return not bedrockHit, bedrockHit and "bedrock" or "ok"
 end
 
 -- Place 1 temporary block below if hover flight limit is reached over a deep cave
@@ -203,7 +321,7 @@ local function tryBridgeDown()
   return false
 end
 
--- Fast forward: moves immediately if clear, digs only when blocked
+-- Fast forward: moves immediately if clear, digs with exact tool only when blocked
 function M.forward(canDig)
   local didDig = false
   for _ = 1, 16 do
@@ -288,7 +406,6 @@ function M.down(canDig)
 end
 
 function M.moveToXZ(tx, tz, canDig)
-  -- Move along currently-aligned axis first to minimize turns
   local alignedX = (M.dir == 0 and tx > M.pos.x) or (M.dir == 2 and tx < M.pos.x)
   local alignedZ = (M.dir == 1 and tz > M.pos.z) or (M.dir == 3 and tz < M.pos.z)
 
@@ -332,8 +449,7 @@ function M.moveToY(ty, canDig)
   return true
 end
 
--- Clamp (x, z) to the safe inner box [minX+1..maxX-1, minZ+1..maxZ-1] when 3x3 AoE is active,
--- guaranteeing vertical climbs/descents can NEVER dig outside the requested WxL bounds.
+-- Clamp (x, z) to safe inner box [minX+1..maxX-1, minZ+1..maxZ-1] when 3x3 AoE is active
 local function safeInnerXZ(x, z, bounds, isAoe3)
   if not bounds then return x, z end
   local loX, hiX = bounds.minX, bounds.maxX
@@ -347,7 +463,6 @@ local function safeInnerXZ(x, z, bounds, isAoe3)
   return math.max(loX, math.min(hiX, x)), math.max(loZ, math.min(hiZ, z))
 end
 
--- Find nearest safe-inner wall coordinate for hoverless vertical climbing
 local function nearestWallXZ(x, z, bounds, isAoe3)
   local loX, hiX = bounds.minX, bounds.maxX
   local loZ, hiZ = bounds.minZ, bounds.maxZ
@@ -370,10 +485,6 @@ local function nearestWallXZ(x, z, bounds, isAoe3)
   return cx, hiZ
 end
 
--- Safe Return-to-Home:
--- ALL vertical climbing happens strictly inside safeInnerXZ so a 3x3 tool can NEVER
--- punch through the outer wall (fixes 17x17 over-dig on 16x16 areas).
--- Final surface step to (0, 0, 0) at Y=0 uses canDig=false to protect Home Chest/Charger.
 function M.returnHome(bounds, isAoe3)
   if M.pos.y < 0 then
     local sx, sz
@@ -393,9 +504,6 @@ function M.returnHome(bounds, isAoe3)
   return true
 end
 
--- Safe Go-to-Work:
--- When descending from Home (0,0,0) into a downward pit, always step along clear surface Y=0
--- into the safe inner box FIRST so 3x3 downward swings stay 100% inside [minX..maxX, minZ..maxZ].
 function M.goToWork(target, bounds, isAoe3)
   if M.pos.y == 0 and M.pos.x == 0 and M.pos.z == 0 and target.y < 0 then
     local sx, sz = safeInnerXZ(0, 0, bounds, isAoe3)

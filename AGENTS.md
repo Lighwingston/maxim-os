@@ -103,4 +103,4 @@
 
 ## Latest change
 
-Upgraded `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.107`): strict inner-shaft `returnHome`/`goToWork` (eliminates 17×17 boundary over-dig on 16×16 areas) and deductive 3×3 vertical tool pre-swap (switches Hammer ↔ Excavator *before* swinging on leftover dirt/stone above/below).
+Upgraded `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.108`): full Geolyzer 6-side zero-turn integration (`geolyzer.analyze` pre-swing exact Hammer/Excavator selection, instant bedrock detection, zero-turn left/right/end-cap leftover dirt/stone cleanup).

@@ -160,16 +160,14 @@ end
 local function runTask(task)
   local detectedAoe = tools.getMaxAoe()
   local plan = tasks.buildScanPlan(task, detectedAoe)
-  local posAxis = (plan.axis == "x") and 0 or 1
-  local negAxis = (plan.axis == "x") and 2 or 3
 
-  addLog(string.format("Area X:%d..%d Z:%d..%d (%s)",
+  addLog(string.format("Area X:%d..%d Z:%d..%d %s%s",
     plan.bounds.minX, plan.bounds.maxX, plan.bounds.minZ, plan.bounds.maxZ,
-    plan.aoe == 3 and "3x3" or "1x1"))
+    plan.aoe == 3 and "3x3" or "1x1", nav.hasGeolyzer() and " GEO" or ""))
 
-  -- Pre-equip Excavator/Shovel for surface topsoil (Y >= -2) if available,
-  -- so the very first grass/dirt block is dug 3x3 on turn 1!
-  if job.passIdx == 1 and (task.startY or 0) >= -2 and task.vertical == "down" then
+  -- Without Geolyzer, pre-equip Excavator for surface topsoil (Y >= -2);
+  -- with Geolyzer, smartDig analyzes every block directly before swinging!
+  if not nav.hasGeolyzer() and job.passIdx == 1 and (task.startY or 0) >= -2 and task.vertical == "down" then
     if tools.hasKind("soft", cfg.minToolDurability) then
       tools.equipKind("soft", cfg.minToolDurability)
     end
@@ -211,32 +209,12 @@ local function runTask(task)
           bedrockHits = bedrockHits + 1
         end
 
-        -- 3x3 end-cap clearing ONLY at lane ends (skip backwards turn on first cell when
-        -- vertical descent already cleared that 3x3 column!).
-        if plan.aoe == 3 then
-          local coord = (plan.axis == "x") and tx or tz
-          local skipFirstBackTurn = (l == job.laneIdx and s == sStart and descendedAtStart and plan.stepCount > 1)
-          if not skipFirstBackTurn then
-            if coord == plan.stepMin and plan.capNeg then
-              nav.face(negAxis)
-              local okC, errC = nav.digForward()
-              if not okC and errC == "bedrock" then bedrockHits = bedrockHits + 1 end
-            end
-            if coord == plan.stepMax and plan.capPos then
-              nav.face(posAxis)
-              local okC, errC = nav.digForward()
-              if not okC and errC == "bedrock" then bedrockHits = bedrockHits + 1 end
-            end
-          end
-        end
-
-        -- Smart vertical clearing: if 3x3 just swept forward, pre-swaps to opposite tool
-        -- BEFORE swinging on leftover dirt/stone above/below (zero wasted hammer-on-dirt swings).
-        if passInfo.digUp or passInfo.digDown then
-          local okD, errD = nav.digVerticalAfterForward(passInfo.digUp, passInfo.digDown, plan.aoe == 3)
-          if not okD and errD == "bedrock" then
-            bedrockHits = bedrockHits + 1
-          end
+        -- Geolyzer 6-side zero-turn cleaner: checks up/down/left/right/end-caps
+        -- without turning unless a solid leftover block (e.g. dirt pocket) is actually there.
+        local skipFirstBack = (l == job.laneIdx and s == sStart and descendedAtStart and plan.stepCount > 1)
+        local okClean, errClean = nav.cleanCell(plan, tx, tz, passInfo.digUp, passInfo.digDown, skipFirstBack)
+        if not okClean and errClean == "bedrock" then
+          bedrockHits = bedrockHits + 1
         end
 
         -- Periodic checkpoint every 8 steps so sudden power-off remembers exact cell + pose
@@ -373,8 +351,9 @@ local function showToolsScreen()
     ui.header("TOOLS & SYSTEM", string.format("BAT:%3d%%", ui.batteryPct()))
     ui.box(1, 2, w, h - 3, "HARDWARE STATUS")
 
-    local icStr = tools.hasController() and "ONLINE" or "MISSING"
-    ui.text(3, 3, "Inv-Ctrl : " .. icStr .. " | Max AoE: " .. tools.getMaxAoe() .. "x" .. tools.getMaxAoe(), false, w - 4)
+    local icStr = tools.hasController() and "OK" or "NO"
+    local geoStr = nav.hasGeolyzer() and "OK" or "NO"
+    ui.text(3, 3, string.format("Inv:%s Geo:%s | AoE:%dx%d", icStr, geoStr, tools.getMaxAoe(), tools.getMaxAoe()), false, w - 4)
     ui.text(3, 4, "Equipped : " .. tools.statusText(), false, w - 4)
     ui.text(3, 5, string.format("Slots    : %d / %d used", nav.usedSlots(), nav.usedSlots() + nav.freeSlots()), false, w - 4)
     ui.text(3, 6, string.format("Chest    : %s | Hover: %s",

@@ -38,8 +38,59 @@ local SOFT_DROPS = {
   ["minecraft:mycelium"] = true,
   ["minecraft:snowball"] = true,
   ["minecraft:snow"] = true,
+  ["minecraft:snow_layer"] = true,
+  ["minecraft:farmland"] = true,
+  ["minecraft:grass_path"] = true,
   ["minecraft:flint"] = true,
 }
+
+local LIQUID_OR_AIR = {
+  ["minecraft:air"] = true,
+  ["minecraft:water"] = true,
+  ["minecraft:flowing_water"] = true,
+  ["minecraft:lava"] = true,
+  ["minecraft:flowing_lava"] = true,
+}
+
+-- Classify a Geolyzer analyze(side) result into exact required tool kind:
+-- returns nil (air/liquid), "bedrock" (unbreakable), "soft" (shovel/excavator),
+-- "wood" (axe), or "stone" (hammer/pickaxe).
+function M.toolKindForBlock(info)
+  if not info or not info.name then return nil end
+  local name = string.lower(info.name)
+  if LIQUID_OR_AIR[name] then return nil end
+  if name == "minecraft:bedrock" or (info.hardness and info.hardness < 0) then
+    return "bedrock"
+  end
+  local ht = info.harvestTool and string.lower(info.harvestTool) or ""
+  if ht == "shovel" or SOFT_DROPS[name]
+     or name:find("dirt", 1, true) or name:find("sand", 1, true)
+     or name:find("gravel", 1, true) or name:find("clay", 1, true)
+     or name:find("grass", 1, true) or name:find("snow", 1, true) then
+    return "soft"
+  end
+  if ht == "axe" then
+    return "wood"
+  end
+  return "stone"
+end
+
+-- Equip the exact right tool BEFORE swinging based on Geolyzer block info.
+function M.prepareForBlock(info, minDurability)
+  local kind = M.toolKindForBlock(info)
+  if not kind then return true, "clear" end
+  if kind == "bedrock" then return false, "bedrock" end
+  if kind == "wood" then
+    if M.hasKind("wood", minDurability) then
+      M.equipKind("wood", minDurability)
+    else
+      M.equipKind("stone", minDurability)
+    end
+    return true, "wood"
+  end
+  M.equipKind(kind, minDurability)
+  return true, kind
+end
 
 local function matchAny(str, list)
   for i = 1, #list do
