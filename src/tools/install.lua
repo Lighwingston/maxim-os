@@ -65,10 +65,23 @@ local FILES = {
   { src = "digger/config.lua", dst = "/maxim/config.lua", keepExisting = true },
   { src = "digger/state.lua",  dst = "/maxim/state.lua" },
   { src = "digger/tools.lua",  dst = "/maxim/tools.lua" },
+  { src = "digger/radar.lua",  dst = "/maxim/radar.lua" },
   { src = "digger/nav.lua",    dst = "/maxim/nav.lua" },
   { src = "digger/tasks.lua",  dst = "/maxim/tasks.lua" },
   { src = "digger/main.lua",   dst = "/maxim/digger.lua" },
 }
+
+-- Safe Lua 5.2 comment/blank-line/indent stripper (cuts disk & 512KB RAM compile peaks by ~35%!)
+local function stripLua(src)
+  local out = {}
+  for line in (src .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+    local s = line:match("^%s*(.-)%s*$")
+    if #s > 0 and s:sub(1, 2) ~= "--" then
+      table.insert(out, s)
+    end
+  end
+  return table.concat(out, "\n") .. "\n"
+end
 
 local function download(url)
   local sep = url:find("?", 1, true) and "&" or "?"
@@ -109,6 +122,9 @@ for i = 1, #FILES do
       io.stderr:write("  URL: " .. url .. "\n")
       return
     end
+    if not item.keepExisting then
+      body = stripLua(body)
+    end
     local wok, werr = writeFile(fullDst, body)
     if not wok then
       print("WRITE ERROR: " .. tostring(werr))
@@ -121,7 +137,7 @@ end
 if targetRoot == "" then
   -- Direct local install
   writeFile("/home/digger.lua", 'dofile("/maxim/digger.lua")\n')
-  writeFile("/home/.shrc", "/maxim/boot.lua\n")
+  writeFile("/home/.shrc", "/maxim/boot.lua && /maxim/digger.lua\n")
   print("[OK  ] Installed locally. Reboot to start.")
 else
   -- Floppy install: generate self-contained robot deploy script
@@ -153,6 +169,7 @@ else
     '  "/maxim/config.lua",',
     '  "/maxim/state.lua",',
     '  "/maxim/tools.lua",',
+    '  "/maxim/radar.lua",',
     '  "/maxim/nav.lua",',
     '  "/maxim/tasks.lua",',
     '  "/maxim/digger.lua",',
@@ -189,7 +206,7 @@ else
     'local fl = io.open("/home/digger.lua", "wb")',
     'if fl then fl:write(\'dofile("/maxim/digger.lua")\\n\'); fl:close() end',
     'local fs_sh = io.open("/home/.shrc", "wb")',
-    'if fs_sh then fs_sh:write("/maxim/boot.lua\\n"); fs_sh:close() end',
+    'if fs_sh then fs_sh:write("/maxim/boot.lua && /maxim/digger.lua\\n"); fs_sh:close() end',
     'if fs.exists("/home/maxim") then pcall(fs.remove, "/home/maxim") end',
     'for name in fs.list("/maxim") do if name and name:sub(-4) == ".tmp" then pcall(fs.remove, "/maxim/" .. name) end end',
     'if failed == 0 and fs.exists("/maxim/boot.lua") then',

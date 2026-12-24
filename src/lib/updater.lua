@@ -15,6 +15,7 @@ local UPDATE_FILES = {
   "/maxim/config.lua",
   "/maxim/state.lua",
   "/maxim/tools.lua",
+  "/maxim/radar.lua",
   "/maxim/nav.lua",
   "/maxim/tasks.lua",
   "/maxim/digger.lua",
@@ -144,7 +145,7 @@ function M.applyFromMedia(ui, sound, info, forceConfig)
   local fl = io.open("/home/digger.lua", "wb")
   if fl then fl:write('dofile("/maxim/digger.lua")\n'); fl:close() end
   local fs_sh = io.open("/home/.shrc", "wb")
-  if fs_sh then fs_sh:write("/maxim/boot.lua\n"); fs_sh:close() end
+  if fs_sh then fs_sh:write("/maxim/boot.lua && /maxim/digger.lua\n"); fs_sh:close() end
   M.cleanupDrive()
 
   if failed == 0 then

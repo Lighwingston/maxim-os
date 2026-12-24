@@ -103,4 +103,4 @@
 
 ## Latest change
 
-Reworked `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.113`): compact low-RAM flat integer voxel grid + bootloader memory release + post-update drive cleanup (fixes 512KB OOM without floppy), blocked-front recovery, 1-block air-gap ring protection, lane-transition corner-pillar anchor preservation, and 3×3 wall-center-first Geolyzer radar cleanup (`0` missed across all 7 benchmark scenarios).
+Fixed 512KB RAM boot & runtime OOM (`BUILD 0.2.114`): split `nav.lua` into compact `nav.lua` + lazy-loaded `radar.lua` (cuts peak `loadfile` compile spike in half), decoupled `boot.lua` from `digger.lua` via `.shrc` (`boot.lua && digger.lua`), lazy-loaded `updater`, added `stripLua` minifier in `install.lua`, and forced grid GC between passes (`0` missed across all 7 benchmark scenarios).

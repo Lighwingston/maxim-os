@@ -65,29 +65,18 @@ local function runBoot()
       sound.bootShell()
       ui.cleanup()
       print("MAXIM-ELECTRONICS: Shell mode. Run 'digger' to start.")
+      os.exit(1)
       return
     elseif k == "enter" or k == "space" then
       break
     end
   end
 
-  if filesystem.exists(TARGET_APP) then
-    -- Free bootloader-only modules before loading main app (critical on 512KB robots)
-    package.loaded["updater"] = nil
-    updater = nil
-    computer.freeMemory()
-    os.sleep(0)
-    local chunk, err = loadfile(TARGET_APP)
-    if chunk then
-      return chunk()
-    else
-      ui.cleanup()
-      io.stderr:write("BOOT ERROR: " .. tostring(err) .. "\n")
-    end
-  else
-    ui.cleanup()
-    io.stderr:write("BOOT ERROR: Missing " .. TARGET_APP .. "\n")
-  end
+  -- Exit cleanly so OpenOS frees 100% of boot.lua's RAM before .shrc launches /maxim/digger.lua!
+  package.loaded["updater"] = nil
+  updater = nil
+  computer.freeMemory()
+  os.exit(0)
 end
 
 local ok, err = xpcall(runBoot, debug.traceback)

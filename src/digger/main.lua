@@ -8,12 +8,34 @@ local os = require("os")
 
 local ui = require("ui")
 local sound = require("sound")
-local updater = require("updater")
 local cfg = require("config")
 local stateStore = require("state")
 local tools = require("tools")
-local nav = require("nav")
+computer.freeMemory()
 local tasks = require("tasks")
+local nav = require("nav")
+computer.freeMemory()
+
+local function getLocalVersionLabel()
+  local ok, v = pcall(dofile, "/maxim/version.lua")
+  return (ok and type(v) == "table" and v.label) or "BUILD ?"
+end
+
+local function checkMediaUpdate(showNoUpdateModal)
+  computer.freeMemory()
+  local ok, upd = pcall(require, "updater")
+  if not ok or not upd then return false end
+  local updated = upd.promptIfAvailable(ui, sound)
+  if not updated and showNoUpdateModal then
+    ui.modal("SYSTEM UPDATE", {
+      "Current : " .. upd.localVersion().label,
+      "No newer update found on media.",
+    }, { "OK" })
+  end
+  package.loaded["updater"] = nil
+  computer.freeMemory()
+  return updated
+end
 
 local APP_NAME = "DIGGER"
 local AOE_MODES = { "auto", "3x3", "1x1" }
@@ -438,6 +460,11 @@ local function runTask(task)
       ::next_lane::
     end
 
+    -- Release pass grid before end-of-pass verification & next pass to keep 512KB RAM clean
+    preGrid = nil
+    activeGrid = nil
+    computer.freeMemory()
+
     -- 3D Geolyzer Area Radar: scan the entire pass volume and snipe ANY remaining blocks!
     if nav.hasGeolyzer() then
       drawTelemetry(task, plan, passInfo, "GEO RADAR")
@@ -461,6 +488,7 @@ local function runTask(task)
     job.stepIdx = 0
     saveCheckpoint()
     computer.freeMemory()
+    os.sleep(0)
     ::next_pass::
   end
 end
@@ -539,7 +567,7 @@ local function showToolsScreen()
     local k = ui.waitKey()
     if k == "media_added" then
       os.sleep(0.3)
-      updater.promptIfAvailable(ui, sound)
+      checkMediaUpdate(false)
     elseif k == "up" then
       sel = (sel - 2) % #actions + 1
     elseif k == "down" then
@@ -556,12 +584,7 @@ local function showToolsScreen()
       elseif sel == 3 then
         nav.dumpToChest()
       elseif sel == 4 then
-        if not updater.promptIfAvailable(ui, sound) then
-          ui.modal("SYSTEM UPDATE", {
-            "Current : " .. updater.localVersion().label,
-            "No newer update found on media.",
-          }, { "OK" })
-        end
+        checkMediaUpdate(true)
       else
         return
       end
@@ -721,7 +744,7 @@ local function mainMenu()
     local k = ui.waitKey()
     if k == "media_added" then
       os.sleep(0.3)
-      updater.promptIfAvailable(ui, sound)
+      checkMediaUpdate(false)
     elseif k == "up" then
       sel = (sel - 2) % actionRow + 1
     elseif k == "down" then
@@ -788,12 +811,12 @@ local function main()
   end
 
   sound.enabled = (cfg.soundEnabled ~= false)
-  ui.setBuildLabel(updater.localVersion().label)
+  ui.setBuildLabel(getLocalVersionLabel())
   tools.init()
   nav.init(cfg, tools)
   computer.freeMemory()
 
-  updater.promptIfAvailable(ui, sound)
+  checkMediaUpdate(false)
 
   local saved = stateStore.load(cfg.statePath)
   if saved and saved.active and saved.queue and #saved.queue > 0 then
