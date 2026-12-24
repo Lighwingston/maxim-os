@@ -10,6 +10,7 @@ local robot = require("robot")
 local computer = require("computer")
 local component = require("component")
 local sides = require("sides")
+local os = require("os")
 local tasks = require("tasks")
 
 local M = {}
@@ -25,10 +26,12 @@ M.lastMoveDug = false
 local cfg = nil
 local tools = nil
 local geo = nil
+local worldYaw = nil -- 0..3: world direction of robot-local +X (calibrated automatically)
 
 function M.init(config, toolsMod)
   cfg = config
   tools = toolsMod
+  worldYaw = nil
   if component.isAvailable("geolyzer") then
     geo = component.geolyzer
   else
@@ -38,6 +41,107 @@ end
 
 function M.hasGeolyzer()
   return geo ~= nil
+end
+
+function M.isCompassCalibrated()
+  return worldYaw ~= nil
+end
+
+-- Convert robot-local delta (lx, lz) -> world-relative (wx, wz) using calibrated worldYaw
+local function localToWorldXZ(lx, lz)
+  if worldYaw == 0 then return lx, lz end
+  if worldYaw == 1 then return -lz, lx end
+  if worldYaw == 2 then return -lx, -lz end
+  return lz, -lx
+end
+
+-- Convert world-relative delta (wx, wz) -> robot-local (lx, lz)
+local function worldToLocalXZ(wx, wz)
+  if worldYaw == 0 then return wx, wz end
+  if worldYaw == 1 then return wz, -wx end
+  if worldYaw == 2 then return -wx, -wz end
+  return -wz, wx
+end
+
+-- Safe wrapper around geolyzer.scan(wx, wz, wy, w, d, h, false)
+-- Note: In OpenComputers 1.12.2, air/liquid/replaceable blocks return EXACTLY 0.0 (zero noise!).
+local function geoScan(wx, wz, wy, w, d, h)
+  if not geo then return nil end
+  local ok, data = pcall(geo.scan, wx, wz, wy, w, d, h, false)
+  if ok and type(data) == "table" then
+    return data
+  end
+  return nil
+end
+
+-- Zero-move compass calibration: matches 4 horizontal analyze() sides against a 3x3x1 scan.
+-- Returns true if worldYaw is uniquely determined.
+function M.calibrateCompass()
+  if not geo then return false end
+  if worldYaw ~= nil then return true end
+
+  local data = geoScan(-1, -1, 0, 3, 3, 1)
+  if not data then return false end
+
+  -- Cardinal scan readings in world order: 0=+wX, 1=+wZ, 2=-wX, 3=-wZ
+  -- For 3x3x1 at (-1,-1,0): idx = (wx+1) + (wz+1)*3 + 1
+  local wSolid = {
+    [0] = (data[6] or 0) ~= 0, -- (+1,  0)
+    [1] = (data[8] or 0) ~= 0, -- ( 0, +1)
+    [2] = (data[4] or 0) ~= 0, -- (-1,  0)
+    [3] = (data[2] or 0) ~= 0, -- ( 0, -1)
+  }
+
+  -- Robot-local cardinal readings in absolute robot-local dir 0..3
+  local lSolid = {}
+  for d = 0, 3 do
+    local info = M.analyze(M.relSide(d))
+    local kind = tools and tools.toolKindForBlock(info) or nil
+    lSolid[d] = (kind ~= nil)
+  end
+
+  local matchYaw = nil
+  local matchCount = 0
+  for yaw = 0, 3 do
+    local ok = true
+    for d = 0, 3 do
+      if lSolid[d] ~= wSolid[(d + yaw) % 4] then
+        ok = false
+        break
+      end
+    end
+    if ok then
+      matchYaw = yaw
+      matchCount = matchCount + 1
+    end
+  end
+
+  if matchCount == 1 then
+    worldYaw = matchYaw
+    return true
+  end
+  return false
+end
+
+-- 1-dig guaranteed compass calibration: compares 3x3x1 scan before & after breaking
+-- the block directly in front of the robot (M.dir).
+local function calibrateFromFrontDig(preScan)
+  if worldYaw ~= nil or not geo or not preScan then return end
+  local postScan = geoScan(-1, -1, 0, 3, 3, 1)
+  if not postScan then return end
+  local idxs = { [0] = 6, [1] = 8, [2] = 4, [3] = 2 }
+  local foundW = nil
+  local count = 0
+  for wd = 0, 3 do
+    local idx = idxs[wd]
+    if (preScan[idx] or 0) ~= 0 and (postScan[idx] or 0) == 0 then
+      foundW = wd
+      count = count + 1
+    end
+  end
+  if count == 1 then
+    worldYaw = (foundW - M.dir) % 4
+  end
 end
 
 -- Safe Geolyzer analyze on any robot-relative side (0 turns, 0 ticks)
@@ -138,6 +242,11 @@ local function smartDig(side, detectFn, swingFn, preferAoe)
       end
     end
 
+    local preScan = nil
+    if geo and worldYaw == nil and side == sides.front and totalSwings == 0 then
+      preScan = geoScan(-1, -1, 0, 3, 3, 1)
+    end
+
     local prevCounts = (not geo and tools and tools.hasController()) and tools.snapshotCounts() or nil
     local t0 = computer.uptime()
     local ok = swingFn()
@@ -147,6 +256,9 @@ local function smartDig(side, detectFn, swingFn, preferAoe)
       totalSwings = totalSwings + 1
       failCount = 0
       triedAlt = false
+      if preScan then
+        calibrateFromFrontDig(preScan)
+      end
       local aoe = (tools and tools.getCurrentAoe() == 3) and 9 or 1
       M.blocksDug = M.blocksDug + aoe
 
@@ -361,6 +473,275 @@ function M.sweepTransitionStep(plan, passInfo, endWallDir)
     return cleanHorizontalDirs({ endWallDir }, plan.bounds, 3)
   end
   return true, "ok"
+end
+
+-- Check if a 3x3 swing targeting (bx, by, bz) from adjacent robot position (ax, ay, az)
+-- keeps ALL 9 affected blocks strictly inside the task's overall 3D bounding box.
+local function isSafe3x3Attack(bounds, passInfo, ax, ay, az, bx, by, bz)
+  local dx, dy, dz = bx - ax, by - ay, bz - az
+  local yLo = passInfo.taskYMin or passInfo.yMin
+  local yHi = passInfo.taskYMax or passInfo.yMax
+  if dy ~= 0 then
+    -- Vertical 3x3 swing spreads +-1 in X and Z at y = by
+    return bx > bounds.minX and bx < bounds.maxX and bz > bounds.minZ and bz < bounds.maxZ
+  elseif dx ~= 0 then
+    -- Horizontal X swing spreads +-1 in Y and Z at x = bx
+    return (by - 1 >= yLo) and (by + 1 <= yHi) and bz > bounds.minZ and bz < bounds.maxZ
+  else
+    -- Horizontal Z swing spreads +-1 in X and Y at z = bz
+    return bx > bounds.minX and bx < bounds.maxX and (by - 1 >= yLo) and (by + 1 <= yHi)
+  end
+end
+
+-- Scan the entire pass volume [bounds.minX..maxX, passInfo.yMin..yMax, bounds.minZ..maxZ]
+-- using 3D Geolyzer radar (<= 64 blocks per tile) and return all remaining solid blocks!
+function M.scanPassLeftovers(plan, passInfo, skipSet)
+  if not geo then return {} end
+  if worldYaw == nil and not M.calibrateCompass() then
+    return {}
+  end
+
+  local b = plan.bounds
+  local h = passInfo.yMax - passInfo.yMin + 1
+  local relY = passInfo.yMin - M.pos.y
+
+  -- Map the 4 local bounding-box corners to world-relative coordinates
+  local wx1, wz1 = localToWorldXZ(b.minX - M.pos.x, b.minZ - M.pos.z)
+  local wx2, wz2 = localToWorldXZ(b.maxX - M.pos.x, b.maxZ - M.pos.z)
+  local wMinX = math.min(wx1, wx2)
+  local wMaxX = math.max(wx1, wx2)
+  local wMinZ = math.min(wz1, wz2)
+  local wMaxZ = math.max(wz1, wz2)
+
+  -- Clamp to Geolyzer max range (30 blocks)
+  wMinX = math.max(-30, wMinX)
+  wMaxX = math.min(30, wMaxX)
+  wMinZ = math.max(-30, wMinZ)
+  wMaxZ = math.min(30, wMaxZ)
+  if relY < -30 or (relY + h - 1) > 30 then
+    return {}
+  end
+
+  -- Choose tile size (tw * td * h <= 64)
+  local maxArea = math.floor(64 / math.max(1, h))
+  local tileW = math.min(4, maxArea)
+  local tileD = math.min(4, math.floor(maxArea / tileW))
+
+  local found = {}
+  local wx = wMinX
+  while wx <= wMaxX do
+    local cw = math.min(tileW, wMaxX - wx + 1)
+    local wz = wMinZ
+    while wz <= wMaxZ do
+      local cd = math.min(tileD, wMaxZ - wz + 1)
+      local data = geoScan(wx, wz, relY, cw, cd, h)
+      if data then
+        for iy = 0, h - 1 do
+          local by = passInfo.yMin + iy
+          local yOff = iy * cw * cd
+          for iz = 0, cd - 1 do
+            local zOff = yOff + iz * cw
+            for ix = 0, cw - 1 do
+              local val = data[zOff + ix + 1]
+              if val and val ~= 0 then
+                local lx, lz = worldToLocalXZ(wx + ix, wz + iz)
+                local bx, bz = M.pos.x + lx, M.pos.z + lz
+                if tasks.inBoundsXZ(b, bx, bz) then
+                  local k = bx .. "," .. by .. "," .. bz
+                  if not (skipSet and skipSet[k]) then
+                    table.insert(found, { x = bx, y = by, z = bz, key = k })
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      wz = wz + cd
+    end
+    wx = wx + cw
+  end
+
+  return found
+end
+
+-- 3D Geolyzer Radar Pass Verification & Targeted Cleanup:
+-- Scans the entire pass volume after serpentine digging and cleans up ANY remaining
+-- unbroken blocks (caves, mixed dirt/stone corners, isolated pockets) with ZERO over-dig!
+function M.cleanPassLeftovers(plan, passInfo, onStatus)
+  if not geo then return 0, 0 end
+  if worldYaw == nil and not M.calibrateCompass() then
+    return 0, 0
+  end
+
+  local b = plan.bounds
+  local skipSet = {}
+  local clearedCount = 0
+  local bedrockCount = 0
+  local has1x1Stone = tools and tools.hasKind("stone", cfg.minToolDurability, 1)
+  local has1x1Soft = tools and tools.hasKind("soft", cfg.minToolDurability, 1)
+
+  -- Candidate 6 adjacent offsets from target block (bx, by, bz) -> robot stance (ax, ay, az)
+  local ADJ = {
+    { dx = 0, dy = -1, dz = 0, side = sides.up },    -- stand below, dig UP
+    { dx = 0, dy = 1,  dz = 0, side = sides.down },  -- stand above, dig DOWN
+    { dx = -1, dy = 0, dz = 0, dir = 0 },            -- stand at x-1, face +X
+    { dx = 1,  dy = 0, dz = 0, dir = 2 },            -- stand at x+1, face -X
+    { dx = 0,  dy = 0, dz = -1, dir = 1 },           -- stand at z-1, face +Z
+    { dx = 0,  dy = 0, dz = 1,  dir = 3 },           -- stand at z+1, face -Z
+  }
+
+  for round = 1, 3 do
+    local targets = M.scanPassLeftovers(plan, passInfo, skipSet)
+    if #targets == 0 then break end
+
+    if onStatus then
+      onStatus(string.format("RADAR R%d: %d left", round, #targets))
+    end
+
+    local madeProgress = false
+    while #targets > 0 do
+      -- Pick nearest remaining target
+      local bestIdx = 1
+      local bestDist = math.abs(targets[1].x - M.pos.x) + math.abs(targets[1].y - M.pos.y) + math.abs(targets[1].z - M.pos.z)
+      for i = 2, #targets do
+        local t = targets[i]
+        local d = math.abs(t.x - M.pos.x) + math.abs(t.y - M.pos.y) + math.abs(t.z - M.pos.z)
+        if d < bestDist then
+          bestDist = d
+          bestIdx = i
+        end
+      end
+      local tgt = table.remove(targets, bestIdx)
+
+      -- Build ordered candidate attack stances (prefer safe 3x3 stance first, then nearest)
+      local stances = {}
+      for i = 1, #ADJ do
+        local a = ADJ[i]
+        local ax, ay, az = tgt.x + a.dx, tgt.y + a.dy, tgt.z + a.dz
+        if tasks.inBoundsXZ(b, ax, az) and ay >= passInfo.yMin and ay <= passInfo.yMax then
+          local safe3 = isSafe3x3Attack(b, passInfo, ax, ay, az, tgt.x, tgt.y, tgt.z)
+          local dist = math.abs(ax - M.pos.x) + math.abs(ay - M.pos.y) + math.abs(az - M.pos.z)
+          local score = dist + (safe3 and 0 or 500)
+          table.insert(stances, { x = ax, y = ay, z = az, side = a.side, dir = a.dir, safe3 = safe3, score = score })
+        end
+      end
+      table.sort(stances, function(s1, s2) return s1.score < s2.score end)
+
+      local handled = false
+      local canDigTransit = (plan.aoe == 1) or has1x1Stone
+      local transitAoe = has1x1Stone and 1 or plan.aoe
+
+      for si = 1, #stances do
+        local st = stances[si]
+        -- Try moving cleanly to this stance (air-first; never swing 3x3 on unsafe edges)
+        local okMove = true
+        if M.pos.y ~= st.y then
+          okMove = M.moveToY(st.y, false)
+          if not okMove and canDigTransit then
+            okMove = M.moveToY(st.y, true, transitAoe)
+          end
+        end
+        if okMove then
+          okMove = M.moveToXZ(st.x, st.z, false)
+          if not okMove and canDigTransit then
+            okMove = M.moveToXZ(st.x, st.z, true, { preferAoe = transitAoe })
+          end
+        end
+        if okMove and M.pos.y ~= st.y then
+          okMove = M.moveToY(st.y, false)
+        end
+
+        if okMove and M.pos.x == st.x and M.pos.y == st.y and M.pos.z == st.z then
+          local inspectSide = st.side or M.relSide(st.dir)
+          local info = M.analyze(inspectSide)
+          local kind = tools and tools.toolKindForBlock(info) or nil
+
+          if not kind then
+            -- Already cleared by an earlier 3x3 cleanup swing!
+            skipSet[tgt.key] = true
+            handled = true
+          elseif kind == "bedrock" then
+            skipSet[tgt.key] = true
+            bedrockCount = bedrockCount + 1
+            handled = true
+          else
+            local canUse1x1 = (kind == "soft" and has1x1Soft) or (kind ~= "soft" and has1x1Stone)
+            if canUse1x1 or st.safe3 then
+              local useAoe = canUse1x1 and 1 or 3
+              if st.dir ~= nil then M.face(st.dir) end
+              local okD, errD
+              if st.side == sides.up then
+                okD, errD = M.digUp(useAoe)
+              elseif st.side == sides.down then
+                okD, errD = M.digDown(useAoe)
+              else
+                okD, errD = M.digForward(useAoe)
+              end
+              if okD then
+                clearedCount = clearedCount + 1
+                madeProgress = true
+                handled = true
+              elseif errD == "bedrock" then
+                skipSet[tgt.key] = true
+                bedrockCount = bedrockCount + 1
+                handled = true
+              end
+            elseif (kind == "soft" or kind == "wood") and tools then
+              -- True 3D corner soft/wood block with only 3x3 tools: break safely by bare hand (0 over-dig!)
+              local savedSlot = tools.unequipToEmpty()
+              if savedSlot then
+                if st.dir ~= nil then M.face(st.dir) end
+                local swingFn = (st.side == sides.up and robot.swingUp)
+                  or (st.side == sides.down and robot.swingDown)
+                  or robot.swing
+                local detectFn = (st.side == sides.up and robot.detectUp)
+                  or (st.side == sides.down and robot.detectDown)
+                  or robot.detect
+                for _ = 1, 8 do
+                  swingFn()
+                  local blk = detectFn()
+                  if not blk then
+                    clearedCount = clearedCount + 1
+                    madeProgress = true
+                    handled = true
+                    break
+                  end
+                end
+                tools.reEquipFromSlot(savedSlot)
+              else
+                skipSet[tgt.key] = true
+                handled = true
+              end
+            else
+              -- Isolated stone 3D corner with no 1x1 pickaxe: skip to preserve zero over-dig
+              skipSet[tgt.key] = true
+              handled = true
+            end
+          end
+          if handled then break end
+        end
+      end
+
+      if not handled then
+        skipSet[tgt.key] = true
+      end
+      os.sleep(0)
+    end
+
+    if not madeProgress then break end
+  end
+
+  -- Return to passInfo.walkY at a safe inner XZ so next pass drops straight down cleanly
+  if M.pos.y ~= passInfo.walkY then
+    M.moveToY(passInfo.walkY, false)
+  end
+  local sx, sz = tasks.safeInnerXZ(b, plan.aoe == 3, M.pos.x, M.pos.z)
+  if M.pos.x ~= sx or M.pos.z ~= sz then
+    M.moveToXZ(sx, sz, false)
+  end
+
+  return clearedCount, bedrockCount
 end
 
 -- Place 1 temporary block below if hover flight limit is reached over a deep cave

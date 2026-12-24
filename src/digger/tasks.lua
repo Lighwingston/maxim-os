@@ -266,6 +266,8 @@ function M.planPass(task, passIdx, detectedAoe)
         walkY = wy,
         yMin = wy - 1,
         yMax = wy + 1,
+        taskYMin = -9999,
+        taskYMax = baseY - 1,
         digUp = true,
         digDown = true,
         aoe3 = (aoe == 3),
@@ -276,6 +278,8 @@ function M.planPass(task, passIdx, detectedAoe)
         walkY = wy,
         yMin = wy,
         yMax = wy,
+        taskYMin = -9999,
+        taskYMax = baseY - 1,
         digUp = false,
         digDown = false,
         aoe3 = false,
@@ -284,6 +288,8 @@ function M.planPass(task, passIdx, detectedAoe)
   end
 
   local h = math.max(1, math.floor(task.height or 1))
+  local taskYMin = (task.vertical == "up") and baseY or (baseY - h)
+  local taskYMax = (task.vertical == "up") and (baseY + h - 1) or (baseY - 1)
   local use3 = (step == 3 and h >= 3)
   if not use3 then
     if passIdx > h then return nil end
@@ -292,6 +298,8 @@ function M.planPass(task, passIdx, detectedAoe)
       walkY = wy,
       yMin = wy,
       yMax = wy,
+      taskYMin = taskYMin,
+      taskYMax = taskYMax,
       digUp = false,
       digDown = false,
       aoe3 = false,
@@ -315,6 +323,8 @@ function M.planPass(task, passIdx, detectedAoe)
     walkY = wy,
     yMin = wy - 1,
     yMax = wy + 1,
+    taskYMin = taskYMin,
+    taskYMax = taskYMax,
     digUp = true,
     digDown = true,
     aoe3 = (aoe == 3),

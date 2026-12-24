@@ -355,12 +355,79 @@ function M.swapAlternate(minDurability, preferAoe)
   return M.equipKind(alt, minDurability, preferAoe)
 end
 
-function M.hasKind(targetKind, minDurability)
+function M.hasKind(targetKind, minDurability, exactAoe)
   if currentType == targetKind and M.hasToolEquipped() then
+    if not exactAoe or currentAoe == exactAoe then
+      return true
+    end
+  end
+  local slot, info = findToolSlot(targetKind, minDurability, exactAoe or 3)
+  if not slot then return false end
+  if exactAoe and info.aoe ~= exactAoe then return false end
+  return true
+end
+
+-- Temporarily unequip current tool into an empty slot (e.g. to break a single corner
+-- soft block by hand without 3x3 over-digging). Returns slot number or nil.
+function M.unequipToEmpty()
+  if not ic or not M.hasToolEquipped() then return nil end
+  local size = robot.inventorySize()
+  local emptySlot = nil
+  for slot = 1, size do
+    if robot.count(slot) == 0 and not toolSlots[slot] then
+      emptySlot = slot
+      break
+    end
+  end
+  if not emptySlot then return nil end
+  local prevDur = M.getDurability()
+  local estDmg = currentDamage
+  if prevDur and currentMaxDamage and currentMaxDamage > 0 then
+    estDmg = math.floor((1.0 - prevDur) * currentMaxDamage + 0.5)
+  end
+  local prevInfo = {
+    kind = currentType,
+    aoe = currentAoe,
+    name = currentName,
+    label = currentLabel,
+    damage = estDmg,
+    maxDamage = currentMaxDamage,
+  }
+  local prev = robot.select()
+  robot.select(emptySlot)
+  local ok = pcall(ic.equip)
+  robot.select(prev)
+  if ok then
+    toolSlots[emptySlot] = prevInfo
+    currentType = "hand"
+    currentAoe = 1
+    currentLabel = "HAND"
+    currentName = ""
+    currentDamage = 0
+    currentMaxDamage = 0
+    return emptySlot
+  end
+  return nil
+end
+
+function M.reEquipFromSlot(slot)
+  if not ic or not slot then return false end
+  local info = toolSlots[slot]
+  local prev = robot.select()
+  robot.select(slot)
+  local ok = pcall(ic.equip)
+  robot.select(prev)
+  if ok and info then
+    currentType = info.kind
+    currentAoe = info.aoe or 1
+    currentLabel = info.label or info.kind
+    currentName = info.name or ""
+    currentDamage = info.damage or 0
+    currentMaxDamage = info.maxDamage or 0
+    toolSlots[slot] = nil
     return true
   end
-  local slot = findToolSlot(targetKind, minDurability)
-  return slot ~= nil
+  return false
 end
 
 -- Lightweight inventory count snapshot (no world ticks)

@@ -103,4 +103,4 @@
 
 ## Latest change
 
-Reworked `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.110`): air-first returnHome/goToWork transit through previously excavated layers, hover-free boundary wall climbing, fixed `skipFirstBack` end-wall bug, turn-cost-sorted cell cleaning with penultimate-step anchor preservation, O(1) tool swap tracking, bedrock hop-over & final-layer sweep.
+Added 3D Geolyzer Area Radar & Pass Verification (`BUILD 0.2.111`): auto-calibrating `worldYaw` compass (zero Navigation Upgrade), full-pass `geolyzer.scan` leftover detection, nearest-neighbor safe cleanup with 1×1 tool / safe-3×3 / bare-hand corner support (`0` missed blocks, `0` over-dig).

@@ -340,6 +340,19 @@ local function runTask(task)
       saveCheckpoint()
     end
 
+    -- 3D Geolyzer Area Radar: scan the entire pass volume and clean ANY remaining blocks!
+    if nav.hasGeolyzer() then
+      drawTelemetry(task, plan, passInfo, "GEO RADAR")
+      local cleared, geoBedrock = nav.cleanPassLeftovers(plan, passInfo, function(msg)
+        addLog(msg)
+        drawTelemetry(task, plan, passInfo, "CLEANUP")
+      end)
+      if cleared > 0 then
+        addLog("Radar cleaned " .. cleared .. " blocks")
+      end
+      bedrockHits = bedrockHits + geoBedrock
+    end
+
     if finalBedrockPass or (task.mode == "quarry" and bedrockHits >= math.max(2, math.floor(passSteps * 0.25))) then
       addLog("Bedrock floor reached")
       return "done"
