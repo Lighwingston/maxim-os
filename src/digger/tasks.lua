@@ -3,76 +3,84 @@
 
 local M = {}
 
-M.ORIGINS = { "center", "front_ctr", "front_r", "front_l" }
+-- Selectable robot placement relative to the excavation area (Forward=+X, Right=+Z):
+--   bot_left  : Robot at bottom-left corner  (digs Forward + Right)
+--   bot_right : Robot at bottom-right corner (digs Forward + Left)
+--   top_left  : Robot at top-left corner     (digs Back + Right)
+--   top_right : Robot at top-right corner    (digs Back + Left)
+--   center    : Robot at center of area
+M.ORIGINS = { "bot_left", "bot_right", "top_left", "top_right", "center" }
+
+local function normalizeOrigin(origin)
+  if origin == "corner" or origin == "front_r" or origin == "front_ctr" then
+    return "bot_left"
+  elseif origin == "front_l" then
+    return "bot_right"
+  end
+  if origin == "bot_left" or origin == "bot_right" or origin == "top_left" or origin == "top_right" or origin == "center" then
+    return origin
+  end
+  return "bot_left"
+end
 
 function M.newTask(opts)
   opts = opts or {}
   local mode = opts.mode or "quarry"
-  local origin = opts.origin or "center"
-  if origin == "corner" then origin = "front_r" end
   return {
-    mode = mode,                           -- "quarry" | "room"
-    width = opts.width or 16,              -- Forward axis (X)
-    length = opts.length or 16,            -- Side axis (Z)
-    height = opts.height or 6,             -- Vertical axis (Y, room mode only)
-    startY = opts.startY or 0,             -- Starting Y offset (0, -3, -6, ... skips empty upper layers)
+    mode = mode,                                 -- "quarry" | "room"
+    width = opts.width or 16,                    -- Forward/Back axis (X)
+    length = opts.length or 16,                  -- Left/Right axis (Z)
+    height = opts.height or 6,                   -- Vertical axis (Y, room mode only)
+    startY = opts.startY or 0,                   -- Starting Y offset (0, -3, -6, ...)
     vertical = (mode == "quarry") and "down" or (opts.vertical or "down"),
-    origin = origin,                       -- "center" | "front_ctr" | "front_r" | "front_l"
-    aoeMode = opts.aoeMode or "auto",      -- "auto" | "3x3" | "1x1"
-    stepY = opts.stepY or 3,               -- 3 (3-high strip) | 1 (single layer)
+    origin = normalizeOrigin(opts.origin),       -- default: "bot_left"
+    aoeMode = opts.aoeMode or "auto",            -- "auto" | "3x3" | "1x1"
+    stepY = opts.stepY or 3,                     -- 3 (3-high strip) | 1 (single layer)
     trashJunk = opts.trashJunk == true,
   }
 end
 
 function M.originLabel(origin)
-  if origin == "front_ctr" then return "FRONT-CTR" end
-  if origin == "front_r" or origin == "corner" then return "FRONT-R" end
-  if origin == "front_l" then return "FRONT-L" end
+  origin = normalizeOrigin(origin)
+  if origin == "bot_left" then return "BOT-LEFT" end
+  if origin == "bot_right" then return "BOT-RIGHT" end
+  if origin == "top_left" then return "TOP-LEFT" end
+  if origin == "top_right" then return "TOP-RIGHT" end
   return "CENTER"
 end
 
 function M.originShort(origin)
-  if origin == "front_ctr" then return "FCT" end
-  if origin == "front_r" or origin == "corner" then return "FR" end
-  if origin == "front_l" then return "FL" end
+  origin = normalizeOrigin(origin)
+  if origin == "bot_left" then return "BL" end
+  if origin == "bot_right" then return "BR" end
+  if origin == "top_left" then return "TL" end
+  if origin == "top_right" then return "TR" end
   return "CTR"
 end
 
--- Resolve effective AoE (1 or 3) for this task given detected tool AoE
 function M.resolveAoe(task, detectedAoe)
   if task.aoeMode == "1x1" then return 1 end
   if task.aoeMode == "3x3" then return 3 end
   return (detectedAoe == 3) and 3 or 1
 end
 
--- Compute inclusive XZ bounds relative to robot Home (0, 0, 0) facing +X (Right = +Z, Left = -Z)
+-- Compute inclusive XZ bounds relative to robot Home (0, 0, 0) facing +X (Right=+Z, Left=-Z)
 function M.computeBounds(task)
   local w = math.max(1, math.floor(task.width or 1))
   local l = math.max(1, math.floor(task.length or 1))
-  local origin = task.origin or "center"
+  local origin = normalizeOrigin(task.origin)
 
-  if origin == "front_ctr" then
-    local minZ = -math.floor((l - 1) / 2)
-    return {
-      minX = 0, maxX = w - 1,
-      minZ = minZ, maxZ = minZ + l - 1,
-      width = w, length = l,
-    }
-  elseif origin == "front_r" or origin == "corner" then
-    return {
-      minX = 0, maxX = w - 1,
-      minZ = 0, maxZ = l - 1,
-      width = w, length = l,
-    }
-  elseif origin == "front_l" then
-    return {
-      minX = 0, maxX = w - 1,
-      minZ = -(l - 1), maxZ = 0,
-      width = w, length = l,
-    }
+  if origin == "bot_left" then
+    return { minX = 0, maxX = w - 1, minZ = 0, maxZ = l - 1, width = w, length = l }
+  elseif origin == "bot_right" then
+    return { minX = 0, maxX = w - 1, minZ = -(l - 1), maxZ = 0, width = w, length = l }
+  elseif origin == "top_left" then
+    return { minX = -(w - 1), maxX = 0, minZ = 0, maxZ = l - 1, width = w, length = l }
+  elseif origin == "top_right" then
+    return { minX = -(w - 1), maxX = 0, minZ = -(l - 1), maxZ = 0, width = w, length = l }
   end
 
-  -- Default: "center"
+  -- "center"
   local minX = -math.floor((w - 1) / 2)
   local minZ = -math.floor((l - 1) / 2)
   return {
@@ -121,7 +129,7 @@ function M.planLanes(minV, maxV, aoe)
   return lanes
 end
 
--- Choose optimal travel axis ("x" or "z") to minimize turns and maximize straight runs.
+-- Choose optimal travel axis and start corner closest to robot Home (0, 0).
 function M.buildScanPlan(task, detectedAoe)
   local bounds = M.computeBounds(task)
   local aoe = M.resolveAoe(task, detectedAoe)
@@ -144,6 +152,11 @@ function M.buildScanPlan(task, detectedAoe)
   local walkMin = (effAoe == 3) and (stepMin + 1) or stepMin
   local walkMax = (effAoe == 3) and (stepMax - 1) or stepMax
 
+  -- Start pass 1 at whichever end of lanes & steps is closest to Home (0, 0)
+  -- so robot immediately walks INTO the area instead of walking across or backwards.
+  local startRevLane = math.abs(lanes[#lanes]) < math.abs(lanes[1])
+  local startRevStep = math.abs(walkMax) < math.abs(walkMin)
+
   return {
     axis = axis,
     lanes = lanes,
@@ -154,18 +167,24 @@ function M.buildScanPlan(task, detectedAoe)
     aoe = effAoe,
     capNeg = (effAoe == 3),
     capPos = (effAoe == 3),
+    startRevLane = startRevLane,
+    startRevStep = startRevStep,
     bounds = bounds,
   }
 end
 
 -- 3D Serpentine coordinate lookup (0-indexed laneIdx and stepIdx, 1-indexed passIdx).
 function M.cellXZ(plan, passIdx, laneIdx, stepIdx)
-  local revPass = ((passIdx % 2) == 0)
-  local actualLaneIdx = revPass and (plan.laneCount - 1 - laneIdx) or laneIdx
+  local flipPass = ((passIdx % 2) == 0)
+  local revLane = plan.startRevLane
+  if flipPass then revLane = not revLane end
+
+  local actualLaneIdx = revLane and (plan.laneCount - 1 - laneIdx) or laneIdx
   local laneCoord = plan.lanes[actualLaneIdx + 1]
 
-  local revStep = ((laneIdx % 2) == 1)
-  if revPass and ((plan.laneCount % 2) == 1) then
+  local revStep = plan.startRevStep
+  if (laneIdx % 2) == 1 then revStep = not revStep end
+  if flipPass and ((plan.laneCount % 2) == 1) then
     revStep = not revStep
   end
   local stepCoord = revStep and (plan.stepMax - stepIdx) or (plan.stepMin + stepIdx)

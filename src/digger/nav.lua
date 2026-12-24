@@ -78,6 +78,7 @@ local function smartDig(detectFn, swingFn)
   local swappedSlow = false
 
   while retries < 24 do
+    local prevCounts = (tools and tools.hasController()) and tools.snapshotCounts() or nil
     local t0 = computer.uptime()
     local ok = swingFn()
     local dt = computer.uptime() - t0
@@ -85,7 +86,11 @@ local function smartDig(detectFn, swingFn)
     if ok then
       local aoe = (tools and tools.getCurrentAoe() == 3) and 9 or 1
       M.blocksDug = M.blocksDug + aoe
-      if not swappedSlow and dt >= (cfg.slowSwingSec or 1.25) and tools and tools.hasController() then
+      local adapted = false
+      if prevCounts then
+        adapted = tools.adaptFromPickup(prevCounts, cfg.minToolDurability)
+      end
+      if not adapted and not swappedSlow and dt >= (cfg.slowSwingSec or 1.25) and tools and tools.hasController() then
         swappedSlow = true
         tools.swapAlternate(cfg.minToolDurability)
       end
@@ -320,12 +325,22 @@ function M.returnHome(bounds)
   return true
 end
 
--- Safe Go-to-Work: when descending from Home (Y=0) into a downward pit (target.y < 0),
--- descend straight down the Home shaft (0,0,0) FIRST so Y=0 dock blocks are never touched.
-function M.goToWork(target, bounds)
+-- Safe Go-to-Work:
+-- When descending from Home (0,0,0) into a downward pit:
+-- - If 3x3 AoE and Home (0,0) sits on a corner/edge of bounds, step inward along surface Y=0
+--   to target's inner column FIRST so swinging down never breaks blocks outside the corner.
+-- - Otherwise descend straight down Home shaft (0,0,0) to protect Y=0 dock blocks.
+function M.goToWork(target, bounds, isAoe3)
   if M.pos.y == 0 and M.pos.x == 0 and M.pos.z == 0 and target.y < 0 then
-    M.moveToY(target.y, true)
-    M.moveToXZ(target.x, target.z, true)
+    local onEdge = bounds and (0 == bounds.minX or 0 == bounds.maxX or 0 == bounds.minZ or 0 == bounds.maxZ)
+    if isAoe3 and onEdge then
+      -- Move horizontally along clear Y=0 surface into the inner starting column before descending
+      M.moveToXZ(target.x, target.z, false)
+      M.moveToY(target.y, true)
+    else
+      M.moveToY(target.y, true)
+      M.moveToXZ(target.x, target.z, true)
+    end
   elseif not cfg.hasHoverUpgrade and bounds and target.y < -6 and M.pos.y > target.y + 6 then
     local wx, wz = nearestWallXZ(target.x, target.z, bounds)
     M.moveToXZ(wx, wz, true)

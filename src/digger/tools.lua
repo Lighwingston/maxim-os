@@ -27,6 +27,20 @@ local AOE3_PATTERNS = {
   "hammer", "excavator", "fluxbore", "bore"
 }
 
+local SOFT_DROPS = {
+  ["minecraft:dirt"] = true,
+  ["minecraft:grass"] = true,
+  ["minecraft:sand"] = true,
+  ["minecraft:gravel"] = true,
+  ["minecraft:clay_ball"] = true,
+  ["minecraft:clay"] = true,
+  ["minecraft:soul_sand"] = true,
+  ["minecraft:mycelium"] = true,
+  ["minecraft:snowball"] = true,
+  ["minecraft:snow"] = true,
+  ["minecraft:flint"] = true,
+}
+
 local function matchAny(str, list)
   for i = 1, #list do
     if str:find(list[i], 1, true) then
@@ -221,6 +235,51 @@ end
 function M.swapAlternate(minDurability)
   local alt = (currentType == "stone") and "soft" or "stone"
   return M.equipKind(alt, minDurability)
+end
+
+function M.hasKind(targetKind, minDurability)
+  if currentType == targetKind and M.hasToolEquipped() then
+    return true
+  end
+  local slot = findToolSlot(targetKind, minDurability)
+  return slot ~= nil
+end
+
+-- Lightweight inventory count snapshot (no world ticks)
+function M.snapshotCounts()
+  if not ic then return nil end
+  local counts = {}
+  local size = robot.inventorySize()
+  for slot = 1, size do
+    counts[slot] = robot.count(slot)
+  end
+  return counts
+end
+
+-- Inspect ONLY the single slot whose count increased after a swing,
+-- and auto-switch Hammer <-> Excavator based on the actual block drop.
+function M.adaptFromPickup(prevCounts, minDurability)
+  if not ic or not prevCounts then return false end
+  local size = robot.inventorySize()
+  for slot = 1, size do
+    if not toolSlots[slot] then
+      local nowCount = robot.count(slot)
+      if nowCount > (prevCounts[slot] or 0) then
+        local ok, stack = pcall(ic.getStackInInternalSlot, slot)
+        if ok and stack and stack.name then
+          local name = string.lower(stack.name)
+          local isSoft = (SOFT_DROPS[name] == true)
+          if isSoft and currentType ~= "soft" then
+            return M.equipKind("soft", minDurability)
+          elseif not isSoft and currentType == "soft" then
+            return M.equipKind("stone", minDurability)
+          end
+        end
+        return false
+      end
+    end
+  end
+  return false
 end
 
 function M.ensureHealthy(minDurability)

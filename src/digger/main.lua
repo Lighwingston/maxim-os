@@ -152,7 +152,7 @@ local function performHomeService(task, plan, reason)
 
   drawTelemetry(task, plan, nil, "RESUMING")
   job.atHome = false
-  nav.goToWork(savedPose, plan.bounds)
+  nav.goToWork(savedPose, plan.bounds, plan.aoe == 3)
   saveCheckpoint()
   return "ok"
 end
@@ -166,6 +166,14 @@ local function runTask(task)
   addLog(string.format("Area X:%d..%d Z:%d..%d (%s)",
     plan.bounds.minX, plan.bounds.maxX, plan.bounds.minZ, plan.bounds.maxZ,
     plan.aoe == 3 and "3x3" or "1x1"))
+
+  -- Pre-equip Excavator/Shovel for surface topsoil (Y >= -2) if available,
+  -- so the very first grass/dirt block is dug 3x3 on turn 1!
+  if job.passIdx == 1 and (task.startY or 0) >= -2 and task.vertical == "down" then
+    if tools.hasKind("soft", cfg.minToolDurability) then
+      tools.equipKind("soft", cfg.minToolDurability)
+    end
+  end
 
   local lastDraw = 0
 
@@ -183,7 +191,8 @@ local function runTask(task)
     local startX, startZ = tasks.cellXZ(plan, job.passIdx, job.laneIdx, job.stepIdx)
     drawTelemetry(task, plan, passInfo, "MOVING")
     job.atHome = false
-    local okMove, errMove = nav.goToWork({ x = startX, y = passInfo.walkY, z = startZ }, plan.bounds)
+    local descendedAtStart = (nav.pos.y > passInfo.walkY)
+    local okMove, errMove = nav.goToWork({ x = startX, y = passInfo.walkY, z = startZ }, plan.bounds, plan.aoe == 3)
     saveCheckpoint()
     if not okMove and errMove == "bedrock" then
       addLog("Bedrock at Y=" .. passInfo.walkY)
@@ -202,18 +211,22 @@ local function runTask(task)
           bedrockHits = bedrockHits + 1
         end
 
-        -- 3x3 end-cap clearing ONLY at the two ends of each lane (zero mid-lane spinning!)
+        -- 3x3 end-cap clearing ONLY at lane ends (skip backwards turn on first cell when
+        -- vertical descent already cleared that 3x3 column!).
         if plan.aoe == 3 then
           local coord = (plan.axis == "x") and tx or tz
-          if coord == plan.stepMin and plan.capNeg then
-            nav.face(negAxis)
-            local okC, errC = nav.digForward()
-            if not okC and errC == "bedrock" then bedrockHits = bedrockHits + 1 end
-          end
-          if coord == plan.stepMax and plan.capPos then
-            nav.face(posAxis)
-            local okC, errC = nav.digForward()
-            if not okC and errC == "bedrock" then bedrockHits = bedrockHits + 1 end
+          local skipFirstBackTurn = (l == job.laneIdx and s == sStart and descendedAtStart and plan.stepCount > 1)
+          if not skipFirstBackTurn then
+            if coord == plan.stepMin and plan.capNeg then
+              nav.face(negAxis)
+              local okC, errC = nav.digForward()
+              if not okC and errC == "bedrock" then bedrockHits = bedrockHits + 1 end
+            end
+            if coord == plan.stepMax and plan.capPos then
+              nav.face(posAxis)
+              local okC, errC = nav.digForward()
+              if not okC and errC == "bedrock" then bedrockHits = bedrockHits + 1 end
+            end
           end
         end
 
@@ -464,7 +477,7 @@ local function mainMenu()
     height = 6,
     startY = 0,
     vertical = "down",
-    origin = "center",
+    origin = "bot_left",
     aoeMode = "auto",
     stepY = 3,
     trashJunk = false,

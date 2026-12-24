@@ -103,4 +103,4 @@
 
 ## Latest change
 
-Upgraded `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.105`): eliminated mid-lane air-spinning, fixed Pause/Resume coordinate persistence (`HERE` vs `HOME` resume), added 4 `Origin` anchors (`CENTER`, `FRONT-CTR`, `FRONT-R`, `FRONT-L`) + `Start Y` depth offset, hoverless wall-climb to `Y=0`, and anti-ping-pong tool swap.
+Upgraded `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.106`): corner-first default (`BOT-LEFT`, `BOT-RIGHT`, `TOP-LEFT`, `TOP-RIGHT`, `CENTER`), nearest-corner pass start + inner-column 3×3 descent (zero backwards digging), surface Excavator pre-equip, and instant pickup-based Hammer ↔ Excavator switching.
