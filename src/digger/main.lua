@@ -522,12 +522,14 @@ local function runQueue(isFreshStart)
       job.stepIdx = 0
       saveCheckpoint()
     elseif res == "paused" then
+      nav.releaseRadar()
       ui.modal("JOB PAUSED", {
         "Robot parked at Home (0,0,0).",
         "Area & stop point saved to disk.",
       }, { "OK" })
       return
     else
+      nav.releaseRadar()
       clearCheckpoint()
       sound.alert()
       ui.modal("JOB ABORTED", {
@@ -538,6 +540,7 @@ local function runQueue(isFreshStart)
     end
   end
 
+  nav.releaseRadar()
   local lastTask = job.queue[#job.queue]
   local lastPlan = tasks.buildScanPlan(lastTask, tools.getMaxAoe())
   nav.returnHome(lastPlan, { passIdx = math.max(2, job.passIdx), startY = lastTask.startY or 0, vertical = lastTask.vertical or "down" })

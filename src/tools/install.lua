@@ -30,12 +30,19 @@ if not component.isAvailable("internet") then
 end
 
 local function findFloppyMount()
+  local rootFs = filesystem.get("/")
+  local tmpFs = filesystem.get("/tmp")
+  local rootAddr = rootFs and rootFs.address or nil
+  local tmpAddr = tmpFs and tmpFs.address or nil
   for proxy, path in filesystem.mounts() do
     if path and path:sub(1, 5) == "/mnt/" then
-      local okRo, ro = pcall(function() return proxy.isReadOnly() end)
-      local okTot, tot = pcall(function() return proxy.spaceTotal() end)
-      if okRo and not ro and okTot and tot and tot > 0 and tot <= 600000 then
-        return path
+      local addr = proxy.address
+      if addr ~= rootAddr and addr ~= tmpAddr then
+        local okRo, ro = pcall(function() return proxy.isReadOnly() end)
+        local okTot, tot = pcall(function() return proxy.spaceTotal() end)
+        if okRo and not ro and okTot and tot and tot > 0 and tot <= 600000 then
+          return path
+        end
       end
     end
   end
@@ -47,7 +54,18 @@ if targetRoot == "" and not opts["local"] then
   if detected then
     targetRoot = detected
   else
-    io.stderr:write("ERROR: No writable floppy detected. Insert floppy or pass mount path.\n")
+    io.stderr:write("ERROR: No writable floppy detected (never installs to PC HDD without --local).\n")
+    io.stderr:write("Insert a floppy disk into a Disk Drive, or pass mount path: install.lua /mnt/xxx\n")
+    return
+  end
+end
+
+-- Safety guard: refuse to overwrite PC's root HDD unless --local was explicitly passed
+if not opts["local"] and targetRoot ~= "" then
+  local rootFs = filesystem.get("/")
+  local tgtFs = filesystem.get(targetRoot)
+  if rootFs and tgtFs and rootFs.address == tgtFs.address then
+    io.stderr:write("ERROR: Target '" .. targetRoot .. "' is this PC's root drive! Pass --local to force.\n")
     return
   end
 end

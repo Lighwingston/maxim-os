@@ -21,31 +21,46 @@ M.lastMoveDug = false
 local cfg, tools, geo, radar = nil, nil, nil, nil
 local invSize = 16
 
+local function getRadar()
+  if not geo then return nil end
+  if not radar then
+    computer.freeMemory()
+    local ok, mod = pcall(require, "radar")
+    if ok and mod then
+      radar = mod
+      radar.init(cfg, tools, M)
+    end
+  end
+  return radar
+end
+
+function M.releaseRadar()
+  radar = nil
+  package.loaded["radar"] = nil
+  computer.freeMemory()
+end
+
 function M.init(config, toolsMod)
   cfg = config
   tools = toolsMod
   invSize = robot.inventorySize() or 16
   geo = component.isAvailable("geolyzer") and component.geolyzer or nil
-  if geo then
-    computer.freeMemory()
-    radar = require("radar")
-    radar.init(cfg, tools, M)
-  else
-    radar = nil
-  end
+  radar = nil
 end
 
 function M.hasGeolyzer() return geo ~= nil end
 function M.isCompassCalibrated() return radar ~= nil and radar.isCalibrated() end
-function M.calibrateCompass() return radar ~= nil and radar.calibrateCompass() or false end
-function M.calibrateCompassByMove() return radar ~= nil and radar.calibrateCompassByMove() or false end
-function M.scanPassGrid(plan, passInfo, skipGrid) return radar and radar.scanPassGrid(plan, passInfo, skipGrid) or nil end
+function M.calibrateCompass() local r = getRadar(); return r ~= nil and r.calibrateCompass() or false end
+function M.calibrateCompassByMove() local r = getRadar(); return r ~= nil and r.calibrateCompassByMove() or false end
+function M.scanPassGrid(plan, passInfo, skipGrid) local r = getRadar(); return r and r.scanPassGrid(plan, passInfo, skipGrid) or nil end
 function M.cellHasSolid(g, plan, passInfo, tx, tz, isS, isE, dir)
-  return radar and radar.cellHasSolid(g, plan, passInfo, tx, tz, isS, isE, dir) or true
+  local r = getRadar()
+  return r and r.cellHasSolid(g, plan, passInfo, tx, tz, isS, isE, dir) or true
 end
 function M.cleanPassLeftovers(plan, passInfo, onStatus, initGrid)
-  if not radar then return 0, 0 end
-  return radar.cleanPassLeftovers(plan, passInfo, onStatus, initGrid)
+  local r = getRadar()
+  if not r then return 0, 0 end
+  return r.cleanPassLeftovers(plan, passInfo, onStatus, initGrid)
 end
 
 function M.analyze(side)
@@ -112,8 +127,9 @@ local function smartDig(side, detectFn, swingFn, preferAoe, singleSwing)
       if not blk and what ~= "solid" and what ~= "entity" then return true, "clear" end
     end
 
-    local preScan = (radar and not radar.isCalibrated() and side == sides.front and totalSwings == 0)
-      and radar.geoScan(-1, -1, 0, 3, 3, 1) or nil
+    local r = radar
+    local preScan = (r and not r.isCalibrated() and side == sides.front and totalSwings == 0)
+      and r.geoScan(-1, -1, 0, 3, 3, 1) or nil
     local prevCounts = (not geo and tools and tools.hasController()) and tools.snapshotCounts() or nil
     local t0 = computer.uptime()
     local ok = swingFn()
