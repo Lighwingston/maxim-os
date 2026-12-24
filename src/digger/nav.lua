@@ -65,14 +65,8 @@ function M.face(targetDir)
   end
 end
 
-local function maybeAdaptToolFromSwing(dt)
-  if not tools or not tools.hasController() then return end
-  if dt >= (cfg.slowSwingSec or 0.65) then
-    tools.swapAlternate(cfg.minToolDurability)
-  end
-end
-
 -- Smart dig helper: skips air immediately, handles gravel/sand/mobs, auto-swaps Hammer <-> Excavator
+-- Includes anti-ping-pong guard so hard ores (Obsidian/Uranium) never endlessly swap tools.
 local function smartDig(detectFn, swingFn)
   local blocked, what = detectFn()
   if not blocked and what ~= "solid" and what ~= "entity" then
@@ -81,6 +75,7 @@ local function smartDig(detectFn, swingFn)
 
   local retries = 0
   local triedAlt = false
+  local swappedSlow = false
 
   while retries < 24 do
     local t0 = computer.uptime()
@@ -90,7 +85,10 @@ local function smartDig(detectFn, swingFn)
     if ok then
       local aoe = (tools and tools.getCurrentAoe() == 3) and 9 or 1
       M.blocksDug = M.blocksDug + aoe
-      maybeAdaptToolFromSwing(dt)
+      if not swappedSlow and dt >= (cfg.slowSwingSec or 1.25) and tools and tools.hasController() then
+        swappedSlow = true
+        tools.swapAlternate(cfg.minToolDurability)
+      end
       triedAlt = false
       retries = retries + 1
       blocked, what = detectFn()
@@ -299,24 +297,24 @@ local function nearestWallXZ(x, z, bounds)
   return cx, bounds.maxZ
 end
 
--- Safe Return-to-Home: never moves horizontally at Y=0 when coming from below,
--- protecting the Home Dump Chest and Charger from 3x3 tool swings.
+-- Safe Return-to-Home:
+-- With Hover Upgrade: fly straight to shaft (0, y, 0) and climb to (0, 0, 0).
+-- Without Hover Upgrade: climb nearest solid boundary wall up to Y=0 (surface), then walk to (0,0,0)
+-- without digging horizontally at Y=0 so Home Chest/Charger are never broken.
 function M.returnHome(bounds)
   if M.pos.y < 0 then
     if not cfg.hasHoverUpgrade and bounds and M.pos.y < -6 then
-      -- Climb along nearest outer wall up to Y=-1, then move to shaft (0,-1,0) -> (0,0,0)
       local wx, wz = nearestWallXZ(M.pos.x, M.pos.z, bounds)
       M.moveToXZ(wx, wz, true)
-      M.moveToY(-1, true)
-      M.moveToXZ(0, 0, true)
       M.moveToY(0, true)
+      M.moveToXZ(0, 0, false)
     else
       M.moveToXZ(0, 0, true)
       M.moveToY(0, true)
     end
   else
     M.moveToY(0, true)
-    M.moveToXZ(0, 0, true)
+    M.moveToXZ(0, 0, false)
   end
   M.face(0)
   return true

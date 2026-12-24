@@ -103,4 +103,4 @@
 
 ## Latest change
 
-Upgraded `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.104`): 3x3 AoE auto-detection & `{2,3}` lane planner, 3D serpentine pathing, air-aware side checking, bottom-right build stamp, and automatic media update dialog (`src/lib/updater.lua`, `src/lib/version.lua`).
+Upgraded `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.105`): eliminated mid-lane air-spinning, fixed Pause/Resume coordinate persistence (`HERE` vs `HOME` resume), added 4 `Origin` anchors (`CENTER`, `FRONT-CTR`, `FRONT-R`, `FRONT-L`) + `Start Y` depth offset, hoverless wall-climb to `Y=0`, and anti-ping-pong tool swap.

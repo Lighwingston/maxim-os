@@ -1,5 +1,5 @@
 -- MAXIM-ELECTRONICS // DIGGER
--- 3x3 AoE & 1x1 excavation controller with 3D serpentine pathing.
+-- 3x3 AoE & 1x1 excavation controller with strict task-area tracking & resume.
 
 package.path = "/maxim/?.lua;" .. package.path
 
@@ -38,6 +38,7 @@ local job = {
   trips = 0,
   blocksDug = 0,
   active = false,
+  atHome = true,
 }
 
 local function saveCheckpoint()
@@ -48,6 +49,7 @@ end
 
 local function clearCheckpoint()
   job.active = false
+  job.atHome = true
   stateStore.clear(cfg.statePath)
 end
 
@@ -105,7 +107,9 @@ local function performHomeService(task, plan, reason)
   end
 
   nav.returnHome(plan.bounds)
+  job.atHome = true
   job.trips = job.trips + 1
+  saveCheckpoint()
 
   drawTelemetry(task, plan, nil, "DUMPING")
   local dumped = nav.dumpToChest()
@@ -147,15 +151,21 @@ local function performHomeService(task, plan, reason)
   end
 
   drawTelemetry(task, plan, nil, "RESUMING")
+  job.atHome = false
   nav.goToWork(savedPose, plan.bounds)
+  saveCheckpoint()
   return "ok"
 end
 
 local function runTask(task)
   local detectedAoe = tools.getMaxAoe()
   local plan = tasks.buildScanPlan(task, detectedAoe)
-  addLog(string.format("Start %s (%dx%d lanes=%d)",
-    plan.aoe == 3 and "3x3" or "1x1", plan.bounds.width, plan.bounds.length, plan.laneCount))
+  local posAxis = (plan.axis == "x") and 0 or 1
+  local negAxis = (plan.axis == "x") and 2 or 3
+
+  addLog(string.format("Area X:%d..%d Z:%d..%d (%s)",
+    plan.bounds.minX, plan.bounds.maxX, plan.bounds.minZ, plan.bounds.maxZ,
+    plan.aoe == 3 and "3x3" or "1x1"))
 
   local lastDraw = 0
 
@@ -169,10 +179,12 @@ local function runTask(task)
     local bedrockHits = 0
     local passSteps = plan.laneCount * plan.stepCount
 
-    -- Move to exact start of current pass (with 3D serpentine, this is right below our current spot!)
+    -- Drive cleanly from current pose (Home or previous pass end) to exact resume cell
     local startX, startZ = tasks.cellXZ(plan, job.passIdx, job.laneIdx, job.stepIdx)
     drawTelemetry(task, plan, passInfo, "MOVING")
+    job.atHome = false
     local okMove, errMove = nav.goToWork({ x = startX, y = passInfo.walkY, z = startZ }, plan.bounds)
+    saveCheckpoint()
     if not okMove and errMove == "bedrock" then
       addLog("Bedrock at Y=" .. passInfo.walkY)
       return "done"
@@ -190,20 +202,9 @@ local function runTask(task)
           bedrockHits = bedrockHits + 1
         end
 
-        -- In 3x3 mode, clear lane-start side blocks (if entered via shaft/perpendicular move)
-        -- and end-cap walls without stepping onto the outer border (zero over-dig).
+        -- 3x3 end-cap clearing ONLY at the two ends of each lane (zero mid-lane spinning!)
         if plan.aoe == 3 then
-          local posAxis = (plan.axis == "x") and 0 or 1
-          local negAxis = (plan.axis == "x") and 2 or 3
-          local posCross = (plan.axis == "x") and 1 or 0
-          local negCross = (plan.axis == "x") and 3 or 2
           local coord = (plan.axis == "x") and tx or tz
-          if s == 0 or not nav.lastMoveDug then
-            nav.face(negCross)
-            nav.digForward()
-            nav.face(posCross)
-            nav.digForward()
-          end
           if coord == plan.stepMin and plan.capNeg then
             nav.face(negAxis)
             local okC, errC = nav.digForward()
@@ -216,7 +217,7 @@ local function runTask(task)
           end
         end
 
-        -- Vertical pass clearing: safe inside inner box (3x3 swingUp/Down never reaches outside bounds)
+        -- Vertical clearing (instant no-op on air; catches mixed dirt/stone leftovers)
         if passInfo.digUp then
           nav.digUp()
         end
@@ -227,7 +228,12 @@ local function runTask(task)
           end
         end
 
-        -- Throttled 1 Hz telemetry redraw (keeps digging at max speed)
+        -- Periodic checkpoint every 8 steps so sudden power-off remembers exact cell + pose
+        if (s % 8) == 7 then
+          saveCheckpoint()
+        end
+
+        -- Throttled 1 Hz telemetry redraw
         local now = computer.uptime()
         if (now - lastDraw) >= 1.0 then
           drawTelemetry(task, plan, passInfo, "DIGGING")
@@ -237,6 +243,7 @@ local function runTask(task)
         local key = ui.waitKey(0)
         if key == "space" then
           addLog("Hold")
+          saveCheckpoint()
           drawTelemetry(task, plan, passInfo, "HOLD")
           while true do
             local hk = ui.waitKey(0.5)
@@ -247,12 +254,15 @@ local function runTask(task)
         end
         if key == "p" then
           addLog("Paused -> Home")
-          saveCheckpoint()
+          -- Return Home FIRST, then save checkpoint so saved pose is (0,0,0,0) with exact lane/step!
           nav.returnHome(plan.bounds)
+          job.atHome = true
+          saveCheckpoint()
           return "paused"
         elseif key == "h" then
           addLog("Aborted -> Home")
           nav.returnHome(plan.bounds)
+          job.atHome = true
           return "aborted"
         end
 
@@ -278,7 +288,7 @@ local function runTask(task)
         end
       end
 
-      -- Save checkpoint once per lane (fast + crash-safe)
+      -- Save checkpoint at end of each lane
       saveCheckpoint()
     end
 
@@ -295,8 +305,13 @@ local function runTask(task)
   end
 end
 
-local function runQueue()
+local function runQueue(isFreshStart)
   if #job.queue == 0 then return end
+  if isFreshStart then
+    -- Brand-new job always anchors Home at (0,0,0,0)
+    nav.setPose(0, 0, 0, 0)
+    job.atHome = true
+  end
   job.active = true
   saveCheckpoint()
   sound.taskStart()
@@ -312,8 +327,8 @@ local function runQueue()
       saveCheckpoint()
     elseif res == "paused" then
       ui.modal("JOB PAUSED", {
-        "Robot parked at Home.",
-        "Progress saved to disk.",
+        "Robot parked at Home (0,0,0).",
+        "Area & stop point saved to disk.",
       }, { "OK" })
       return
     else
@@ -425,7 +440,7 @@ local function showQueueScreen()
       job.stepIdx = 0
       job.trips = 0
       nav.blocksDug = 0
-      runQueue()
+      runQueue(true)
       return
     elseif k == "q" or k == "back" then
       return
@@ -433,12 +448,12 @@ local function showQueueScreen()
   end
 end
 
-local function cycleAoe(cur, delta)
+local function cycleList(list, cur, delta)
   local idx = 1
-  for i = 1, #AOE_MODES do
-    if AOE_MODES[i] == cur then idx = i; break end
+  for i = 1, #list do
+    if list[i] == cur then idx = i; break end
   end
-  return AOE_MODES[(idx - 1 + delta) % #AOE_MODES + 1]
+  return list[(idx - 1 + delta) % #list + 1]
 end
 
 local function mainMenu()
@@ -447,6 +462,7 @@ local function mainMenu()
     width = 16,
     length = 16,
     height = 6,
+    startY = 0,
     vertical = "down",
     origin = "center",
     aoeMode = "auto",
@@ -458,44 +474,7 @@ local function mainMenu()
   local btnSel = 1
   local BUTTONS = { "START", "+QUEUE", "QUEUE", "TOOLS" }
 
-  local function adjustVal(row, delta)
-    local isRoom = (draft.mode == "room")
-    if row == 1 then
-      draft.mode = isRoom and "quarry" or "room"
-      if draft.mode == "quarry" then draft.vertical = "down" end
-    elseif row == 2 then
-      draft.width = math.max(1, math.min(64, draft.width + delta))
-    elseif row == 3 then
-      draft.length = math.max(1, math.min(64, draft.length + delta))
-    elseif row == 4 then
-      if isRoom then
-        draft.height = math.max(1, math.min(64, draft.height + delta))
-      else
-        draft.origin = (draft.origin == "center") and "corner" or "center"
-      end
-    elseif row == 5 then
-      if isRoom then
-        draft.vertical = (draft.vertical == "down") and "up" or "down"
-      else
-        draft.aoeMode = cycleAoe(draft.aoeMode, delta)
-      end
-    elseif row == 6 then
-      if isRoom then
-        draft.origin = (draft.origin == "center") and "corner" or "center"
-      else
-        draft.trashJunk = not draft.trashJunk
-      end
-    elseif row == 7 then
-      if isRoom then
-        draft.aoeMode = cycleAoe(draft.aoeMode, delta)
-      end
-    elseif row == 8 then
-      draft.trashJunk = not draft.trashJunk
-    end
-  end
-
-  while true do
-    local w, h = ui.size()
+  local function buildFields()
     local isRoom = (draft.mode == "room")
     local detected = tools.getMaxAoe()
     local aoeLabel
@@ -505,27 +484,56 @@ local function mainMenu()
       aoeLabel = "< " .. string.upper(draft.aoeMode) .. " >"
     end
 
-    local rows = {
-      { "Mode", isRoom and "< ROOM (FIXED) >" or "< QUARRY->BEDROCK >" },
-      { "Width  (X)", string.format("< %2d >", draft.width) },
-      { "Length (Z)", string.format("< %2d >", draft.length) },
+    local fields = {
+      { key = "mode",   label = "Mode",       val = isRoom and "< ROOM (FIXED) >" or "< QUARRY->BEDROCK >" },
+      { key = "width",  label = "Fwd Len(X)", val = string.format("< %2d >", draft.width) },
+      { key = "length", label = "Side W (Z)", val = string.format("< %2d >", draft.length) },
     }
     if isRoom then
-      table.insert(rows, { "Height (Y)", string.format("< %2d >", draft.height) })
-      table.insert(rows, { "Direction", draft.vertical == "down" and "< DOWN >" or "< UP >" })
+      table.insert(fields, { key = "height",   label = "Height (Y)", val = string.format("< %2d >", draft.height) })
+      table.insert(fields, { key = "vertical", label = "Direction",  val = draft.vertical == "down" and "< DOWN >" or "< UP >" })
     end
-    table.insert(rows, { "Origin", draft.origin == "center" and "< CENTER >" or "< CORNER >" })
-    table.insert(rows, { "Tool AoE", aoeLabel })
-    table.insert(rows, { "Trash Junk", draft.trashJunk and "< ON >" or "< OFF >" })
+    table.insert(fields, { key = "startY", label = "Start Y",    val = string.format("< %3d >", draft.startY) })
+    table.insert(fields, { key = "origin", label = "Origin",     val = "< " .. tasks.originLabel(draft.origin) .. " >" })
+    table.insert(fields, { key = "aoe",    label = "Tool AoE",   val = aoeLabel })
+    table.insert(fields, { key = "trash",  label = "Trash Junk", val = draft.trashJunk and "< ON >" or "< OFF >" })
+    return fields, detected
+  end
 
-    local actionRow = #rows + 1
+  local function adjustField(fkey, delta)
+    if fkey == "mode" then
+      draft.mode = (draft.mode == "room") and "quarry" or "room"
+      if draft.mode == "quarry" then draft.vertical = "down" end
+    elseif fkey == "width" then
+      draft.width = math.max(1, math.min(64, draft.width + delta))
+    elseif fkey == "length" then
+      draft.length = math.max(1, math.min(64, draft.length + delta))
+    elseif fkey == "height" then
+      draft.height = math.max(1, math.min(64, draft.height + delta))
+    elseif fkey == "vertical" then
+      draft.vertical = (draft.vertical == "down") and "up" or "down"
+    elseif fkey == "startY" then
+      draft.startY = math.max(-60, math.min(0, draft.startY + delta))
+    elseif fkey == "origin" then
+      draft.origin = cycleList(tasks.ORIGINS, draft.origin, delta)
+    elseif fkey == "aoe" then
+      draft.aoeMode = cycleList(AOE_MODES, draft.aoeMode, delta)
+    elseif fkey == "trash" then
+      draft.trashJunk = not draft.trashJunk
+    end
+  end
+
+  while true do
+    local w, h = ui.size()
+    local fields, detected = buildFields()
+    local actionRow = #fields + 1
     if sel > actionRow then sel = actionRow end
 
     ui.header(APP_NAME, string.format("BAT:%3d%%", ui.batteryPct()))
     ui.box(1, 2, w, h - 3, "TASK CONFIG")
 
-    for i = 1, #rows do
-      ui.menuRow(3, 2 + i, w - 4, rows[i][1], rows[i][2], sel == i, 11)
+    for i = 1, #fields do
+      ui.menuRow(3, 2 + i, w - 4, fields[i].label, fields[i].val, sel == i, 11)
     end
 
     local btnY = h - 3
@@ -542,12 +550,9 @@ local function mainMenu()
     end
 
     local plan = tasks.buildScanPlan(draft, detected)
-    local warn = ""
-    if detected == 3 and plan.aoe == 1 then
-      warn = " !3x3>DIM"
-    end
+    local b = plan.bounds
     ui.footer(
-      string.format("Lanes:%d (%dx%d)%s | %s", plan.laneCount, plan.aoe, plan.aoe, warn, tools.statusText()),
+      string.format("X:%d..%d Z:%d..%d | %s", b.minX, b.maxX, b.minZ, b.maxZ, tools.statusText()),
       "[Arrows]Edit [Ent]OK [Q]Quit"
     )
 
@@ -563,18 +568,26 @@ local function mainMenu()
       if sel == actionRow then
         btnSel = (btnSel - 2) % #BUTTONS + 1
       else
-        adjustVal(sel, -1)
+        adjustField(fields[sel].key, -1)
       end
     elseif k == "right" or k == "tab" then
       if sel == actionRow then
         btnSel = btnSel % #BUTTONS + 1
       else
-        adjustVal(sel, 1)
+        adjustField(fields[sel].key, 1)
       end
     elseif k == "[" then
-      if sel == 2 or sel == 3 or (isRoom and sel == 4) then adjustVal(sel, -4) end
+      if sel < actionRow then
+        local fk = fields[sel].key
+        if fk == "width" or fk == "length" or fk == "height" then adjustField(fk, -4)
+        elseif fk == "startY" then adjustField(fk, -3) end
+      end
     elseif k == "]" then
-      if sel == 2 or sel == 3 or (isRoom and sel == 4) then adjustVal(sel, 4) end
+      if sel < actionRow then
+        local fk = fields[sel].key
+        if fk == "width" or fk == "length" or fk == "height" then adjustField(fk, 4)
+        elseif fk == "startY" then adjustField(fk, 3) end
+      end
     elseif k == "enter" or k == "space" then
       if sel < actionRow then
         sel = actionRow
@@ -589,7 +602,7 @@ local function mainMenu()
           job.stepIdx = 0
           job.trips = 0
           nav.blocksDug = 0
-          runQueue()
+          runQueue(true)
         elseif btnSel == 2 then
           table.insert(job.queue, tasks.newTask(draft))
         elseif btnSel == 3 then
@@ -618,27 +631,53 @@ local function main()
   nav.init(cfg, tools)
   computer.freeMemory()
 
-  -- Prompt if newer update floppy is inserted
   updater.promptIfAvailable(ui, sound)
 
   local saved = stateStore.load(cfg.statePath)
   if saved and saved.active and saved.queue and #saved.queue > 0 then
-    local choice = ui.modal("AUTO-RESUME", {
-      "Interrupted session detected.",
-      tasks.formatSummary(saved.queue[saved.activeIdx or 1]),
-      "Resuming...",
-    }, { "RESUME", "DISCARD" }, cfg.autoResumeSec)
+    local activeTask = saved.queue[saved.activeIdx or 1]
+    local sp = saved.pose or { x = 0, y = 0, z = 0, dir = 0 }
 
-    if choice == 1 then
-      job = saved
-      if job.pose then
-        nav.setPose(job.pose.x, job.pose.y, job.pose.z, job.pose.dir)
+    if saved.atHome then
+      local choice = ui.modal("RESUME TASK", {
+        tasks.formatSummary(activeTask),
+        string.format("Parked at Home. Pass:%d Lane:%d", saved.passIdx or 1, (saved.laneIdx or 0) + 1),
+        "Resume saved area?",
+      }, { "RESUME", "DISCARD" }, cfg.autoResumeSec)
+
+      if choice == 1 then
+        job = saved
+        nav.setPose(0, 0, 0, 0)
+        nav.blocksDug = job.blocksDug or 0
+        addLog("Resumed from Home")
+        runQueue(false)
+      else
+        clearCheckpoint()
       end
-      nav.blocksDug = job.blocksDug or 0
-      addLog("Resumed session")
-      runQueue()
     else
-      clearCheckpoint()
+      -- Robot was interrupted / disabled mid-task
+      local choice = ui.modal("RESUME TASK", {
+        tasks.formatSummary(activeTask),
+        string.format("Stopped at X:%d Y:%d Z:%d P%d", sp.x, sp.y, sp.z, saved.passIdx or 1),
+        "HERE=same spot | HOME=at dock",
+      }, { "HERE", "HOME", "DISCARD" }, cfg.autoResumeSec)
+
+      if choice == 1 then
+        job = saved
+        nav.setPose(sp.x, sp.y, sp.z, sp.dir)
+        nav.blocksDug = job.blocksDug or 0
+        addLog("Resumed in-place")
+        runQueue(false)
+      elseif choice == 2 then
+        job = saved
+        nav.setPose(0, 0, 0, 0)
+        job.atHome = true
+        nav.blocksDug = job.blocksDug or 0
+        addLog("Resumed from Home")
+        runQueue(false)
+      else
+        clearCheckpoint()
+      end
     end
   end
 
