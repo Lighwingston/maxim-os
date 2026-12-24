@@ -63,6 +63,15 @@ function M.init()
   return (#modems + #tunnels) > 0
 end
 
+function M.setWirelessRange(dist)
+  local str = math.min(400, math.max(32, math.ceil((dist or 400) + 24)))
+  for i = 1, #modems do
+    if modems[i].isWireless and modems[i].isWireless() and modems[i].setStrength then
+      pcall(modems[i].setStrength, str)
+    end
+  end
+end
+
 function M.hasRadio()
   return (#modems + #tunnels) > 0
 end

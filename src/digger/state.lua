@@ -13,6 +13,36 @@ local function ensureDir(path)
   end
 end
 
+-- Pose journal: one short line after every move/turn. open/write/close are direct calls (0 ticks), so the
+-- exact position survives a crash or hard restart that hits between two full checkpoints.
+local journal, journalPath = nil, nil
+
+local function closeJournal()
+  if journal then pcall(journal.close, journal); journal = nil end
+end
+
+function M.logPose(path, x, y, z, dir)
+  if not journal or journalPath ~= path then
+    closeJournal()
+    journal, journalPath = io.open(path .. ".pose", "w"), path
+    if not journal then return false end
+  end
+  return pcall(function()
+    journal:write(string.format("%d %d %d %d;\n", x, y, z, dir))
+    journal:flush()
+  end)
+end
+
+local function lastPose(path)
+  local f = io.open(path .. ".pose", "r")
+  if not f then return nil end
+  local text = f:read("*a") or ""
+  f:close()
+  local x, y, z, d
+  for a, b, c, e in text:gmatch("(%-?%d+) (%-?%d+) (%-?%d+) (%d);") do x, y, z, d = a, b, c, e end
+  return x and { x = tonumber(x), y = tonumber(y), z = tonumber(z), dir = tonumber(d) } or nil
+end
+
 function M.save(path, data)
   ensureDir(path)
   local tmp = path .. ".tmp"
@@ -33,14 +63,20 @@ function M.save(path, data)
   if not renamed then
     return false, rerr
   end
+  if data.pose then
+    closeJournal() -- start a new, short journal
+    M.logPose(path, data.pose.x, data.pose.y, data.pose.z, data.pose.dir)
+  end
   return true
 end
 
 function M.load(path)
-  if not filesystem.exists(path) then
+  local src = path
+  if not filesystem.exists(src) then src = path .. ".tmp" end -- power cut between remove and rename: the new file is complete
+  if not filesystem.exists(src) then
     return nil
   end
-  local f = io.open(path, "r")
+  local f = io.open(src, "r")
   if not f then
     return nil
   end
@@ -57,10 +93,19 @@ function M.load(path)
   if not ok or type(data) ~= "table" then
     return nil, "invalid state table"
   end
+  local pose = lastPose(path)
+  if pose then
+    data.pose = pose
+    data.atHome = pose.x == 0 and pose.y == 0 and pose.z == 0
+  end
   return data
 end
 
 function M.clear(path)
+  closeJournal()
+  for _, ext in ipairs({ ".pose", ".tmp" }) do
+    if filesystem.exists(path .. ext) then filesystem.remove(path .. ext) end
+  end
   if filesystem.exists(path) then
     filesystem.remove(path)
   end

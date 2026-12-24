@@ -16,6 +16,8 @@ local currentLabel = "TOOL"
 local currentName = ""
 local currentDamage = 0
 local currentMaxDamage = 0
+local currentUniversal = false
+local lastMissing = {}      -- kind -> true: no such tool on board (avoids rescanning the inventory every swing)
 local toolSlots = {}        -- slot -> { kind, aoe, name, label, damage, maxDamage }
 
 local STONE_PATTERNS = {
@@ -28,7 +30,11 @@ local WOOD_PATTERNS = {
   "axe", "hatchet", "chainsaw", "saw"
 }
 local AOE3_PATTERNS = {
-  "hammer", "excavator", "fluxbore", "bore"
+  "hammer", "excavator", "fluxbore", "bore", "thermalinnovation:drill"
+}
+-- Tools that dig stone AND dirt at full speed (never need a swap)
+local UNIVERSAL_PATTERNS = {
+  "fluxbore", "bore", "drill", "vajra", "paxel", "aiot"
 }
 
 local SOFT_DROPS = {
@@ -101,19 +107,11 @@ function M.supportsSneak1x1()
   return true
 end
 
--- Can we safely break a single 1x1 block of `kind` without 3x3 over-digging?
-function M.canBreak1x1(kind, minDurability)
-  if kind == "soft" then
-    if M.hasKind("soft", minDurability, 1) then return true end
-    if M.hasKind("soft", minDurability) and M.supportsSneak1x1() then return true end
-    if M.hasKind("stone", minDurability, 1) then return true end
-    if M.hasKind("stone", minDurability) and M.supportsSneak1x1() then return true end
-    return true -- soft blocks can always fallback to hand if needed
-  end
-  if M.hasKind("stone", minDurability, 1) then return true end
-  if M.hasKind("stone", minDurability) and M.supportsSneak1x1() then return true end
-  return false
+-- Does the equipped tool break `kind` ("stone" | "soft") at full speed, i.e. also as a 3x3 neighbour?
+function M.breaks(kind)
+  return currentType == kind or (currentUniversal and (kind == "soft" or kind == "stone"))
 end
+function M.isUniversal() return currentUniversal end
 
 -- Equip the exact right tool BEFORE swinging based on Geolyzer block info.
 function M.prepareForBlock(info, minDurability, preferAoe)
@@ -142,6 +140,11 @@ local function matchAny(str, list)
     end
   end
   return false
+end
+
+local function setUniversal()
+  local n = string.lower(currentName .. " " .. currentLabel)
+  currentUniversal = currentType == "stone" and matchAny(n, UNIVERSAL_PATTERNS)
 end
 
 function M.classifyItem(stack)
@@ -222,6 +225,7 @@ function M.inspectEquipped()
         currentName = stack.name or ""
         currentDamage = stack.damage or 0
         currentMaxDamage = stack.maxDamage or 0
+        setUniversal()
       end
     end
     pcall(ic.equip)
@@ -231,7 +235,7 @@ function M.inspectEquipped()
 end
 
 function M.scanInventory()
-  toolSlots = {}
+  toolSlots, lastMissing = {}, {}
   if not ic then return toolSlots end
   for slot = 1, invSize do
     if robot.count(slot) > 0 then
@@ -297,29 +301,25 @@ local function findToolSlot(targetKind, minDurability, preferAoe)
   return bestSlot, bestInfo
 end
 
-function M.equipKind(targetKind, minDurability, preferAoe)
+function M.equipKind(targetKind, minDurability, preferAoe, forceSwap)
   if not ic then return false end
   minDurability = minDurability or 0.04
   preferAoe = preferAoe or 3
 
-  if currentType == targetKind and M.hasToolEquipped() then
-    local dur = M.getDurability()
-    local healthy = (dur == nil or dur > minDurability)
-    if healthy then
-      -- If caller wants 1x1 and our 3x3 tool supports Shift+Dig (sneaky), keep it equipped (0-tick swap!)
-      if currentAoe == preferAoe or (preferAoe == 1 and M.supportsSneak1x1()) then
-        return true
-      end
-      local betterSlot, betterInfo = findToolSlot(targetKind, minDurability, preferAoe)
-      if not betterSlot or betterInfo.aoe ~= preferAoe then
-        return true
-      end
-    end
+  -- Hot path: durability()/select() cost a full tick each, so trust the tracked tool here;
+  -- ensureHealthy() verifies the real durability every ~10 swings.
+  if M.breaks(targetKind) and not forceSwap then
+    -- If caller wants 1x1 and our 3x3 tool supports Shift+Dig (sneaky), keep it equipped (0-tick swap!)
+    if currentAoe == preferAoe or (preferAoe == 1 and M.supportsSneak1x1()) then return true end
+    local betterSlot, betterInfo = findToolSlot(targetKind, minDurability, preferAoe)
+    if not betterSlot or betterInfo.aoe ~= preferAoe then return true end
   end
 
   local slot, info = findToolSlot(targetKind, minDurability, preferAoe)
   if not slot then
+    if lastMissing[targetKind] and not forceSwap then return false end
     M.scanInventory()
+    lastMissing[targetKind] = true
     slot, info = findToolSlot(targetKind, minDurability, preferAoe)
     if not slot then
       return false
@@ -356,6 +356,7 @@ function M.equipKind(targetKind, minDurability, preferAoe)
     currentName = info.name or ""
     currentDamage = info.damage or 0
     currentMaxDamage = info.maxDamage or 0
+    setUniversal()
     toolSlots[slot] = prevInfo
     return true
   end
@@ -380,66 +381,6 @@ function M.hasKind(targetKind, minDurability, exactAoe)
   if not slot then return false end
   if exactAoe and info.aoe ~= exactAoe then return false end
   return true
-end
-
-function M.unequipToEmpty()
-  if not ic or not M.hasToolEquipped() then return nil end
-  local emptySlot = nil
-  for slot = 1, invSize do
-    if robot.count(slot) == 0 and not toolSlots[slot] then
-      emptySlot = slot
-      break
-    end
-  end
-  if not emptySlot then return nil end
-  local prevDur = M.getDurability()
-  local estDmg = currentDamage
-  if prevDur and currentMaxDamage and currentMaxDamage > 0 then
-    estDmg = math.floor((1.0 - prevDur) * currentMaxDamage + 0.5)
-  end
-  local prevInfo = {
-    kind = currentType,
-    aoe = currentAoe,
-    name = currentName,
-    label = currentLabel,
-    damage = estDmg,
-    maxDamage = currentMaxDamage,
-  }
-  local prev = robot.select()
-  robot.select(emptySlot)
-  local ok = pcall(ic.equip)
-  robot.select(prev)
-  if ok then
-    toolSlots[emptySlot] = prevInfo
-    currentType = "hand"
-    currentAoe = 1
-    currentLabel = "HAND"
-    currentName = ""
-    currentDamage = 0
-    currentMaxDamage = 0
-    return emptySlot
-  end
-  return nil
-end
-
-function M.reEquipFromSlot(slot)
-  if not ic or not slot then return false end
-  local info = toolSlots[slot]
-  local prev = robot.select()
-  robot.select(slot)
-  local ok = pcall(ic.equip)
-  robot.select(prev)
-  if ok and info then
-    currentType = info.kind
-    currentAoe = info.aoe or 1
-    currentLabel = info.label or info.kind
-    currentName = info.name or ""
-    currentDamage = info.damage or 0
-    currentMaxDamage = info.maxDamage or 0
-    toolSlots[slot] = nil
-    return true
-  end
-  return false
 end
 
 function M.snapshotCounts()
@@ -479,14 +420,14 @@ function M.ensureHealthy(minDurability, preferAoe)
   local dur = M.getDurability()
   if dur == nil then
     if ic and not M.hasToolEquipped() then
-      return M.equipKind("stone", minDurability, preferAoe) or M.equipKind("soft", minDurability, preferAoe)
+      return M.equipKind("stone", minDurability, preferAoe, true) or M.equipKind("soft", minDurability, preferAoe, true)
     end
     return true
   end
   if dur > minDurability then
     return true
   end
-  return M.equipKind(currentType, minDurability, preferAoe)
+  return M.equipKind(currentType, minDurability, preferAoe, true)
 end
 
 function M.toolPct()

@@ -1,4 +1,4 @@
--- MAXIM-ELECTRONICS // DIGGER v6.1 (Low-RAM 384KB-safe entrypoint)
+-- MAXIM-ELECTRONICS // DIGGER v7.0 (Low-RAM 384KB-safe entrypoint)
 -- Lazy-loads `remote.lua` ONLY when paired or when Link menu is opened,
 -- and keeps core runner compact so 384KB robots never OOM at boot!
 
@@ -96,7 +96,12 @@ end
 local function saveCheckpoint()
   job.pose = nav.getPose()
   job.blocksDug = nav.blocksDug
+  job.yaw = nav.compassYaw()
   stateStore.save(cfg.statePath, job)
+end
+
+nav.onPose = function(x, y, z, dir)
+  if job.active then stateStore.logPose(cfg.statePath, x, y, z, dir) end
 end
 
 local function clearCheckpoint()
@@ -113,8 +118,8 @@ local function drawTelemetry(task, plan, passInfo, st)
   ui.header(string.format("RUN [%d/%d]", job.activeIdx, #job.queue), string.format("%sBAT:%3d%%", lTag, ui.batteryPct()))
   ui.box(1, 2, w, h - 3, "EXCAVATION TELEMETRY")
 
-  local totalSteps = (plan and (plan.laneCount * plan.stepCount)) or 1
-  local doneSteps = (plan and (job.laneIdx * plan.stepCount + job.stepIdx)) or 0
+  local totalSteps, doneSteps = plan and plan.totalSteps or 1, job.stepIdx
+  for i = 1, plan and math.min(job.laneIdx, plan.segCount) or 0 do doneSteps = doneSteps + plan.segments[i].steps end
   local ratio = (totalSteps > 0) and (doneSteps / totalSteps) or 0
 
   ui.text(3, 3, "Task : " .. tasks.formatSummary(task), false, w - 4)
@@ -144,23 +149,36 @@ local function navCtx(task)
   return { passIdx = job.passIdx, startY = task.startY or 0, vertical = task.vertical or "down" }
 end
 
-local function performHomeService(task, plan, reason)
+-- Walk to the dock; never pretend to be there. Blocked paths are retried and reported instead of dumping in the pit.
+local function goHome(task, plan)
+  while not nav.returnHome(plan, navCtx(task)) do
+    addLog(string.format("Way home blocked %d,%d,%d", nav.pos.x, nav.pos.y, nav.pos.z))
+    drawTelemetry(task, plan, nil, "STUCK")
+    saveCheckpoint(); sound.alert()
+    if ui.modal("RETURN BLOCKED", { string.format("At X:%d Y:%d Z:%d", nav.pos.x, nav.pos.y, nav.pos.z), "Clear the way, or install a Hover Upgrade." }, { "RETRY", "STOP HERE" }, 20) == 2 then
+      return false
+    end
+  end
+  job.atHome = true
+  return true
+end
+
+local function performHomeService(task, plan, passInfo, reason)
   local savedPose = nav.getPose()
-  local ctx = navCtx(task)
   addLog("Home: " .. reason)
-  drawTelemetry(task, plan, nil, "TO HOME")
+  drawTelemetry(task, plan, passInfo, "TO HOME")
   if reason == "Low battery" then sound.lowBattery()
   elseif reason == "Tool low" then sound.alert()
   else sound.homeTrip() end
 
-  nav.returnHome(plan, ctx)
-  job.atHome = true; job.trips = job.trips + 1; saveCheckpoint()
+  if not goHome(task, plan) then return "stuck" end
+  job.trips = job.trips + 1; saveCheckpoint()
 
-  drawTelemetry(task, plan, nil, "DUMPING")
+  drawTelemetry(task, plan, passInfo, "DUMPING")
   local dumped, dumpSt = nav.dumpToChest()
   while dumpSt == "no_chest" and nav.usedSlots() > 0 do
     addLog("Chest missing!")
-    drawTelemetry(task, plan, nil, "NO CHEST")
+    drawTelemetry(task, plan, passInfo, "NO CHEST")
     sound.alert()
     if ui.modal("CHEST MISSING", { "No container on " .. string.upper(cfg.chestSide) .. " side.", "Place chest at Home, then RETRY." }, { "RETRY", "ABORT" }) == 2 then
       return "abort"
@@ -169,24 +187,24 @@ local function performHomeService(task, plan, reason)
   end
   addLog("Dumped " .. dumped .. " stacks")
 
-  if ui.batteryPct() < cfg.fullEnergyPct and reason == "Low battery" then
-    drawTelemetry(task, plan, nil, "CHARGING")
-    addLog("Charging -> " .. cfg.fullEnergyPct .. "%")
-    while ui.batteryPct() < cfg.fullEnergyPct do
-      drawTelemetry(task, plan, nil, "CHARGING")
-      local k = ui.waitKey(1.0)
-      local rc = popRemoteCmd()
-      if rc then if rc.cmd == "ABORT" then k = "h" elseif rc.cmd == "PAUSE" then k = "p" end end
-      if k == "h" then return "abort" end
-      if k == "p" then return "pause" end
-    end
-    addLog("Charged")
+  -- Top up on every visit (saves whole trips). Only a low battery waits for a charger that is not working.
+  local lastE = computer.energy()
+  if ui.batteryPct() < cfg.fullEnergyPct then addLog("Charging -> " .. cfg.fullEnergyPct .. "%") end
+  while ui.batteryPct() < cfg.fullEnergyPct do
+    drawTelemetry(task, plan, passInfo, "CHARGING")
+    local k = ui.waitKey(1.0)
+    local rc = popRemoteCmd()
+    if rc then if rc.cmd == "ABORT" then k = "h" elseif rc.cmd == "PAUSE" then k = "p" end end
+    if k == "h" then return "abort" end
+    if k == "p" then return "pause" end
+    if reason ~= "Low battery" and computer.energy() <= lastE then break end
+    lastE = computer.energy()
   end
 
   tools.scanInventory()
   if not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then
     addLog("Tool low/missing")
-    drawTelemetry(task, plan, nil, "TOOL LOW")
+    drawTelemetry(task, plan, passInfo, "TOOL LOW")
     sound.alert()
     if ui.modal("TOOL ALERT", { "Tool critical or missing.", "Replace tool, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
       return "abort"
@@ -195,7 +213,7 @@ local function performHomeService(task, plan, reason)
   end
 
   if nav.freeSlots() < cfg.minFreeSlots then
-    drawTelemetry(task, plan, nil, "CHEST FULL")
+    drawTelemetry(task, plan, passInfo, "CHEST FULL")
     sound.alert()
     if ui.modal("CHEST FULL", { "Dump chest appears full.", "Empty chest, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
       return "abort"
@@ -203,9 +221,11 @@ local function performHomeService(task, plan, reason)
     nav.dumpToChest()
   end
 
-  drawTelemetry(task, plan, nil, "RESUMING")
+  drawTelemetry(task, plan, passInfo, "RESUMING")
   job.atHome = false
-  nav.goToWork(savedPose, plan, ctx)
+  local ok, err = nav.goToWork(savedPose, plan, passInfo, navCtx(task), false, false)
+  if not ok then addLog("Back to work: " .. tostring(err)) end
+  nav.face(savedPose.dir)
   saveCheckpoint()
   return "ok"
 end
@@ -226,203 +246,185 @@ local function enterHoldLoop(task, plan, passInfo)
   end
 end
 
-local function runTask(task)
-  local plan = tasks.buildScanPlan(task, tools.getMaxAoe())
-  curPlan = plan
-  addLog(string.format("Area X:%d..%d Z:%d..%d %s%s", plan.bounds.minX, plan.bounds.maxX, plan.bounds.minZ, plan.bounds.maxZ,
-    plan.aoe == 3 and "3x3" or "1x1", nav.hasGeolyzer() and " GEO" or ""))
+local STOP = { abort = "aborted", pause = "paused", stuck = "stuck" }
 
-  if nav.hasGeolyzer() and not nav.isCompassCalibrated() then nav.calibrateCompassByMove() end
-  if not nav.hasGeolyzer() and job.passIdx == 1 and (task.startY or 0) >= -2 and task.vertical == "down" then
-    if tools.hasKind("soft", cfg.minToolDurability) then tools.equipKind("soft", cfg.minToolDurability, plan.aoe) end
+local function runTask(task)
+  local det = tools.getMaxAoe()
+  local isQuarry, up = task.mode == "quarry", task.vertical == "up"
+  local ctx = navCtx(task)
+  local plan, passInfo = nil, nil
+  local lastDraw, lastDurDug, stepCnt = 0, nav.blocksDug, 0
+
+  local function service(reason)
+    saveCheckpoint()
+    local res = performHomeService(task, plan, passInfo, reason)
+    lastDraw = 0
+    return res
   end
 
-  local lastDraw, lastDurDug = 0, nav.blocksDug
+  -- Inventory / battery / tool check: "ok" or a stop code
+  local function checkService()
+    local free = nav.freeSlots()
+    if task.trashJunk and free <= cfg.minFreeSlots then nav.dropJunk(); free = nav.freeSlots() end
+    if nav.needsLowEnergyReturn() then return service("Low battery") end
+    if free <= cfg.minFreeSlots then return service("Inventory full") end
+    if nav.blocksDug - lastDurDug >= 90 then
+      lastDurDug = nav.blocksDug
+      if not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then return service("Tool low") end
+    end
+    return "ok"
+  end
+
+  -- Everything that is not digging, throttled: polling keys costs a tick, so it runs every 3rd step (~2.5 s)
+  local function housekeeping()
+    stepCnt = stepCnt + 1
+    if stepCnt % 8 == 0 then saveCheckpoint() end
+    local now = computer.uptime()
+    if now - lastDraw >= 3 then drawTelemetry(task, plan, passInfo, "DIGGING"); lastDraw = now end
+    if stepCnt % 3 == 0 then
+      local key = ui.waitKey(0)
+      local rc = popRemoteCmd()
+      if rc then
+        if rc.cmd == "HOLD" then key = "space"
+        elseif rc.cmd == "PAUSE" then key = "p"
+        elseif rc.cmd == "ABORT" then key = "h"
+        elseif rc.cmd == "SERVICE" then
+          local r = service("Remote dump")
+          if r ~= "ok" then return r end
+        end
+      end
+      if key == "space" then key = enterHoldLoop(task, plan, passInfo) end
+      if key == "p" or key == "h" then return key == "p" and "pause" or "abort" end
+    end
+    return checkService()
+  end
+
+  if nav.hasGeolyzer() and not nav.isCompassCalibrated() then nav.calibrateCompassByMove() end
+  if not nav.hasGeolyzer() and job.passIdx == 1 and (task.startY or 0) >= -2 and not up then
+    tools.equipKind("soft", cfg.minToolDurability, 3)
+  end
 
   while true do
-    local passInfo = tasks.planPass(task, job.passIdx, plan.aoe)
-    curPassInfo = passInfo
+    -- Fresh layer: cheapest serpentine from here. Interrupted layer: the very same serpentine (saved key).
+    local fresh = job.laneIdx == 0 and job.stepIdx == 0
+    plan = tasks.buildScanPlan(task, det, nav.pos.x, nav.pos.z, nav.dir, (not fresh) and job.planKey or nil)
+    job.planKey = plan.key
+    passInfo = tasks.planPass(task, job.passIdx, plan.aoe)
+    curPlan, curPassInfo = plan, passInfo
     if not passInfo then addLog("Task complete"); return "done" end
-
-    local ctx = navCtx(task)
-    local bedrockHits, passSteps, finalBedrockPass = 0, plan.laneCount * plan.stepCount, false
-    local resumeLane, resumeStep = job.laneIdx, job.stepIdx
-    local preGrid = nil
-
-    if nav.hasGeolyzer() and nav.isCompassCalibrated() then
-      drawTelemetry(task, plan, passInfo, "GEO SCAN")
-      preGrid = nav.scanPassGrid(plan, passInfo)
-      if preGrid and preGrid.complete then
-        if preGrid.count == 0 then
-          addLog("P" .. job.passIdx .. " empty -> skip")
-          job.passIdx = job.passIdx + 1; job.laneIdx = 0; job.stepIdx = 0
-          saveCheckpoint(); computer.freeMemory(); goto next_pass
-        elseif preGrid.count <= 36 then
-          addLog("P" .. job.passIdx .. " sparse (" .. preGrid.count .. ")")
-          drawTelemetry(task, plan, passInfo, "SNIPING")
-          job.atHome = false
-          local cleared, geoB = nav.cleanPassLeftovers(plan, passInfo, function(m) addLog(m); drawTelemetry(task, plan, passInfo, "SNIPING") end, preGrid)
-          if cleared > 0 then addLog("Sniped " .. cleared) end
-          bedrockHits = bedrockHits + geoB
-          if task.mode == "quarry" and bedrockHits >= math.max(2, math.floor(passSteps * 0.25)) then addLog("Bedrock reached"); return "done" end
-          job.passIdx = job.passIdx + 1; job.laneIdx = 0; job.stepIdx = 0
-          saveCheckpoint(); computer.freeMemory(); goto next_pass
-        end
-      end
+    if fresh then
+      addLog(string.format("P%d Y%d %d lanes%s", job.passIdx, passInfo.walkY, plan.laneCount, nav.isCompassCalibrated() and " GEO" or ""))
     end
+    passInfo.deep = isQuarry -- a quarry may dig below the current layer while travelling
+    ctx.passIdx = job.passIdx
+    nav.setPass(plan, passInfo, up)
+    local final, stop = false, nil
+    local partial = not fresh or not nav.isCompassCalibrated() -- leftovers of an interrupted layer are not in memory
 
-    local firstL, firstS = resumeLane, resumeStep
-    if preGrid and preGrid.complete then
-      local found = false
-      for l = resumeLane, plan.laneCount - 1 do
-        local s0 = (l == resumeLane) and resumeStep or 0
-        local lDir = tasks.laneDir(plan, job.passIdx, l)
-        for s = s0, plan.stepCount - 1 do
-          local cx, cz = tasks.cellXZ(plan, job.passIdx, l, s)
-          if nav.cellHasSolid(preGrid, plan, passInfo, cx, cz, s == 0, s == plan.stepCount - 1, lDir) then
-            firstL, firstS, found = l, s, true; break
+    -- Bedrock in the walking row: walk one row higher for the rest of the layer and make it the last one.
+    -- At most one row above the layer: that level is already open, so 3x3 swings down finish the bumpy floor.
+    local topY = passInfo.yMax + 1
+    local function walkAt(y)
+      if not isQuarry or y > topY or not nav.moveToY(y) then return false end
+      passInfo.walkY, passInfo.yMin, passInfo.yMax = y, y - 1, y + 1
+      nav.setPass(plan, passInfo, up, true)
+      final = true
+      return true
+    end
+    local function raise() return walkAt(passInfo.walkY + 1) end
+
+    local survey = fresh and nav.surveyPass(plan) or nil
+    if not (survey and survey.few) then
+      -- Lane by lane
+      for sg = job.laneIdx, plan.segCount - 1 do
+        local seg = plan.segments[sg + 1]
+        local s0, s1 = (sg == job.laneIdx) and job.stepIdx or 0, seg.steps - 1
+        if survey then
+          if survey.first[sg + 1] then
+            s0 = math.max(0, math.min(s1, survey.first[sg + 1] - 1))
+            s1 = math.max(s0, math.min(s1, survey.last[sg + 1]))
+          else
+            s1 = -1 -- nothing in this lane
           end
         end
-        if found then break end
-      end
-    end
+        if s0 <= s1 then
+          local tx, tz, dir = tasks.segCellXZ(plan, sg, s0)
+          job.laneIdx, job.stepIdx = sg, s0
+          local ok, err = true, nil
+          if nav.pos.y ~= passInfo.walkY or nav.atHome() then
+            drawTelemetry(task, plan, passInfo, "MOVING")
+            job.atHome = false
+            ok, err = nav.goToWork({ x = tx, y = passInfo.walkY, z = tz }, plan, passInfo, ctx, fresh, seg.wide)
+            fresh = false
+            if not ok and err == "bedrock" and isQuarry then
+              -- Hit bedrock while going down: whatever is above it is the last layer
+              if not walkAt(math.max(nav.pos.y, passInfo.walkY)) then addLog("Bedrock reached"); return "done" end
+              ok, err = nav.moveToXZ(tx, tz, plan.axis)
+              if ok and nav.pos.y ~= passInfo.walkY then ok = nav.moveToY(passInfo.walkY) or walkAt(nav.pos.y) end
+            end
+          else
+            -- Next lane: along the finished lane first, then dig sideways into the new one
+            local along = (plan.axis == "x") and { tx, nav.pos.z } or { nav.pos.x, tz }
+            ok, err = nav.moveToXZ(along[1], along[2])
+            if ok then ok, err = nav.moveToY(passInfo.walkY) end
+            if err == "bedrock" and walkAt(math.max(nav.pos.y, passInfo.walkY + 1)) then ok = true end
+            while ok and (nav.pos.x ~= tx or nav.pos.z ~= tz) do
+              local d = (plan.axis == "x") and (tz > nav.pos.z and 1 or 3) or (tx > nav.pos.x and 0 or 2)
+              if not seg.wide then nav.face(d); nav.work(d, false, passInfo, false) end
+              local left = math.abs(tx - nav.pos.x) + math.abs(tz - nav.pos.z)
+              ok, err = nav.advance(d, seg.wide, passInfo, left == 1)
+              if not ok and err == "bedrock" and raise() then ok = true end
+            end
+          end
+          if not ok then
+            addLog("Lane " .. (sg + 1) .. ": " .. tostring(err))
+            partial = true
+          end
+          stop = checkService()
+          if stop ~= "ok" then return STOP[stop] end
 
-    local startX, startZ = tasks.cellXZ(plan, job.passIdx, firstL, firstS)
-    drawTelemetry(task, plan, passInfo, "MOVING")
-    job.atHome = false
-    local descendedAtStart = (nav.pos.y > passInfo.walkY)
-    local okMove, errMove = nav.goToWork({ x = startX, y = passInfo.walkY, z = startZ }, plan, ctx)
-    saveCheckpoint()
-
-    if not okMove and errMove == "bedrock" then
-      if task.mode == "quarry" and nav.pos.y > passInfo.walkY and nav.pos.y < (task.startY or 0) then
-        passInfo.walkY = nav.pos.y; passInfo.yMin = nav.pos.y - 1; passInfo.yMax = nav.pos.y + 1
-        finalBedrockPass = true
-      else
-        addLog("Bedrock at Y=" .. passInfo.walkY); return "done"
-      end
-    end
-
-    if nav.hasGeolyzer() and (not preGrid or not preGrid.complete) and nav.isCompassCalibrated() then
-      preGrid = nav.scanPassGrid(plan, passInfo)
-      if preGrid and preGrid.complete and preGrid.count == 0 then
-        job.passIdx = job.passIdx + 1; job.laneIdx = 0; job.stepIdx = 0
-        saveCheckpoint(); computer.freeMemory(); goto next_pass
-      end
-    end
-
-    local activeGrid = (preGrid and preGrid.complete) and preGrid or nil
-
-    for l = firstL, plan.laneCount - 1 do
-      local sStart = (l == firstL) and firstS or 0
-      local sEnd = plan.stepCount - 1
-      local laneDir = tasks.laneDir(plan, job.passIdx, l)
-
-      if activeGrid then
-        local tF, tL = nil, nil
-        for s = sStart, sEnd do
-          local cx, cz = tasks.cellXZ(plan, job.passIdx, l, s)
-          if nav.cellHasSolid(activeGrid, plan, passInfo, cx, cz, s == 0, s == plan.stepCount - 1, laneDir) then
-            if not tF then tF = s end
-            tL = s
+          if ok then
+            local ahead = nav.work(dir, seg.wide, passInfo, s0 == s1)
+            local s = s0
+            while s < s1 do
+              if ahead == "bedrock" and not raise() then break end
+              ok, ahead = nav.advance(dir, seg.wide, passInfo, s + 1 == s1)
+              if ok then
+                s = s + 1
+                job.stepIdx = s
+                stop = housekeeping()
+                if stop ~= "ok" then return STOP[stop] end
+                local cx, cz = tasks.segCellXZ(plan, sg, s)
+                if nav.pos.x ~= cx or nav.pos.z ~= cz or nav.pos.y ~= passInfo.walkY then
+                  partial = true; break -- could not get back into this lane after a home trip
+                end
+              elseif ahead ~= "bedrock" then
+                addLog("Blocked: " .. tostring(ahead)); partial = true; break
+              end
+            end
           end
         end
-        if not tF then goto next_lane end
-        sStart, sEnd = tF, tL
       end
+    end
+    fresh = false
 
-      for s = sStart, sEnd do
-        job.laneIdx, job.stepIdx = l, s
-        local tx, tz = tasks.cellXZ(plan, job.passIdx, l, s)
-        local isS, isE = (s == 0), (s == plan.stepCount - 1)
-        local moveOpts = { preferAoe = plan.aoe, bounds = plan.bounds, allowHop = (task.mode == "quarry"), maxHopY = passInfo.yMax }
-
-        if isS and l > firstL and plan.aoe == 3 and plan.stepCount >= 3 then
-          local inX = (plan.axis == "x") and (tx + ((laneDir == 0) and 1 or -1)) or nav.pos.x
-          local inZ = (plan.axis == "z") and (tz + ((laneDir == 1) and 1 or -1)) or nav.pos.z
-          if nav.pos.x ~= inX or nav.pos.z ~= inZ then nav.moveToXZ(inX, inZ, true, moveOpts) end
-          nav.moveToXZ((plan.axis == "x") and inX or tx, (plan.axis == "z") and inZ or tz, true, moveOpts)
-        end
-
-        local okXZ, errXZ = nav.moveToXZ(tx, tz, true, moveOpts)
-        if not okXZ and errXZ == "bedrock" then bedrockHits = bedrockHits + 1 end
-
-        if okXZ or (nav.pos.x == tx and nav.pos.z == tz) then
-          local skipBack = (l == firstL and s == firstS and descendedAtStart and plan.stepCount > 1)
-          local checkVert = ((s - sStart) % 3 == 0) or (s == sEnd) or (not nav.hasGeolyzer())
-          local okC, errC = nav.cleanStep(plan, passInfo, laneDir, isS, isE, skipBack, checkVert, activeGrid)
-          if not okC and errC == "bedrock" then bedrockHits = bedrockHits + 1 end
-        end
-
-        if (s % 8) == 7 then saveCheckpoint() end
-        local now = computer.uptime()
-        if (now - lastDraw) >= 1.0 then drawTelemetry(task, plan, passInfo, "DIGGING"); lastDraw = now end
-
-        local key = ui.waitKey(0)
-        local rc = popRemoteCmd()
-        if rc then
-          if rc.cmd == "HOLD" then key = "space"
-          elseif rc.cmd == "PAUSE" then key = "p"
-          elseif rc.cmd == "ABORT" then key = "h"
-          elseif rc.cmd == "SERVICE" then
-            saveCheckpoint()
-            local resS = performHomeService(task, plan, "Remote dump")
-            if resS == "abort" then return "aborted" end
-            if resS == "pause" then return "paused" end
-            lastDraw = 0
-          end
-        end
-
-        if key == "space" then key = enterHoldLoop(task, plan, passInfo) end
-        if key == "p" then
-          addLog("Paused -> Home"); drawTelemetry(task, plan, passInfo, "TO HOME")
-          nav.returnHome(plan, navCtx(task)); job.atHome = true; saveCheckpoint(); sendTelem("PAUSED", true)
-          return "paused"
-        elseif key == "h" then
-          addLog("Aborted -> Home"); drawTelemetry(task, plan, passInfo, "ABORTING")
-          nav.returnHome(plan, navCtx(task)); job.atHome = true; sendTelem("IDLE", true)
-          return "aborted"
-        end
-
-        if task.trashJunk and nav.freeSlots() <= cfg.minFreeSlots then nav.dropJunk() end
-
-        local needReason = nil
-        if ui.batteryPct() <= cfg.lowEnergyPct then needReason = "Low battery"
-        elseif nav.freeSlots() <= cfg.minFreeSlots then needReason = "Inventory full"
-        elseif (nav.blocksDug - lastDurDug) >= 27 then
-          lastDurDug = nav.blocksDug
-          if not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then needReason = "Tool low" end
-        end
-
-        if needReason then
-          saveCheckpoint()
-          local res = performHomeService(task, plan, needReason)
-          if res == "abort" then return "aborted" end
-          if res == "pause" then return "paused" end
-          lastDraw = 0
-        end
-      end
-
-      saveCheckpoint()
-      ::next_lane::
+    -- Leftovers (other material, cave edges). The bumpy bedrock floor is best effort: 3+ blocks per swing only.
+    if final then partial = false end
+    for _ = 1, 3 do
+      if partial then nav.surveyPass(plan, true) end
+      if nav.leftCount() == 0 then break end
+      drawTelemetry(task, plan, passInfo, "CLEANUP")
+      if nav.atHome() then nav.moveToY(passInfo.walkY) end
+      job.atHome = false
+      local n, st = nav.cleanLeftovers(plan.aoe == 3 and passInfo.aoe3, addLog, housekeeping, final and 3 or 1)
+      if st ~= "ok" then return STOP[st] end
+      if n > 0 then addLog("Cleaned " .. n) end
+      if not partial then break end
     end
 
-    preGrid, activeGrid = nil, nil; computer.freeMemory()
-
-    if nav.hasGeolyzer() then
-      drawTelemetry(task, plan, passInfo, "GEO RADAR")
-      local cleared, geoB = nav.cleanPassLeftovers(plan, passInfo, function(m) addLog(m); drawTelemetry(task, plan, passInfo, "CLEANUP") end)
-      if cleared > 0 then addLog("Cleaned " .. cleared) end
-      bedrockHits = bedrockHits + geoB
-    end
-
-    if finalBedrockPass or (task.mode == "quarry" and bedrockHits >= math.max(2, math.floor(passSteps * 0.25))) then
-      addLog("Bedrock reached"); return "done"
-    end
-
+    if final then addLog("Bedrock reached"); return "done" end
     job.passIdx = job.passIdx + 1; job.laneIdx = 0; job.stepIdx = 0
     saveCheckpoint(); computer.freeMemory(); os.sleep(0)
-    ::next_pass::
   end
 end
 
@@ -462,26 +464,40 @@ local function runQueue(isFresh)
   job.active = true; saveCheckpoint(); sound.taskStart()
 
   while job.activeIdx <= #job.queue do
-    local res = runTask(job.queue[job.activeIdx])
+    local task = job.queue[job.activeIdx]
+    local res = runTask(task)
+    if res == "paused" or res == "aborted" then
+      addLog((res == "paused" and "Paused" or "Aborted") .. " -> Home")
+      drawTelemetry(task, curPlan, curPassInfo, "TO HOME")
+      if not goHome(task, curPlan) then res = "stuck" end
+      saveCheckpoint()
+    end
     if res == "done" then
-      job.activeIdx = job.activeIdx + 1; job.passIdx = 1; job.laneIdx = 0; job.stepIdx = 0; saveCheckpoint()
-    elseif res == "paused" then
+      job.activeIdx = job.activeIdx + 1; job.passIdx = 1; job.laneIdx = 0; job.stepIdx = 0
+      if job.activeIdx <= #job.queue and not goHome(task, curPlan) then res = "stuck" end
+      saveCheckpoint()
+    end
+    if res == "paused" then
       nav.releaseRadar()
       local act = waitPausedModal()
       if act == "resume" then sound.taskStart()
       elseif act == "fresh" then nav.setPose(0, 0, 0, 0); job.atHome = true; job.active = true; saveCheckpoint(); sound.taskStart()
       else return end
-    else
-      nav.releaseRadar(); clearCheckpoint(); curPlan, curPassInfo = nil, nil; sendTelem("IDLE", true); sound.alert()
-      ui.modal("JOB ABORTED", { "Returned to Home." }, { "OK" }, 4)
+    elseif res ~= "done" then
+      nav.releaseRadar()
+      if res ~= "stuck" then clearCheckpoint() end
+      curPlan, curPassInfo = nil, nil; sendTelem("IDLE", true); sound.alert()
+      ui.modal("JOB ABORTED", { res == "stuck" and "Stopped in the pit. Position is saved." or "Returned to Home." }, { "OK" }, 4)
       return
     end
   end
 
-  nav.releaseRadar()
   local lastTask = job.queue[#job.queue]
-  nav.returnHome(tasks.buildScanPlan(lastTask, tools.getMaxAoe()), { passIdx = math.max(2, job.passIdx), startY = lastTask.startY or 0, vertical = lastTask.vertical or "down" })
-  nav.dumpToChest(); clearCheckpoint(); curPlan, curPassInfo = nil, nil; sendTelem("COMPLETE", true); sound.complete()
+  job.passIdx = math.max(2, job.passIdx)
+  local home = goHome(lastTask, curPlan or tasks.buildScanPlan(lastTask, tools.getMaxAoe()))
+  nav.releaseRadar()
+  if home then nav.dumpToChest(); clearCheckpoint() end
+  curPlan, curPassInfo = nil, nil; sendTelem("COMPLETE", true); sound.complete()
   ui.modal("TASKS COMPLETE", { "Cleared: " .. nav.blocksDug, "Trips: " .. job.trips }, { "OK" }, 6)
   sendTelem("IDLE", true)
 end
@@ -568,9 +584,9 @@ local function mainMenu()
 
   local function adjust(fk, d)
     if fk == "mode" then draft.mode = (draft.mode == "room") and "quarry" or "room"; if draft.mode == "quarry" then draft.vertical = "down" end
-    elseif fk == "width" then draft.width = math.max(1, math.min(64, draft.width + d))
-    elseif fk == "length" then draft.length = math.max(1, math.min(64, draft.length + d))
-    elseif fk == "height" then draft.height = math.max(1, math.min(64, draft.height + d))
+    elseif fk == "width" then draft.width = math.max(1, math.min(128, draft.width + d))
+    elseif fk == "length" then draft.length = math.max(1, math.min(128, draft.length + d))
+    elseif fk == "height" then draft.height = math.max(1, math.min(128, draft.height + d))
     elseif fk == "vertical" then draft.vertical = (draft.vertical == "down") and "up" or "down"
     elseif fk == "startY" then draft.startY = math.max(-60, math.min(0, draft.startY + d))
     elseif fk == "origin" then draft.origin = cycle(tasks.ORIGINS, draft.origin, d)
@@ -597,11 +613,11 @@ local function mainMenu()
     local isRoom, det = (draft.mode == "room"), tools.getMaxAoe()
     local fields = {
       { key = "mode",   label = "Mode",       val = isRoom and "< ROOM >" or "< QUARRY >" },
-      { key = "width",  label = "Fwd Len(X)", val = string.format("< %2d >", draft.width) },
-      { key = "length", label = "Side W (Z)", val = string.format("< %2d >", draft.length) },
+      { key = "width",  label = "Fwd Len(X)", val = string.format("< %3d >", draft.width) },
+      { key = "length", label = "Side W (Z)", val = string.format("< %3d >", draft.length) },
     }
     if isRoom then
-      table.insert(fields, { key = "height",   label = "Height (Y)", val = string.format("< %2d >", draft.height) })
+      table.insert(fields, { key = "height",   label = "Height (Y)", val = string.format("< %3d >", draft.height) })
       table.insert(fields, { key = "vertical", label = "Direction",  val = draft.vertical == "down" and "< DOWN >" or "< UP >" })
     end
     table.insert(fields, { key = "startY", label = "Start Y",    val = string.format("< %3d >", draft.startY) })
@@ -623,7 +639,7 @@ local function mainMenu()
       bx = bx + #txt + 2
     end
 
-    local b = tasks.buildScanPlan(draft, det).bounds
+    local b = tasks.computeBounds(draft)
     ui.footer(string.format("X:%d..%d Z:%d..%d | %s", b.minX, b.maxX, b.minZ, b.maxZ, tools.statusText()), "[Arrows]Edit [Ent]OK [Q]Quit")
     sendTelem("IDLE", false)
 
@@ -634,7 +650,7 @@ local function mainMenu()
     elseif k == "left" then if sel == actionRow then btnSel = (btnSel - 2) % #BUTTONS + 1 else adjust(fields[sel].key, -1) end
     elseif k == "right" or k == "tab" then if sel == actionRow then btnSel = btnSel % #BUTTONS + 1 else adjust(fields[sel].key, 1) end
     elseif (k == "[" or k == "]") and sel < actionRow then
-      local fk, d = fields[sel].key, (k == "[") and -4 or 4
+      local fk, d = fields[sel].key, (k == "[") and -8 or 8
       if fk == "width" or fk == "length" or fk == "height" then adjust(fk, d) elseif fk == "startY" then adjust(fk, (k == "[") and -3 or 3) end
     elseif k == "enter" or k == "space" then
       if sel < actionRow then sel, btnSel = actionRow, 1
@@ -666,15 +682,15 @@ local function main()
 
   local saved = stateStore.load(cfg.statePath)
   if saved and saved.active and saved.queue and #saved.queue > 0 then
-    local activeTask = saved.queue[saved.activeIdx or 1]
+    local activeTask = saved.queue[saved.activeIdx or 1] or saved.queue[#saved.queue]
     local sp = saved.pose or { x = 0, y = 0, z = 0, dir = 0 }
     if saved.atHome then
       if ui.modal("RESUME TASK", { tasks.formatSummary(activeTask), string.format("At Home. P%d L%d", saved.passIdx or 1, (saved.laneIdx or 0) + 1) }, { "RESUME", "DISCARD" }, cfg.autoResumeSec) == 1 then
-        job = saved; nav.setPose(0, 0, 0, 0); nav.blocksDug = job.blocksDug or 0; runQueue(false)
+        job = saved; nav.setPose(0, 0, 0, sp.dir); nav.blocksDug = job.blocksDug or 0; runQueue(false)
       else clearCheckpoint() end
     else
       local c = ui.modal("RESUME TASK", { tasks.formatSummary(activeTask), string.format("Pos X:%d Y:%d Z:%d P%d", sp.x, sp.y, sp.z, saved.passIdx or 1), "HERE=spot | HOME=dock" }, { "HERE", "HOME", "DISCARD" }, cfg.autoResumeSec)
-      if c == 1 then job = saved; nav.setPose(sp.x, sp.y, sp.z, sp.dir); nav.blocksDug = job.blocksDug or 0; runQueue(false)
+      if c == 1 then job = saved; nav.setPose(sp.x, sp.y, sp.z, sp.dir); nav.setCompassYaw(saved.yaw); nav.blocksDug = job.blocksDug or 0; runQueue(false)
       elseif c == 2 then job = saved; nav.setPose(0, 0, 0, 0); job.atHome = true; nav.blocksDug = job.blocksDug or 0; runQueue(false)
       else clearCheckpoint() end
     end

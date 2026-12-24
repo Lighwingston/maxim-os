@@ -50,14 +50,19 @@ end
 function M.sendTelemetry(job, curPlan, curPassInfo, logs, stateLabel, force)
   if not net.hasRadio() or not M.isPaired() then return end
   local now = computer.uptime()
-  if (not force) and (now - lastTelemAt) < 1.2 then return end
+  -- Throttle to 3.0s while digging to cut wireless energy burn by ~3x!
+  local interval = (stateLabel == "DIGGING") and 3.0 or 1.5
+  if (not force) and (now - lastTelemAt) < interval then return end
   lastTelemAt = now
 
   local activeTask = job.active and job.queue[job.activeIdx] or nil
   local plan = curPlan or (activeTask and tasks.buildScanPlan(activeTask, tools.getMaxAoe())) or nil
   local b = plan and plan.bounds or nil
-  local totalSteps = (plan and (plan.laneCount * plan.stepCount)) or 0
-  local doneSteps = (plan and job.active and (job.laneIdx * plan.stepCount + job.stepIdx)) or 0
+  local totalSteps, doneSteps = plan and plan.totalSteps or 0, 0
+  if plan and job.active then
+    doneSteps = job.stepIdx
+    for i = 1, math.min(job.laneIdx, plan.segCount) do doneSteps = doneSteps + plan.segments[i].steps end
+  end
 
   local totalPasses = 0
   if activeTask then
@@ -96,6 +101,7 @@ function M.sendTelemetry(job, curPlan, curPassInfo, logs, stateLabel, force)
     pSteps = totalSteps, pDone = doneSteps,
     axis = plan and plan.axis or "x",
     aoe = plan and plan.aoe or tools.getMaxAoe(),
+    pk = plan and plan.key or 1, -- serpentine variant, lets COMPLEX redraw the same lanes
     task = activeTask and tasks.formatSummary(activeTask) or "NONE",
     mode = activeTask and activeTask.mode or "idle",
     minX = b and b.minX or 0, maxX = b and b.maxX or 0,
@@ -114,6 +120,9 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
     or ((not pkt.viaTunnel) and pkt.senderAddr and pairCfg.baseModem ~= pkt.senderAddr)
   pairCfg.viaTunnel = pkt.viaTunnel
   if not pkt.viaTunnel and pkt.senderAddr then pairCfg.baseModem = pkt.senderAddr end
+  if (not pkt.viaTunnel) and pkt.dist and pkt.dist > 0 then
+    net.setWirelessRange(pkt.dist)
+  end
   if changed then net.saveStore(pairCfg) end
 
   if pkt.type == "PING" then

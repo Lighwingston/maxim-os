@@ -45,58 +45,18 @@ local function getAlertInfo(unit, online)
   return nil, nil, false
 end
 
+-- The robot reports its serpentine variant (pk); the very same plan is rebuilt here once per change.
+local mapPlan, mapKey = nil, nil
 local function isBlockClearedInPass(t, bx, bz)
-  if not t or not t.active then return false end
-  local minX, maxX = t.minX or 0, t.maxX or 0
-  local minZ, maxZ = t.minZ or 0, t.maxZ or 0
-  local w, l = maxX - minX + 1, maxZ - minZ + 1
-  if w <= 0 or l <= 0 then return false end
-  local pSteps, pDone = t.pSteps or 0, t.pDone or 0
-  if pSteps <= 0 then return false end
-  if pDone >= pSteps then return true end
-
-  local axis = (w >= l) and "x" or "z"
-  local laneMin = (axis == "x") and minZ or minX
-  local laneMax = (axis == "x") and maxZ or maxX
-  local stepMin = (axis == "x") and minX or minZ
-  local stepMax = (axis == "x") and maxX or maxZ
-  local effAoe = (t.aoe == 3 and (laneMax - laneMin + 1) >= 3 and (stepMax - stepMin + 1) >= 3) and 3 or 1
-  local lanes = tasks.planLanes(laneMin, laneMax, effAoe)
-  local walkMin = (effAoe == 3) and (stepMin + 1) or stepMin
-  local walkMax = (effAoe == 3) and (stepMax - 1) or stepMax
-  local startRevLane = math.abs(lanes[#lanes]) < math.abs(lanes[1])
-  local startRevStep = math.abs(walkMax) < math.abs(walkMin)
-
-  local flipPass = (((t.pIdx or 1) % 2) == 0)
-  local revLane = flipPass and (not startRevLane) or startRevLane
-  local crossCoord = (axis == "x") and bz or bx
-  local stepCoord = (axis == "x") and bx or bz
-  local curLane, curStep, laneCount = t.lIdx or 0, t.sIdx or 0, #lanes
-  local half = (effAoe == 3) and 1 or 0
-
-  for lIdx = 0, math.min(curLane, laneCount - 1) do
-    local actualIdx = revLane and (laneCount - 1 - lIdx) or lIdx
-    local lc = lanes[actualIdx + 1]
-    if lc and math.abs(crossCoord - lc) <= half then
-      if lIdx < curLane then
-        return true
-      else
-        local revStep = startRevStep
-        if (lIdx % 2) == 1 then revStep = not revStep end
-        if flipPass and ((laneCount % 2) == 1) then revStep = not revStep end
-        if revStep then
-          local curCenter = walkMax - curStep
-          local reachLo = (curStep == (walkMax - walkMin)) and stepMin or (curCenter - half)
-          if stepCoord >= reachLo then return true end
-        else
-          local curCenter = walkMin + curStep
-          local reachHi = (curStep == (walkMax - walkMin)) and stepMax or (curCenter + half)
-          if stepCoord <= reachHi then return true end
-        end
-      end
-    end
+  if not t.active or (t.pSteps or 0) <= 0 then return false end
+  if (t.pDone or 0) >= t.pSteps then return true end
+  local b = { minX = t.minX or 0, maxX = t.maxX or 0, minZ = t.minZ or 0, maxZ = t.maxZ or 0 }
+  if b.maxX < b.minX or b.maxZ < b.minZ then return false end
+  local key = table.concat({ b.minX, b.maxX, b.minZ, b.maxZ, t.aoe or 1, t.pk or 1 }, ":")
+  if key ~= mapKey then
+    mapPlan, mapKey = tasks.planFromBounds(b, t.aoe or 1, nil, nil, nil, t.pk or 1), key
   end
-  return false
+  return tasks.isCleared(mapPlan, t.lIdx or 0, t.sIdx or 0, bx, bz)
 end
 
 -- Square solid-block Zone Map (2-char cells `"  "` so each block renders as a true 1:1 square!)
@@ -226,11 +186,11 @@ local function promptRemoteTaskModal(ui, sound, unit, sendCmdFn)
     local isRoom = (draft.mode == "room")
     local fields = {
       { key = "mode",   label = "Mode",       val = isRoom and "< ROOM >" or "< QUARRY >" },
-      { key = "width",  label = "Length (X)", val = string.format("< %2d >", draft.width) },
-      { key = "length", label = "Width  (Z)", val = string.format("< %2d >", draft.length) },
+      { key = "width",  label = "Length (X)", val = string.format("< %3d >", draft.width) },
+      { key = "length", label = "Width  (Z)", val = string.format("< %3d >", draft.length) },
     }
     if isRoom then
-      table.insert(fields, { key = "height",   label = "Height (Y)", val = string.format("< %2d >", draft.height) })
+      table.insert(fields, { key = "height",   label = "Height (Y)", val = string.format("< %3d >", draft.height) })
       table.insert(fields, { key = "vertical", label = "Direction",  val = draft.vertical == "down" and "< DOWN >" or "< UP >" })
     end
     table.insert(fields, { key = "startY", label = "Start Y",    val = string.format("< %3d >", draft.startY) })
@@ -268,9 +228,9 @@ local function promptRemoteTaskModal(ui, sound, unit, sendCmdFn)
       else
         local fk = fields[sel].key
         if fk == "mode" then draft.mode = isRoom and "quarry" or "room"
-        elseif fk == "width" then draft.width = math.max(1, math.min(64, draft.width + d))
-        elseif fk == "length" then draft.length = math.max(1, math.min(64, draft.length + d))
-        elseif fk == "height" then draft.height = math.max(1, math.min(64, draft.height + d))
+        elseif fk == "width" then draft.width = math.max(1, math.min(128, draft.width + d))
+        elseif fk == "length" then draft.length = math.max(1, math.min(128, draft.length + d))
+        elseif fk == "height" then draft.height = math.max(1, math.min(128, draft.height + d))
         elseif fk == "vertical" then draft.vertical = (draft.vertical == "down") and "up" or "down"
         elseif fk == "startY" then draft.startY = math.max(-60, math.min(0, draft.startY + d))
         elseif fk == "origin" then draft.origin = cycle(tasks.ORIGINS, draft.origin, d)
@@ -279,11 +239,11 @@ local function promptRemoteTaskModal(ui, sound, unit, sendCmdFn)
       end
     elseif k == "[" or k == "]" then
       if sel < actionRow then
-        local d = (k == "[") and -4 or 4
+        local d = (k == "[") and -8 or 8
         local fk = fields[sel].key
-        if fk == "width" then draft.width = math.max(1, math.min(64, draft.width + d))
-        elseif fk == "length" then draft.length = math.max(1, math.min(64, draft.length + d))
-        elseif fk == "height" then draft.height = math.max(1, math.min(64, draft.height + d)) end
+        if fk == "width" then draft.width = math.max(1, math.min(128, draft.width + d))
+        elseif fk == "length" then draft.length = math.max(1, math.min(128, draft.length + d))
+        elseif fk == "height" then draft.height = math.max(1, math.min(128, draft.height + d)) end
       end
     elseif k == "enter" or k == "space" then
       if sel < actionRow then sel, btnSel = actionRow, 1

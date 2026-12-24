@@ -4,3 +4,4 @@ secrets.lua
 .env
 *.tmp
 *.log
+__pycache__/
