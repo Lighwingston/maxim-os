@@ -1,7 +1,10 @@
--- MAXIM-ELECTRONICS // Smart Tool Manager v3.1
+-- MAXIM-ELECTRONICS // Smart Tool Manager v4.0
 -- Auto-detects equipped & stored tools via Inventory Controller,
 -- supports sneaky (Shift+Dig) 1x1 surgical breaking with 3x3 tools,
--- O(1) in-memory slot tracking on swap, and exact Geolyzer block-to-tool classification.
+-- O(1) in-memory slot tracking on swap, and block-to-tool classification that LEARNS:
+-- CoFH hammers/excavators go by the block's material, which no component reports (harvestTool may be missing or
+-- wrong on mod blocks). The swing time gives it away: a tool that suits the block digs ~8x faster than one that
+-- does not (and only then breaks 3x3). What was learned per block is kept on disk.
 
 local component = require("component")
 local robot = require("robot")
@@ -18,6 +21,8 @@ local currentDamage = 0
 local currentMaxDamage = 0
 local currentUniversal = false
 local lastMissing = {}      -- kind -> true: no such tool on board (avoids rescanning the inventory every swing)
+local LEARN_PATH = "/maxim/digger_blocks.txt"
+local learned, learnedCount = {}, 0 -- block key -> "stone" | "soft" | "none" (no tool of ours suits it)
 local toolSlots = {}        -- slot -> { kind, aoe, name, label, damage, maxDamage }
 
 local STONE_PATTERNS = {
@@ -72,27 +77,79 @@ local PASSABLE_BLOCKS = {
   ["minecraft:red_mushroom"] = true,
 }
 
--- Classify a Geolyzer analyze(side) result into exact required tool kind:
--- returns nil (air/liquid/passable), "bedrock" (unbreakable), "soft" (shovel/excavator),
--- "wood" (axe), or "stone" (hammer/pickaxe).
+local ROCK_WORDS = { "stone", "hardened", "brick", "terracotta", "glass", "ore", "netherrack", "concrete" }
+local SOFT_WORDS = { "dirt", "sand", "gravel", "clay", "grass", "snow", "soil", "mud", "peat", "mycelium", "podzol" }
+
+local function hasWord(name, list)
+  for i = 1, #list do if name:find(list[i], 1, true) then return true end end
+  return false
+end
+
+-- Classify a Geolyzer analyze(side) result into the tool kind it needs: nil (air/liquid/passable),
+-- "bedrock" (unbreakable), "soft" (shovel/excavator), "wood" (axe), "stone" (hammer/pickaxe) or "none".
+-- Order: own experience, then what the block reports, then its name.
 function M.toolKindForBlock(info)
   if not info or not info.name then return nil end
   local name = string.lower(info.name)
   if PASSABLE_BLOCKS[name] then return nil end
-  if name == "minecraft:bedrock" or (info.hardness and info.hardness < 0) then
-    return "bedrock"
-  end
+  if name == "minecraft:bedrock" or (info.hardness and info.hardness < 0) then return "bedrock" end
+  local known = learned[M.blockKey(info)]
+  if known then return known end
   local ht = info.harvestTool and string.lower(info.harvestTool) or ""
-  if ht == "shovel" or SOFT_DROPS[name]
-     or name:find("dirt", 1, true) or name:find("sand", 1, true)
-     or name:find("gravel", 1, true) or name:find("clay", 1, true)
-     or name:find("grass", 1, true) or name:find("snow", 1, true) then
-    return "soft"
-  end
-  if ht == "axe" then
-    return "wood"
-  end
+  if ht == "shovel" then return "soft" end
+  if ht == "axe" then return "wood" end
+  if ht == "pickaxe" then return "stone" end
+  if SOFT_DROPS[name] or (hasWord(name, SOFT_WORDS) and not hasWord(name, ROCK_WORDS)) then return "soft" end
   return "stone"
+end
+
+function M.blockKey(info) return string.lower(info.name) .. "@" .. math.floor(tonumber(info.metadata) or 0) end
+
+local function loadLearned()
+  local f = io.open(LEARN_PATH, "r")
+  if not f then return end
+  for key, kind in (f:read("*a") or ""):gmatch("(%S+) (%a+)\n") do
+    if not learned[key] then learnedCount = learnedCount + 1 end
+    learned[key] = kind
+  end
+  f:close()
+end
+
+local function remember(key, kind)
+  if learnedCount >= 300 then learned, learnedCount = {}, 0 end
+  if not learned[key] then learnedCount = learnedCount + 1 end
+  learned[key] = kind
+  local f = io.open(LEARN_PATH, "w")
+  if f then
+    for k, v in pairs(learned) do f:write(k .. " " .. v .. "\n") end
+    f:close()
+  end
+end
+
+-- Judge a finished swing: hardness and duration tell whether the tool suited the centre block.
+-- Returns true / false, or nil when the block is too soft to tell.
+function M.judge(info, seconds)
+  local h = info and info.hardness or 0
+  local slow = h * 1.5 -- seconds with a tool that does not suit (speed 1)
+  if slow < 0.25 then return nil end
+  return (seconds - 0.1) < slow * 0.3
+end
+
+-- The first choice could not break this block but the equipped tool did.
+function M.learnHit(info)
+  if currentUniversal or (currentType ~= "stone" and currentType ~= "soft") then return end
+  if M.toolKindForBlock(info) ~= currentType then remember(M.blockKey(info), currentType) end
+end
+
+-- The equipped tool did not suit this block: remember the other one (or that none does).
+function M.learnMiss(info)
+  if currentUniversal or currentType == "wood" then return nil end
+  local key, prev = M.blockKey(info), M.toolKindForBlock(info)
+  local other = currentType == "stone" and "soft" or "stone"
+  if prev == "wood" or prev == "none" or prev ~= currentType then return nil end
+  local kind = (learned[key] == currentType) and "none" or other -- second miss: neither tool suits
+  remember(key, kind)
+  return kind
 end
 
 -- Does the currently equipped 3x3 tool support Shift+Dig (sneaky=true) for 1x1 breaking?
@@ -118,6 +175,7 @@ function M.prepareForBlock(info, minDurability, preferAoe)
   local kind = M.toolKindForBlock(info)
   if not kind then return true, "clear" end
   if kind == "bedrock" then return false, "bedrock" end
+  if kind == "none" then return true, kind end
   if kind == "wood" then
     if M.hasKind("wood", minDurability) then
       M.equipKind("wood", minDurability, preferAoe)
@@ -267,9 +325,11 @@ function M.init()
   end
   M.inspectEquipped()
   M.scanInventory()
+  loadLearned()
   return ic ~= nil
 end
 
+function M.slotCount() local n = 0; for _ in pairs(toolSlots) do n = n + 1 end; return n end
 function M.isProtectedSlot(slot)
   return toolSlots[slot] ~= nil
 end

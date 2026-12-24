@@ -17,16 +17,17 @@ def totable(L, v):
     return v
 
 def run(sc):
-    sc = dict(sc)
+    sc = {k: v for k, v in sc.items() if v is not None}
     src, luav = pathlib.Path(sc.pop("src")), sc.pop("lua", "53")
     L = importlib.import_module("lupa.lua" + luav).LuaRuntime()
     w, l, d = sc.pop("w"), sc.pop("l"), sc.pop("depth")
     origin, mode = sc.pop("origin", "bot_left"), sc.pop("mode", "quarry")
     h, vert = sc.pop("h", 6), sc.pop("vert", "down")
     task = dict(mode=mode, width=w, length=l, height=h, startY=sc.pop("startY", 0), vertical=vert, origin=origin,
-                aoeMode=sc.pop("aoe", "auto"), stepY=3, trashJunk=sc.pop("trash", False))
+                aoeMode=sc.pop("aoe", "auto"), stepY=3, trashJunk=sc.pop("trash", True))
     job = dict(queue=[task], activeIdx=1, passIdx=1, laneIdx=0, stepIdx=0, trips=0, blocksDug=0, active=True, atHome=True)
-    files = {n: (src / "digger" / f"{n}.lua").read_text(encoding="utf-8") for n in ("config", "tools", "tasks", "nav", "radar", "state", "main")}
+    files = {n: (src / "digger" / f"{n}.lua").read_text(encoding="utf-8") for n in ("config", "tools", "tasks", "nav", "radar", "state", "main", "loot", "charger") if (src / "digger" / f"{n}.lua").exists()}
+    if (src / "lib/autopilot.lua").exists(): files["autopilot"] = (src / "lib/autopilot.lua").read_text(encoding="utf-8")
     p = dict(seed=1, terrain="normal", geo=True, tools=["hammer", "excavator"], slots=32, bedrock=mode == "quarry", yaw=1)
     p.update(sc)
     sy = task["startY"]
@@ -46,6 +47,8 @@ SUITE = [
     ("16x16 geo caves", dict(terrain="caves")),
     ("16x16 NO geo", dict(geo=False)),
     ("16x16 geo fluxbore", dict(tools=["fluxbore"])),
+    ("16x16 mod blocks", dict(terrain="mods")),
+    ("16x16 mod blocks, keep all", dict(terrain="mods", trash=False)),
     ("15x15 pure stone", dict(w=15, l=15, terrain="pure")),
     ("32x32x20 geo", dict(w=32, l=32, depth=20, slots=48)),
 ]
@@ -78,6 +81,20 @@ def stress():
     for k, n in (("p", "pause"), ("h", "abort"), ("space", "hold")):
         for at in (20, 77, 150): add(f"{n} @{at}", w=12, l=12, depth=24, key=k, keyAt=at, loose=(k == "h"))
     for i in range(12): add(f"power cut #{i}", w=12, l=11, depth=26, terrain="caves" if i % 2 else "normal", crashAt=700 + 1171 * i, yaw=i % 4, seed=200 + i, slots=16)
+    for sd in range(12): add(f"mod blocks seed{sd}", w=9 + sd, l=20 - sd, depth=30, terrain="mods", seed=300 + sd, yaw=sd % 4, slots=16 if sd % 2 else 32, locked=sd % 3 == 0, crashAt=9000 if sd % 4 == 3 else None)
+    add("mod blocks fluxbore", w=12, l=12, depth=30, terrain="mods", tools=["fluxbore"], seed=5)
+    add("mod blocks no geo", w=12, l=12, depth=30, terrain="mods", geo=False, loose=True, locked=True)
+    add("mod blocks room", w=12, l=9, depth=30, mode="room", h=7, terrain="mods", locked=True, seed=8)
+    add("keep everything", w=12, l=12, depth=30, trash=False)
+    # Remote charger behind walls, small battery: must fly there, charge, come back, never touch a wall
+    wall = [[-6, 0, -12, -6, 6, 12]]
+    house = [[-14, 0, -6, -14, 4, 6], [-24, 0, -6, -24, 4, 6], [-24, 0, -6, -14, 4, -6], [-23, 0, 6, -16, 4, 6], [-15, 2, 6, -15, 4, 6], [-24, 4, -6, -14, 4, 6]]
+    box = house + [[-15, 0, 6, -15, 1, 6]]
+    for i, (n, o) in enumerate([("open field", {}), ("wall", dict(walls=wall)), ("house with a door", dict(walls=house)), ("wall no geo", dict(walls=wall, geo=False, loose=True)),
+        ("house no geo", dict(walls=house, geo=False, sealed=True)), ("F3 coordinates", dict(walls=wall, nav=False)), ("across the pit", dict(charger=[30, 0, 6])), ("on a roof", dict(charger=[-20, 5, 0], walls=house)),
+        ("hover", dict(walls=wall, hover=True)), ("walled in", dict(walls=box, sealed=True)), ("walled in no geo", dict(walls=box, sealed=True, geo=False)), ("far", dict(charger=[-70, 3, 25], walls=wall, energy=30000))]):
+        add(f"charger {n}", **{**dict(w=14, l=12, depth=30, energy=20000, nav=True, charger=[-20, 0, 2], yaw=i % 4, seed=400 + i, remote=True), **o})
+    for i in range(12): add(f"charger power cut #{i}", w=14, l=12, depth=30, energy=26000, nav=i % 3 != 0, charger=[-20, 0, 2], walls=house, yaw=i % 4, seed=420 + i, crashTrip=5 + i * 113, remote=True)
     add("lua 5.2", lua="52", w=10, l=10, depth=30, terrain="caves", seed=5)
     add("48x48 (beyond scan range)", w=48, l=48, depth=14, slots=48)
     return out
@@ -89,7 +106,13 @@ def problems(o, r):
     if r["outOfBounds"]: bad.append(f"OUT OF BOUNDS {r['outOfBounds']}")
     if r["lost"]: bad.append(f"ITEMS LOST {r['lost']}")
     if r.get("err"): bad.append(str(r["err"])[:300])
-    if r["left"] and not o.get("loose"): bad.append(f"LEFT {r['left']}: {r.get('hist', '')[:120]} e.g. {r.get('sample')}")
+    if r.get("thrownUseful"): bad.append(f"THREW AWAY {r['thrownUseful']} useful")
+    if o.get("trash", True) and r.get("chestJunk", 0) > 8: bad.append(f"JUNK IN CHEST {r['chestJunk']}")
+    if o.get("sealed"): return bad
+    if o.get("remote") and not r.get("charged"): bad.append("NEVER CHARGED")
+    if o.get("remote") and r.get("arrive", 99999) < 1000: bad.append(f"ARRIVED WITH {r['arrive']}")
+    floor = r.get("floor", 0) if r.get("floor", 0) <= 6 else 0 # a few blocks between the bedrock bumps are not worth a trip
+    if r["left"] > floor and not o.get("loose"): bad.append(f"LEFT {r['left']}: {r.get('hist', '')[:120]} e.g. {r.get('sample')}")
     return bad
 
 def fmt(name, r):
@@ -107,7 +130,7 @@ if __name__ == "__main__":
     if a.stress:
         cases, fails = stress(), 0
         with cf.ProcessPoolExecutor(8) as ex:
-            futs = [(n, o, ex.submit(run, {**BASE, "src": a.src, "lua": a.lua, **{k: v for k, v in o.items() if k != "loose"}})) for n, o in cases]
+            futs = [(n, o, ex.submit(run, {**BASE, "src": a.src, "lua": a.lua, **{k: v for k, v in o.items() if k not in ("loose", "remote", "sealed")}})) for n, o in cases]
             for n, o, f in futs:
                 r = f.result(); bad = problems(o, r)
                 if bad: fails += 1; print(fmt(n, r)[:150] + "\n    -> " + "; ".join(bad) + "\n       " + str(r["log"][1:4]))

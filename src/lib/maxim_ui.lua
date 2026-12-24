@@ -31,6 +31,8 @@ local THEME_COLOR = {
   borderFg = 0x4A432C, dangerFg = 0xEF4444,
 }
 
+M.BRAND_YELLOW = 0xF5B800 -- one corporate yellow for screens and robot lights
+
 local theme = THEME_MONO
 
 local function setColors(bg, fg)
@@ -48,6 +50,7 @@ function M.setColor(bg, fg)
 end
 
 function M.init(opts)
+  if component.isAvailable("robot") then pcall(component.robot.setLightColor, M.BRAND_YELLOW) end
   if not component.isAvailable("gpu") then
     return false, "No GPU available"
   end

@@ -1,8 +1,8 @@
--- MAXIM-ELECTRONICS // Geolyzer Look-Ahead Window & Leftover Sniper v4.0
--- One geo.scan costs 1 tick for up to 64 blocks, so a 3x3x7 window (scanned once per 5 steps) tells the
--- robot the centre block, the right tool and every leftover BEFORE it swings. Blocks a swing could not
--- take are remembered exactly (no rescans) and picked up at the end of the layer, cheapest-first.
--- Scan noise is +-0.06 per block of distance: dirt/sand (<= 0.6) and stone (>= 1.5) never mix within 7 blocks.
+-- MAXIM-ELECTRONICS // Geolyzer Eyes & Leftover Sniper v5.0
+-- One geo.scan costs 1 tick for up to 64 blocks. The 3x3x3 cube around the robot is scanned at every step, so
+-- whatever a swing did not take (other tool, mod block) is seen, never assumed. The whole layer is scanned again
+-- when its lanes are done (12 ticks for 16x16), and what still stands is taken cheapest-first.
+-- Scan noise is +-0.06 per block of distance: exact enough next to the robot, only "solid or not" further away.
 
 local robot = require("robot")
 local component = require("component")
@@ -14,13 +14,13 @@ local M = {}
 
 local DX = { [0] = 1, [1] = 0, [2] = -1, [3] = 0 }
 local DZ = { [0] = 0, [1] = 1, [2] = 0, [3] = -1 }
-local SOFT_MAX, HARD_MIN, BEDROCK_MAX = 1.05, 12, -0.3
+local SOFT_MAX, HARD_MIN, BEDROCK_MAX = 1.05, 12, -0.5
 
 local cfg, tools, nav, geo = nil, nil, nil, nil
 local worldYaw = nil
 local pass = nil              -- { b = bounds, yMin, yMax } of the current layer
-local win = nil               -- rolling window: { dir, x, y, z, v = {} }, slice 0 at (x, z)
-local stale = false
+local win = nil               -- cube around the robot: { dir, x, y, z, v = {} }, slice 0 lies behind it
+local rock = {}               -- bedrock cells seen from close by: key -> true
 local left, leftCount = {}, 0 -- blocks swings could not take: key -> true
 
 M.softKind = "soft" -- what low-hardness blocks really need (dirt = "soft", netherrack = "stone")
@@ -153,12 +153,11 @@ local function unmark(k) if left[k] then left[k] = nil; leftCount = leftCount - 
 function M.setPass(bounds, yMin, yMax, keepLeft)
   pass = { b = bounds, yMin = yMin, yMax = yMax }
   win = nil
-  if not keepLeft then left, leftCount = {}, 0 end
+  if not keepLeft then left, leftCount, rock = {}, 0, {} end
 end
 function M.yaw() return worldYaw end
 function M.setYaw(yaw) worldYaw = yaw end
 function M.leftCount() return leftCount end
-function M.invalidate() stale = true end -- odd block: rescan at the next step
 
 local function inPass(x, y, z)
   return y >= pass.yMin and y <= pass.yMax and tasks.inBoundsXZ(pass.b, x, z)
@@ -186,17 +185,28 @@ local function scanBox(x0, x1, y0, y1, z0, z1, fn)
   return true
 end
 
--- Window cell index: slice k (0..6 along dir), row a (-1..1), column c (-1..1, right-hand side positive)
+-- Window cell index: slice k (0..2 along dir), row a (-1..1), column c (-1..1, right-hand side positive)
 local function cell(k, a, c) return k * 9 + (a + 1) * 3 + c + 2 end
 
-local function loadWindow(dir)
+-- fresh = false: one step after a scan the window is only shifted, so every slice is still really looked at once
+-- after it was dug, for half the scans.
+local function loadWindow(dir, fresh)
   local dx, dz = DX[dir], DZ[dir]
+  if not fresh and win and not win.old and win.dir == dir and win.sure
+    and win.x + 2 * dx == nav.pos.x and win.z + 2 * dz == nav.pos.z and win.y == nav.pos.y then
+    local v = {}
+    for i = 1, 27 do v[i] = win.v[i + 9] end
+    win = { dir = dir, x = win.x + dx, y = win.y, z = win.z + dz, v = v, old = true }
+    return true
+  end
   local rx, rz = DX[(dir + 1) % 4], DZ[(dir + 1) % 4]
-  local ax, az, bx, bz = -dx - rx, -dz - rz, 5 * dx + rx, 5 * dz + rz
-  local w = { dir = dir, x = nav.pos.x - dx, y = nav.pos.y, z = nav.pos.z - dz, v = {} }
+  local ax, az, bx, bz = -dx - rx, -dz - rz, 2 * dx + rx, 2 * dz + rz
+  local w = { dir = dir, x = nav.pos.x - dx, y = nav.pos.y, z = nav.pos.z - dz, v = {}, sure = true }
   local ok = scanBox(math.min(ax, bx), math.max(ax, bx), -1, 1, math.min(az, bz), math.max(az, bz), function(x, y, z, h)
     local ox, oz = x - w.x, z - w.z
-    if not inPass(x, y, z) then h = 0 elseif h == 0 then unmark(keyOf(x, y, z)) end
+    if not inPass(x, y, z) then h = 0
+    elseif h == 0 then unmark(keyOf(x, y, z))
+    elseif h <= BEDROCK_MAX then rock[keyOf(x, y, z)] = true end
     w.v[cell(ox * dx + oz * dz, y - w.y, ox * rx + oz * rz)] = h
   end)
   win = ok and w or nil
@@ -210,11 +220,12 @@ local function matches(v) return tools.breaks(v < SOFT_MAX and M.softKind or "st
 local function hitPlane(side, idx)
   local v = win.v
   local centre = v[idx[5]]
-  local r = nav.strike(side, true, centre, true)
+  local r, suited = nav.strike(side, true, true, centre)
+  if not suited then win.sure = false end
   if r == "dug" or r == "air" then
     v[idx[5]] = 0
     -- 3x3 only triggers when the centre suits the tool, and skips neighbours >10x harder than the centre
-    if r == "dug" and tools.getCurrentAoe() == 3 and matches(centre) then
+    if r == "dug" and suited ~= false and tools.getCurrentAoe() == 3 and (suited or matches(centre)) then
       local n = 0
       for i = 1, 9 do
         local c = v[idx[i]]
@@ -239,15 +250,11 @@ local function forget(k) -- slice k is behind us: remember what is still standin
   end
 end
 
--- Work at the current cell of a 3-wide lane: open the next slice, then take leftovers with as few extra
--- swings as possible (an up/down/side 3x3 covers three slices, so it waits until the last useful moment).
+-- Work at the current cell of a 3-wide lane: look, open the next slice, then take what earlier swings left with
+-- as few extra swings as possible (an up/down/side 3x3 covers three slices, so it waits until the last useful moment).
 function M.work(dir, last)
-  local i = win and win.dir == dir and win.y == nav.pos.y
-    and (nav.pos.x - win.x) * DX[dir] + (nav.pos.z - win.z) * DZ[dir] or -1
-  if stale or i < 1 or i > 5 or (nav.pos.x - win.x) * DZ[dir] ~= (nav.pos.z - win.z) * DX[dir] then
-    if not loadWindow(dir) then return nil end
-    i, stale = 1, false
-  end
+  if not loadWindow(dir) then return nil end
+  local i = 1
   local v, ahead = win.v, "clear"
   local fc = v[cell(i + 1, 0, 0)]
   if fc and fc <= BEDROCK_MAX then ahead = "bedrock"
@@ -255,7 +262,8 @@ function M.work(dir, last)
     local n, idx = 0, {}
     for a = -1, 1 do for c = -1, 1 do n = n + 1; idx[n] = cell(i + 1, a, c) end end
     local r = hitPlane(sides.front, idx)
-    if r == "bedrock" then ahead = r end
+    if r == "bedrock" or r == "hard" then ahead = r end
+    if last or r ~= "dug" then loadWindow(dir, true); v = win.v end -- nobody looks here again: check the result now
   end
   for a = 1, -1, -2 do
     if solid(v[cell(i, a, 0)]) and (last or not solid(v[cell(i + 1, a, 0)])
@@ -280,13 +288,14 @@ function M.work(dir, last)
 end
 
 -- Whole-layer look: total blocks + first/last solid step of every lane, so empty lanes and lane ends are skipped.
--- Returns nil when part of the layer is out of scanner range. markAll = remember every solid block as a leftover.
+-- Returns nil when part of the layer is out of scanner range.
+-- markAll = the final check of a finished layer: remember every block that still stands (parts out of range are skipped).
 function M.surveyPass(plan, markAll)
   if not geo or not worldYaw then return nil end
   local b, p = pass.b, nav.pos
   local x0, x1, z0, z1 = b.minX - p.x, b.maxX - p.x, b.minZ - p.z, b.maxZ - p.z
   local y0, y1 = pass.yMin - p.y, pass.yMax - p.y
-  if math.max(-x0, x1, -z0, z1, -y0, y1) > 32 then return nil end
+  if not markAll and math.max(-x0, x1, -z0, z1, -y0, y1) > 32 then return nil end
   local out = { count = 0, first = {}, last = {} }
   local few = math.min(24, math.floor((x1 - x0 + 1) * (z1 - z0 + 1) * (y1 - y0 + 1) / 4)) -- nearly empty layer
   local h = y1 - y0 + 1
@@ -294,10 +303,14 @@ function M.surveyPass(plan, markAll)
   local td = math.floor(64 / h / tw)
   for x = x0, x1, tw do
     for z = z0, z1, td do
-      local ok = scanBox(x, math.min(x + tw - 1, x1), y0, y1, z, math.min(z + td - 1, z1), function(cx, cy, cz, cv)
-        if cv == 0 then return end
+      local xe, ze = math.min(x + tw - 1, x1), math.min(z + td - 1, z1)
+      local ok = math.max(-x, xe, -z, ze) > 32 or scanBox(x, xe, y0, y1, z, ze, function(cx, cy, cz, cv)
+        local key = keyOf(cx, cy, cz)
+        if cv == 0 then unmark(key); return end
+        if rock[key] then return end
         out.count = out.count + 1
-        if cv > BEDROCK_MAX and (markAll or out.count <= few) then mark(keyOf(cx, cy, cz)) end
+        if markAll then mark(key); return end
+        if out.count <= few then mark(key) end
         for i = 1, plan.segCount do
           local sg = plan.segments[i]
           local alongX = sg.dir == 0 or sg.dir == 2
@@ -332,9 +345,12 @@ end
 
 -- minHits > 1 = only swings that take that many blocks at once (bumpy bedrock floor: single blocks are not worth it).
 -- Take every remembered leftover, always choosing the swing with the lowest (travel + turn + swing) ticks per block.
+-- SWING_COST is the price of coming back for the rest: it makes the robot walk to the CENTRE of a 3x3 wall instead
+-- of taking 2/3 of it from the nearest corner.
+local SWING_COST = 40
 function M.cleanLeftovers(wideOk, onStatus, checkServiceFn, minHits)
   if leftCount == 0 then return 0, "ok" end
-  local start = leftCount
+  local start, tries = leftCount, {}
   if onStatus then onStatus("Leftovers: " .. start) end
   while leftCount > 0 do
     local st = checkServiceFn and checkServiceFn() or "ok"
@@ -350,13 +366,14 @@ function M.cleanLeftovers(wideOk, onStatus, checkServiceFn, minHits)
         if inPass(ax, ay, az) and not left[keyOf(ax, ay, az)] then
           local cost = (math.abs(ax - nav.pos.x) + math.abs(ay - nav.pos.y) + math.abs(az - nav.pos.z)) * 10 + 9
           if a[5] then local t = (a[5] - nav.dir) % 4; cost = cost + (t == 3 and 1 or t) * 10 end
-          if cost / 9 < best then
+          if (cost + SWING_COST) / 9 < best then
             local hits, safe = 0, wideOk
             eachPlane(a, x, y, z, function(cx, cy, cz)
               if left[keyOf(cx, cy, cz)] then hits = hits + 1 end
               if not inPass(cx, cy, cz) then safe = false end
             end)
             if not safe then hits = 1 end
+            cost = cost + SWING_COST
             if hits >= (minHits or 1) and cost / hits < best then best, bs, bk, bx, by, bz, bWide = cost / hits, a, k, x, y, z, safe end
           end
         end
@@ -364,10 +381,12 @@ function M.cleanLeftovers(wideOk, onStatus, checkServiceFn, minHits)
     end
     if not bs then break end -- the rest is buried behind bedrock
 
-    local before = leftCount
+    local before, done = leftCount, false
     if nav.goTo(bx + bs[1], by + bs[2], bz + bs[3]) then
       if bs[5] then nav.face(bs[5]) end
-      local r = nav.strike(bs[4], bWide, nil, true)
+      local r = nav.strike(bs[4], bWide, true)
+      done = r ~= "entity"
+      if r == "bedrock" then rock[bk] = true end
       if r == "dug" and bWide and tools.getCurrentAoe() == 3 then
         local x0, x1, y0, y1, z0, z1 = 99, -99, 99, -99, 99, -99
         eachPlane(bs, bx - nav.pos.x, by - nav.pos.y, bz - nav.pos.z, function(x, y, z)
@@ -377,7 +396,8 @@ function M.cleanLeftovers(wideOk, onStatus, checkServiceFn, minHits)
         nav.blocksDug = nav.blocksDug + math.max(0, before - leftCount - 1)
       end
     end
-    unmark(bk) -- dug, already gone, unbreakable or unreachable: never try the same block twice
+    tries[bk] = (tries[bk] or 0) + 1
+    if done or tries[bk] >= 2 then unmark(bk) end -- dug, unbreakable, or not reachable twice in a row
     os.sleep(0)
   end
   win = nil

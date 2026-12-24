@@ -2,7 +2,8 @@
 -- Timings/rules were read from OpenComputers-MC1.12.2-1.8.10 + CoFHCore 4.6.6 bytecode and settings.conf:
 --   move/turn: 0.4 s pause (also when BLOCKED!) = 10 ticks | non-direct component call = 1 tick
 --   swing: hardness*1.5/toolSpeed seconds of the CENTRE block only = floor(t*20)+2 ticks
---   3x3 only when centre matches the tool and robot is not sneaking.
+--   3x3 only when the centre's MATERIAL suits the tool (CoFH ignores harvestTool for that) and not sneaking;
+--   neighbours need a matching tool class or material and at least 1/8 of the centre's break speed.
 local P = ...            -- params table supplied by digger_sim.py
 local S = { ticks = 0, moves = 0, blockedMoves = 0, turns = 0, swings = 0, airSwings = 0, dug = 0, calls = 0,
             outOfBounds = 0, wrongTool = 0, homeTrips = 0, log = {}, lost = 0, hoverFail = 0, scans = 0, equips = 0 }
@@ -23,7 +24,20 @@ local BLOCKS = {
   obsidian = { name = "minecraft:obsidian", h = 50, tool = "pickaxe", drop = "minecraft:obsidian" },
   water   = { name = "minecraft:water", h = 100, fluid = true },
   bedrock = { name = "minecraft:bedrock", h = -1 },
+  -- Mod blocks that mislead a robot: `tool` is what the geolyzer reports, `mat` is what the tool really cares about
+  shale   = { name = "modgeo:shale", h = 2, mat = "ground" },                        -- hard, no tool reported, needs a shovel
+  peat    = { name = "modgeo:peat_block", h = 0.8, tool = "pickaxe", mat = "ground" }, -- reports the wrong tool
+  oilrock = { name = "modgeo:oil_bed", h = 0.9, tool = "shovel", mat = "rock" },     -- the other way round
+  marble  = { name = "chisel:marble2", h = 1.5, mat = "rock", tool = "pickaxe" },
+  hardclay = { name = "minecraft:stained_hardened_clay", h = 1.25, mat = "rock", tool = "pickaxe" },
+  chalk   = { name = "modgeo:chalk", h = 0.4, mat = "rock" },
+  log     = { name = "minecraft:log", h = 2, mat = "wood", tool = "axe" },
+  ruby    = { name = "modgeo:gem_ore", h = 3, mat = "rock", tool = "pickaxe", drop = "modgeo:ruby" },
+  locked  = { name = "modgeo:ward_stone", h = 5, mat = "rock", tool = "pickaxe", lvl = 9 }, -- no tool can break it
 }
+BLOCKS.filler = { name = "minecraft:cobblestone", h = 2, tool = "pickaxe" } -- placed by the robot itself for bridging
+for _, bl in pairs(BLOCKS) do bl.mat = bl.mat or (bl.tool == "shovel" and "ground") or "rock" end
+local USEFUL = { ["minecraft:iron_ore"] = true, ["minecraft:coal"] = true, ["thermalfoundation:ore"] = true, ["modgeo:ruby"] = true }
 local seed = P.seed or 1
 local function rnd() seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 end
 local function ri(a, b) return a + math.floor(rnd() * (b - a + 1)) end
@@ -78,9 +92,19 @@ end
 if P.terrain == "caves" then
   blob(false, 3.2, math.floor(vol / 4000)); blob("water", 1.4, math.floor(vol / 9000)); blob("obsidian", 1.0, math.floor(vol / 9000))
 end
+ if P.terrain == "mods" then
+  blob("granite", 2.5, math.floor(vol / 3000)); blob("marble", 3, math.floor(vol / 2500)); blob("dirt", 1.9, math.floor(vol / 3000)); blob("gravel", 1.9, math.floor(vol / 3000))
+  for _, k in ipairs({ "shale", "peat", "oilrock", "hardclay", "chalk" }) do blob(k, 2.4, math.floor(vol / 2500)) end
+  blob("coal", 1.2, math.floor(vol / 900)); blob("iron", 1.1, math.floor(vol / 900)); blob("copper", 1.1, math.floor(vol / 1200)); blob("ruby", 0.9, math.floor(vol / 2500))
+  blob("log", 0.9, math.floor(vol / 9000)); if P.locked then blob("locked", 0.5, math.floor(vol / 600)) end
+end
 if P.terrain == "nether" then for k2, v in pairs(world) do if v == "stone" or v == "dirt" or v == "grass" then world[k2] = "nether" end end end
 if P.obstacles then for _ = 1, 6 do set(ri(b.minX, b.maxX), 0, ri(b.minZ, b.maxZ), "dirt") end; set(0, 0, 0, false) end
 
+for _, w in ipairs(P.walls or {}) do -- boxes above ground the autopilot has to fly around: x0,y0,z0,x1,y1,z1
+  for x = w[1], w[4] do for y = w[2], w[5] do for z = w[3], w[6] do set(x, y, z, "stone") end end end
+end
+local CH = P.charger -- remote charger: the dock itself gives no power then
 if P.chest ~= false then set(-1, 0, 0, "obsidian") end -- dock chest behind the robot
 
 -------------------------------------------------------------------------------
@@ -91,19 +115,23 @@ local maxE = P.energy or 60000
 local energy = maxE
 local slots = {}
 local TOOLS = {
-  hammer    = { name = "thermalfoundation:tool.hammer_diamond", label = "Diamond Hammer", speed = 8, dig = { pickaxe = true }, aoe = true },
-  excavator = { name = "thermalfoundation:tool.excavator_diamond", label = "Diamond Excavator", speed = 8, dig = { shovel = true }, aoe = true },
-  fluxbore  = { name = "thermalinnovation:drill", label = "Fluxbore", speed = 8, dig = { pickaxe = true, shovel = true }, aoe = true },
-  pickaxe   = { name = "minecraft:diamond_pickaxe", label = "Diamond Pickaxe", speed = 8, dig = { pickaxe = true } },
+  hammer    = { name = "thermalfoundation:tool.hammer_diamond", label = "Diamond Hammer", speed = 8, dig = { pickaxe = true }, mats = { rock = true }, aoe = true },
+  excavator = { name = "thermalfoundation:tool.excavator_diamond", label = "Diamond Excavator", speed = 8, dig = { shovel = true }, mats = { ground = true }, aoe = true },
+  fluxbore  = { name = "thermalinnovation:drill", label = "Fluxbore", speed = 8, dig = { pickaxe = true, shovel = true }, mats = { rock = true, ground = true }, aoe = true },
+  pickaxe   = { name = "minecraft:diamond_pickaxe", label = "Diamond Pickaxe", speed = 8, dig = { pickaxe = true }, mats = { rock = true } },
 }
 local equipped = TOOLS[P.tools[1]]
 for i = 2, #P.tools do slots[i - 1] = { tool = TOOLS[P.tools[i]], n = 1 } end
 
+local tripAt
 local function tick(n)
+  if P.crashTrip and tripAt and not S.rebooted and S.ticks >= tripAt + P.crashTrip then P.crashAt = 0 end
   S.ticks = S.ticks + n
   if S.crashed or (P.crashAt and not S.rebooted and S.ticks >= P.crashAt) then S.crashed = true; error("SIM: power cut", 0) end
   energy = energy - 0.5 * n
-  if R.x == 0 and R.y == 0 and R.z == 0 then energy = math.min(maxE, energy + 100 * n) end
+  if R.x == (CH and CH[1] or 0) and R.y == (CH and CH[2] or 0) and R.z == (CH and CH[3] or 0) and not P.chargerDead then
+    if CH and energy < maxE * 0.9 then S.charged = true end
+    energy = math.min(maxE, energy + 100 * n) end
   if energy <= 0 then error("SIM: robot ran out of energy at " .. R.x .. "," .. R.y .. "," .. R.z, 0) end
   if S.ticks > MAX_TICKS then error("SIM: tick limit", 0) end
 end
@@ -163,15 +191,21 @@ local function breakAt(x, y, z)
   set(x, y, z, false); S.dug = S.dug + 1
   store(BLOCKS[k].drop or BLOCKS[k].name)
 end
-local function digSpeed(bl) return (equipped and bl.tool and equipped.dig[bl.tool]) and equipped.speed or 1 end
+local function digSpeed(bl) return equipped and equipped.mats[bl.mat] and equipped.speed or 1 end
+local function effective(bl) return equipped ~= nil and equipped.mats[bl.mat] == true and (bl.lvl or 0) <= 3 end
+local function canHarvest(bl)
+  if bl.mat ~= "rock" then return true end
+  if equipped and bl.tool and equipped.dig[bl.tool] then return (bl.lvl or 0) <= 3 end
+  return effective(bl)
+end
 function comp.swing(side, _, sneaky)
   local dx, dy, dz = offs(side)
   local x, y, z = R.x + dx, R.y + dy, R.z + dz
   local k = get(x, y, z)
   if passable(k) then S.airSwings = S.airSwings + 1; tick(1); return false, "air" end
   local bl = BLOCKS[k]
-  local matches = equipped and bl.tool and equipped.dig[bl.tool]
-  if bl.h < 0 or (bl.tool == "pickaxe" and not matches) then S.wrongTool = S.wrongTool + 1; tick(1); return false, "block" end
+  local matches = effective(bl)
+  if bl.h < 0 or not canHarvest(bl) then S.wrongTool = S.wrongTool + 1; tick(1); return false, "block" end
   if not matches then S.wrongTool = S.wrongTool + 1 end
   local t = math.max(0.05, bl.h * 1.5 / digSpeed(bl))
   S.swings = S.swings + 1
@@ -185,7 +219,7 @@ function comp.swing(side, _, sneaky)
         local k2 = get(x + ox, y + oy, z + oz)
         if k2 and not passable(k2) then
           local b2 = BLOCKS[k2]
-          if b2.h > 0 and b2.tool and equipped.dig[b2.tool] and ref / (digSpeed(b2) / b2.h) <= 10 then breakAt(x + ox, y + oy, z + oz) end
+          if b2.h > 0 and (effective(b2) or (b2.tool and equipped.dig[b2.tool])) and canHarvest(b2) and ref / (digSpeed(b2) / b2.h) <= 8 then breakAt(x + ox, y + oy, z + oz) end
         end
       end
     end end
@@ -205,7 +239,7 @@ function comp.place(side)
   local st = slots[R.sel]
   if not st or st.tool or get(x, y, z) or not adj(x, y, z) then tick(1); return false end
   st.n = st.n - 1; if st.n == 0 then slots[R.sel] = nil end
-  set(x, y, z, "dirt"); S.placed = (S.placed or 0) + 1; tick(10); return true
+  set(x, y, z, "filler"); S.placed = (S.placed or 0) + 1; tick(10); return true
 end
 function comp.count(s) local st = slots[s or R.sel]; return st and st.n or 0 end
 function comp.space(s) return 64 - comp.count(s) end
@@ -214,7 +248,13 @@ function comp.inventorySize() call(); return P.slots end
 function comp.durability() call(); if not equipped then return nil, "no tool equipped" end; return 0.9 end
 function comp.drop()
   local st = slots[R.sel]
-  if st and not st.tool then slots[R.sel] = nil; tick(12); return true end
+  if st and not st.tool then
+    slots[R.sel] = nil
+    local home, good = R.x == 0 and R.y == 0 and R.z == 0, USEFUL[st.item]
+    local f = home and (good and "chestUseful" or st.item == "modgeo:oil_bed" and "chestUnknown" or "chestJunk") or (good and "thrownUseful" or "thrownJunk")
+    S[f] = (S[f] or 0) + st.n
+    tick(12); return true
+  end
   tick(1); return false
 end
 function comp.name() return "SIM" end
@@ -258,7 +298,7 @@ local geo = {
     local dx, dy, dz = offs(side)
     local k = get(R.x + dx, R.y + dy, R.z + dz)
     if not k then return { name = "minecraft:air", hardness = 0 } end
-    return { name = BLOCKS[k].name, hardness = BLOCKS[k].h, harvestTool = BLOCKS[k].tool }
+    return { name = BLOCKS[k].name, hardness = BLOCKS[k].h, harvestTool = BLOCKS[k].tool, metadata = 0 }
   end,
 }
 local ic = {
@@ -280,10 +320,21 @@ local ic = {
   getInventorySize = function() call(); return 54 end,
 }
 
+-- Navigation Upgrade: the dock is at world 1000,64,-200, +X looks to world direction P.yaw
+local function l2w(x, z)
+  if yaw == 0 then return x, z elseif yaw == 1 then return -z, x elseif yaw == 2 then return -x, -z end
+  return z, -x
+end
+local navUp = {
+  getPosition = function() call(); local x, z = l2w(R.x, R.z); return 1000.5 + x, 64.5 + R.y, -199.5 + z end,
+  getFacing = function() call(); return ({ [0] = 5, [1] = 3, [2] = 4, [3] = 2 })[(R.d + yaw) % 4] end,
+}
+
 -------------------------------------------------------------------------------
 -- OpenOS shims
 local comps = { robot = comp, inventory_controller = ic }
 if P.geo then comps.geolyzer = geo end
+if P.nav then comps.navigation = navUp end
 local component = setmetatable({ isAvailable = function(n) return comps[n] ~= nil end }, { __index = comps })
 local computer = {
   uptime = function() return S.ticks / 20 end, energy = function() return energy end, maxEnergy = function() return maxE end,
@@ -298,6 +349,8 @@ S.phases = {}
 function ui.text(_, _, str) -- telemetry line "Tool : ... St:<STATE>" tells which phase the time belongs to
   local st = tostring(str):match("St:(.+)$")
   if st and st ~= phase then
+    if st == "TO CHARGER" then S.trips = (S.trips or 0) + 1; tripAt = tripAt or S.ticks; S.lowest = math.min(S.lowest or maxE, energy)
+    elseif phase == "TO CHARGER" then S.arrive = math.min(S.arrive or maxE, math.floor(energy)) end
     S.phases[phase] = (S.phases[phase] or 0) + S.ticks - phaseAt
     phase, phaseAt = st, S.ticks
   end
@@ -311,7 +364,7 @@ local finished, resumed = false, false
 function ui.modal(title, lines)
   S.log[#S.log + 1] = "[modal] " .. title .. " " .. table.concat(lines or {}, " / ")
   if title == "JOB ABORTED" or title == "TASKS COMPLETE" then finished = true end
-  if title == "RETURN BLOCKED" or title == "CHEST MISSING" or title == "TOOL ALERT" or title == "CHEST FULL" then return 2 end
+  if title == "RETURN BLOCKED" or title == "CHEST MISSING" or title == "TOOL ALERT" or title == "NO ROUTE TO CHARGER" or title == "CHEST FULL" then return 2 end
   return 1
 end
 local pulls = 0
@@ -334,7 +387,7 @@ local function ser(v)
   return "{" .. table.concat(o, ",") .. "}"
 end
 local fsys = {
-  exists = function(p) return disk[p] ~= nil end, path = function() return nil end, makeDirectory = function() end,
+  exists = function(p) return disk[p] ~= nil or (p:match("^/maxim/(%a+)%.lua$") and P.files[p:match("(%a+)%.lua$")] ~= nil) end, path = function() return nil end, makeDirectory = function() end,
   remove = function(p) tick(1); disk[p] = nil; return true end,
   rename = function(a, c) tick(1); disk[c] = disk[a]; disk[a] = nil; return true end,
 }
@@ -342,6 +395,11 @@ local function open(p, mode)
   if mode == "r" then if not disk[p] then return nil end return { read = function() return disk[p] end, close = function() end } end
   disk[p] = ""; if p:find("%.tmp$") then S.saves = (S.saves or 0) + 1 end
   return { write = function(_, s) disk[p] = disk[p] .. s end, flush = function() end, close = function() end }
+end
+if CH then
+  local x, z = l2w(CH[1], CH[3])
+  disk["/maxim/places.txt"] = string.format("P charger %d %d %d %d\n", 1000 + x, 64 + CH[2], -200 + z, P.nav and 0 or 1)
+  if not P.nav then P.job.world = { x = 1000, y = 64, z = -200, dir = yaw } end
 end
 if P.job then disk["/maxim/digger_state.lua"] = "return " .. ser(P.job) end
 local loaded = {
@@ -373,7 +431,7 @@ if S.crashed then -- reboot: fresh modules, same world and disk, auto-resume
   S.crashed, S.rebooted, S.err = false, true, nil
   S.crashPose = R.x .. "," .. R.y .. "," .. R.z
   S.believed = nv.pos.x .. "," .. nv.pos.y .. "," .. nv.pos.z; S.log[#S.log + 1] = "[POWER CUT] at " .. S.crashPose
-  for _, n in ipairs({ "tools", "tasks", "nav", "radar", "state", "config" }) do loaded[n] = nil end
+  for _, n in ipairs({ "tools", "tasks", "nav", "radar", "state", "config", "loot", "charger", "autopilot" }) do loaded[n] = nil end
   env.require("config").hasHoverUpgrade = P.hover and true or false
   nv = env.require("nav")
   ok, err = pcall(assert(load(P.files.main, "@main", "t", env)))
@@ -388,8 +446,8 @@ local left, leftOre, total = 0, 0, 0; local hist = {}
 local yLo = P.yMin
 for x = b.minX, b.maxX do for z = b.minZ, b.maxZ do for y = P.checkLo or yLo, P.yMax do
   local k = get(x, y, z)
-  if k and not passable(k) and k ~= "bedrock" then
-    left = left + 1; local hk = k .. "@" .. y; hist[hk] = (hist[hk] or 0) + 1
+  if k and not passable(k) and k ~= "bedrock" and k ~= "locked" and k ~= "filler" then
+    left = left + 1; local hk = k .. "@" .. y; hist[hk] = (hist[hk] or 0) + 1; if y == P.checkLo then S.floor = (S.floor or 0) + 1 end
     if S.sample == nil then S.sample = x .. "," .. y .. "," .. z .. "=" .. k end
     if k == "iron" or k == "coal" or k == "copper" then leftOre = leftOre + 1 end
   end

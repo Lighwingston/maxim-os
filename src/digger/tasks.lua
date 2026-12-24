@@ -30,7 +30,7 @@ function M.newTask(opts)
     origin = normalizeOrigin(opts.origin),
     aoeMode = opts.aoeMode or "auto",            -- "auto" | "3x3" | "1x1"
     stepY = opts.stepY or 3,                     -- 3 (3-high strip) | 1 (single layer)
-    trashJunk = opts.trashJunk == true,
+    trashJunk = opts.trashJunk ~= false,         -- keep only ores & co. (loot.lua)
   }
 end
 

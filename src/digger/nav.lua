@@ -21,6 +21,7 @@ local SWING = { [sides.front] = robot.swing, [sides.up] = robot.swingUp, [sides.
 M.pos = { x = 0, y = 0, z = 0 }
 M.dir = 0
 M.blocksDug = 0
+M.reserve = 0 -- energy that must be left on arrival at the dock (way to a remote charger)
 M.onPose = nil -- function(x, y, z, dir): crash-safe position log
 
 -- OpenComputers moves the robot first and pauses 0.4 s afterwards, so the INTENDED pose is logged before the
@@ -28,10 +29,13 @@ M.onPose = nil -- function(x, y, z, dir): crash-safe position log
 local function logPose(x, y, z, dir) if M.onPose then M.onPose(x, y, z, dir) end end
 local function posed() logPose(M.pos.x, M.pos.y, M.pos.z, M.dir) end
 
+local trail = {} -- breadcrumbs: the last steps without loops, to back out of a tunnel under a bedrock overhang
 local cfg, tools, geo, radar = nil, nil, nil, nil
 local invSize = 16
 local zone = nil      -- where digging is allowed: { b = bounds, yMin, yMax }
-local slowSwings = 0  -- >0: last blocks broke suspiciously slowly, analyze before swinging
+local hardHits = 0    -- unbreakable blocks met in this layer (no geolyzer only)
+local careful = 0     -- >0: blind steps left that also sweep the sides
+M.onLearn = nil       -- function(info, kind): a mod block turned out to need another tool
 local blindStep = 0
 local mayBridge = false -- filler blocks may only be placed on the way to/from the dock over a deep pit
 
@@ -43,6 +47,7 @@ local function getRadar()
     if ok and mod then
       radar = mod
       radar.init(cfg, tools, M)
+      if zone then radar.setPass(zone.b, zone.lo, zone.hi) end
     end
   end
   return radar
@@ -75,15 +80,17 @@ end
 
 -- Dig limits: the rows of the current layer plus everything already passed (never above/below the task).
 function M.setPass(plan, passInfo, up, keepLeft)
-  zone = { b = plan.bounds, deep = passInfo.deep, yMin = up and passInfo.taskYMin or passInfo.yMin, yMax = up and passInfo.yMax or passInfo.taskYMax }
+  zone = { b = plan.bounds, deep = passInfo.deep, yMin = up and passInfo.taskYMin or passInfo.yMin, yMax = up and passInfo.yMax or passInfo.taskYMax,
+    lo = passInfo.yMin, hi = passInfo.yMax }
   blindStep = 0
+  if not keepLeft then hardHits = 0 end
   if radar then radar.setPass(plan.bounds, passInfo.yMin, passInfo.yMax, keepLeft) end
 end
 
 -- Exact worst-case energy needed to safely walk home from current (x, y, z) with buffer
 function M.returnEnergyNeeded()
   local dist = math.abs(M.pos.x) + math.abs(M.pos.y) + math.abs(M.pos.z)
-  return (dist * 24) + 2500
+  return (dist * 26) + 2500 + M.reserve
 end
 
 function M.needsLowEnergyReturn()
@@ -110,6 +117,7 @@ end
 function M.setPose(x, y, z, dir)
   M.pos.x, M.pos.y, M.pos.z = x or 0, y or 0, z or 0
   M.dir = (dir or 0) % 4
+  trail = {}
 end
 
 function M.getPose() return { x = M.pos.x, y = M.pos.y, z = M.pos.z, dir = M.dir } end
@@ -120,12 +128,25 @@ function M.dirName(d)
   return d == 0 and "+X" or d == 1 and "+Z" or d == 2 and "-X" or "-Z"
 end
 
+local function crumb()
+  local k = (M.pos.x + 512) + (M.pos.y + 512) * 1024 + (M.pos.z + 512) * 1048576
+  local n = #trail
+  for i = n, math.max(1, n - 30), -1 do
+    if trail[i] == k then
+      for j = n, i + 1, -1 do trail[j] = nil end
+      return
+    end
+  end
+  trail[n + 1] = k
+  if n >= 48 then table.remove(trail, 1) end
+end
+
 -- One raw move without digging: sign = 1 forward, -1 back
 function M.nudge(sign)
   local x, z = M.pos.x + DX[M.dir] * sign, M.pos.z + DZ[M.dir] * sign
   logPose(x, M.pos.y, z, M.dir)
   local ok = (sign > 0 and robot.forward or robot.back)()
-  if ok then M.pos.x, M.pos.z = x, z else posed() end
+  if ok then M.pos.x, M.pos.z = x, z; crumb() else posed() end
   return ok
 end
 
@@ -151,24 +172,28 @@ end
 -------------------------------------------------------------------------------
 -- Swinging
 
--- One swing. wide = full 3x3, otherwise Shift+Dig (sneaky) 1x1. hardness = known centre hardness (skips analyze).
--- exact = the caller counts the 3x3 neighbours itself. Returns "dug" | "air" | "entity" | "bedrock" (unbreakable/protected).
-function M.strike(side, wide, hardness, exact)
+-- One swing. wide = full 3x3, otherwise Shift+Dig (sneaky) 1x1. exact = the caller counts the 3x3 neighbours itself.
+-- The centre block decides everything (tool, time, 3x3 or not), so it is identified before every swing.
+-- Returns "dug" | "air" | "entity" | "bedrock" | "hard" (not breakable with our tools, but not bedrock), and for
+-- "dug" also whether the tool suited the block (false = only the centre broke, nil = unknown).
+-- hardness = what the scanner saw there: while blocks of one hardness keep suiting the equipped tool, only every
+-- 6th of them is identified (1 tick each); a slow swing ends that trust at once.
+local trust = {} -- hardness bucket -> { tool type, good swings in a row }
+function M.strike(side, wide, exact, hardness)
   local swing = SWING[side]
   local aoe = wide and 3 or 1
   local minDur = cfg.minToolDurability
-  if hardness and hardness >= 1.05 and slowSwings == 0 then
-    tools.equipKind("stone", minDur, aoe)
-  elseif geo then
-    local info = M.analyze(side)
+  local bucket = hardness and hardness > 0.35 and math.floor(hardness * 4 + 0.5) or nil
+  local t = bucket and trust[bucket]
+  local known = t and t[1] == tools.getCurrentType() and t[2] >= 4 and t[2] % 6 ~= 0
+  local info = known and { name = "?", hardness = bucket / 4 } or M.analyze(side)
+  if known then t[2] = t[2] + 1
+  elseif info then
     local kind = tools.toolKindForBlock(info)
-    if info and not kind then return "air" end
+    if not kind then return "air" end
     if kind == "bedrock" then return "bedrock" end
-    if info then
-      tools.prepareForBlock(info, minDur, aoe)
-      if radar and (info.hardness or 9) < 1.05 then radar.softKind = (kind == "soft") and "soft" or "stone" end
-    end
-    if slowSwings > 0 then slowSwings = slowSwings - 1 end
+    tools.prepareForBlock(info, minDur, aoe)
+    if radar and (info.hardness or 9) < 1.05 then radar.softKind = (kind == "soft") and "soft" or "stone" end
   end
 
   local before = (not geo and not tools.isUniversal()) and tools.snapshotCounts() or nil
@@ -178,21 +203,35 @@ function M.strike(side, wide, hardness, exact)
     local ok, what = swing(nil, sneak)
     if ok then
       if what == "entity" then os.sleep(0.2); return "entity" end
-      local dt = computer.uptime() - t0
-      M.blocksDug = M.blocksDug + ((wide and not exact and tools.getCurrentAoe() == 3) and 9 or 1)
-      if before and dt >= 0.6 then
-        tools.adaptFromPickup(before, minDur, aoe) -- slow = wrong tool: look at what was picked up
-      elseif geo and dt >= 1.2 and (hardness or 0) < 12 then
-        slowSwings = 8
-        if radar then radar.invalidate() end
+      local dt, suited = computer.uptime() - t0, nil
+      if info then
+        suited = tools.judge(info, dt)
+        if bucket and not (known and suited) then
+          local good = suited and t and t[1] == tools.getCurrentType()
+          trust[bucket] = suited and { tools.getCurrentType(), good and t[2] + 1 or 1 } or nil
+        end
+        if known then -- not identified, nothing to learn
+        elseif suited == false then
+          local kind = tools.learnMiss(info)
+          if kind and M.onLearn then M.onLearn(info, kind) end
+        elseif suited and attempt == 2 then tools.learnHit(info) end
+      elseif before and dt >= 0.6 then
+        suited = false
+        blindStep, careful = 0, 3 -- only one block broke: sweep up/down/sides on the next steps
+        tools.adaptFromPickup(before, minDur, aoe)
       end
-      return "dug"
+      M.blocksDug = M.blocksDug + ((wide and not exact and suited ~= false and tools.getCurrentAoe() == 3) and 9 or 1)
+      return "dug", suited
     end
     if what == "air" then return "air" end
+    if known then trust[bucket] = nil; return M.strike(side, wide, exact) end
     -- Not breakable with this tool: try the other one once
-    if attempt == 2 or not tools.swapAlternate(minDur, aoe) then return "bedrock" end
+    if attempt == 2 or not tools.swapAlternate(minDur, aoe) then break end
   end
-  return "bedrock"
+  if geo then return "hard" end
+  -- Without a geolyzer bedrock looks like any other unbreakable block: believe it after three of them in one layer
+  hardHits = hardHits + 1
+  return hardHits >= 3 and "bedrock" or "hard"
 end
 
 local function canDig(x, y, z)
@@ -222,10 +261,17 @@ function M.work(dir, wide, passInfo, last)
   -- No scanner: swing blindly (a swing into air costs 1 tick, same as detect) and sweep up/down every 3rd step
   local r = M.strike(sides.front, true)
   if pre and r == "dug" then radar.calibrateFromFrontDig(pre) end -- the block that vanished shows where front is
-  if last or r == "air" or blindStep % 3 == 0 then
+  if last or r == "air" or careful > 0 or blindStep % 3 == 0 then
     M.strike(sides.up, true)
     M.strike(sides.down, true)
   end
+  if careful == 1 then -- one side swing each reaches the three slices behind a failed 3x3
+    for c = -1, 1, 2 do
+      if canDig(M.pos.x + DX[(dir + c) % 4], M.pos.y, M.pos.z + DZ[(dir + c) % 4]) then M.face(dir + c); M.strike(sides.front, true) end
+    end
+    M.face(dir)
+  end
+  if careful > 0 then careful = careful - 1 end
   blindStep = blindStep + 1
   return r
 end
@@ -271,24 +317,27 @@ local MOVE = {
 }
 
 -- One move. If blocked, digs 1x1 (or 3x3 when wide) where digging is allowed.
--- Errors: "bedrock" | "blocked" (not our block) | "hover_limit"
-local dense = nil -- side in which we are tunnelling: look (1 tick) before moving (10 ticks when blocked)
-local function step(side, wide)
+-- Errors: "bedrock" | "hard" (unbreakable for us) | "blocked" (not our block) | "hover_limit"
+-- open = the previous swing opened this cell. Otherwise look first (1 tick): bumping costs 10 ticks, and a power cut
+-- during a bump leaves the saved position one block off.
+local function step(side, wide, open)
   local dx, dy, dz = 0, 0, 0
   if side == sides.up then dy = 1 elseif side == sides.down then dy = -1 else dx, dz = DX[M.dir], DZ[M.dir] end
   local nx, ny, nz = M.pos.x + dx, M.pos.y + dy, M.pos.z + dz
   local inside = canDig(nx, ny, nz)
-  if side ~= sides.front and M.atHome() then dense = side end -- first block under/over the dock
-  if inside and dense == side then
-    if MOVE[side][2]() then
-      if M.strike(side, wide) == "bedrock" then return false, "bedrock" end
-    else dense = nil end
+  if not open then
+    local solid, what = MOVE[side][2]()
+    if solid and inside then
+      local r = M.strike(side, wide)
+      if r == "bedrock" or r == "hard" then return false, r end
+    elseif solid and what ~= "entity" then return false, "blocked" end
   end
   for _ = 1, 24 do
     logPose(nx, ny, nz, M.dir)
     local ok, reason = MOVE[side][1]()
     if ok then
       M.pos.x, M.pos.y, M.pos.z = nx, ny, nz
+      crumb()
       return true
     end
     posed()
@@ -299,8 +348,8 @@ local function step(side, wide)
     elseif reason == "entity" then
       SWING[side](); os.sleep(0.3)
     elseif inside then
-      dense = side
-      if M.strike(side, wide) == "bedrock" then return false, "bedrock" end
+      local r = M.strike(side, wide)
+      if r == "bedrock" or r == "hard" then return false, r end
     else
       local _, what = MOVE[side][2]()
       if what ~= "entity" then return false, "blocked" end
@@ -310,15 +359,36 @@ local function step(side, wide)
   return false, "blocked"
 end
 
+-- One raw move for the autopilot: never digs, never bridges. side = "front" | "up" | "down"
+function M.fly(side)
+  local s = side == "up" and sides.up or side == "down" and sides.down or sides.front
+  local x, y, z = M.pos.x, M.pos.y, M.pos.z
+  if s == sides.up then y = y + 1 elseif s == sides.down then y = y - 1 else x, z = x + DX[M.dir], z + DZ[M.dir] end
+  logPose(x, y, z, M.dir)
+  local ok, reason = MOVE[s][1]()
+  if ok then M.pos.x, M.pos.y, M.pos.z = x, y, z else posed() end
+  return ok, reason
+end
+
 function M.up() return step(sides.up) end
 function M.down() return step(sides.down) end
 
 -- Lane step: the cell ahead was opened by the previous swing, so move first, then open the next slice.
 function M.advance(dir, wide, passInfo, last)
   M.face(dir)
-  local ok, err = step(sides.front, wide)
+  local ok, err = step(sides.front, wide, true)
   if not ok then return false, err end
   return true, M.work(dir, wide, passInfo, last)
+end
+
+-- An unbreakable block stands in the lane: climb over it and come back down to the lane's own row.
+function M.hop(dir)
+  local y = M.pos.y
+  M.face(dir)
+  if step(sides.up) then
+    if step(sides.front) and step(sides.front) and M.moveToY(y) then return true end
+  end
+  return false
 end
 
 function M.moveToY(ty)
@@ -338,7 +408,7 @@ function M.moveToXZ(tx, tz, firstAxis)
       M.face(axis == "x" and (up and 0 or 2) or (up and 1 or 3))
       local ok, err = step(sides.front)
       if not ok then
-        local side = (err == "bedrock" and zone and M.pos.y < zone.yMax and sides.up)
+        local side = ((err == "bedrock" or err == "hard") and zone and M.pos.y < zone.yMax and sides.up)
           or (err == "hover_limit" and zone and zone.deep and sides.down)
         if not side or not step(side) then return false, err end
       end
@@ -366,7 +436,6 @@ end
 function M.plunge(ty, wide, passInfo)
   local s = ty < M.pos.y and sides.down or sides.up
   local dy = s == sides.down and -1 or 1
-  dense = s
   while M.pos.y ~= ty do
     local ok, err = step(s, wide)
     if not ok then return false, err end
@@ -457,11 +526,25 @@ local function leavePocket()
   return false
 end
 
+-- Walk back the way we came, at least `least` steps, until the robot can rise.
+local function backtrack(least)
+  while #trail > 1 do
+    local k = trail[#trail - 1]
+    local dx, dy, dz = k % 1024 - 512 - M.pos.x, math.floor(k / 1024) % 1024 - 512 - M.pos.y, math.floor(k / 1048576) - 512 - M.pos.z
+    if math.abs(dx) + math.abs(dy) + math.abs(dz) ~= 1 then return false end
+    if dy == 0 then M.face(dx == 1 and 0 or dz == 1 and 1 or dx == -1 and 2 or 3) end
+    if not step(dy == 1 and sides.up or dy == -1 and sides.down or sides.front) then return false end
+    least = least - 1
+    if least <= 0 and dy ~= -1 and step(sides.up) then return true end
+  end
+  return false
+end
+
 function M.returnHome(plan, ctx)
   mayBridge = ctx.vertical ~= "up"
   local ok = walkHome(plan, ctx)
-  for _ = 1, 4 do
-    if ok or not leavePocket() then break end
+  for i = 1, 6 do -- a rise may end in another pocket: go back further every time
+    if ok or not (backtrack(i * i - i) or leavePocket()) then break end
     ok = walkHome(plan, ctx)
   end
   mayBridge = false
@@ -508,24 +591,8 @@ end
 
 function M.usedSlots() return invSize - M.freeSlots() end
 
-function M.dropJunk()
-  if not component.isAvailable("inventory_controller") then return 0 end
-  local ic = component.inventory_controller
-  local dropped, prev = 0, robot.select()
-  for slot = 1, invSize do
-    if not (tools and tools.isProtectedSlot(slot)) and robot.count(slot) > 0 then
-      local ok, stack = pcall(ic.getStackInInternalSlot, slot)
-      if ok and stack and stack.name and cfg.trashItems[stack.name] then
-        robot.select(slot)
-        if robot.dropDown() then dropped = dropped + 1 end
-      end
-    end
-  end
-  robot.select(prev)
-  return dropped
-end
-
-function M.dumpToChest()
+-- keepSlot = slot that stays on board (filler blocks for bridging)
+function M.dumpToChest(keepSlot)
   local side = cfg.chestSide or "back"
   local dropFn = (side == "up" and robot.dropUp) or (side == "down" and robot.dropDown) or robot.drop
   local checkSide = (side == "up" and sides.up) or (side == "down" and sides.down) or sides.front
@@ -545,7 +612,7 @@ function M.dumpToChest()
 
   local dumped, prev = 0, robot.select()
   for slot = 1, invSize do
-    if not (tools and tools.isProtectedSlot(slot)) and robot.count(slot) > 0 then
+    if slot ~= keepSlot and not (tools and tools.isProtectedSlot(slot)) and robot.count(slot) > 0 then
       robot.select(slot)
       if dropFn() then dumped = dumped + 1 end
     end

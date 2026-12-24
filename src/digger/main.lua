@@ -17,6 +17,21 @@ local component = require("component")
 local fs = require("filesystem")
 local os = require("os")
 
+-- Updaters older than 0.5.0 do not know these files: take them from the update floppy that is still inserted.
+for _, name in ipairs({ "loot", "charger", "autopilot" }) do
+  local dst = "/maxim/" .. name .. ".lua"
+  if not fs.exists(dst) and fs.mounts then
+    for _, path in fs.mounts() do
+      local src = path .. dst
+      if path:sub(1, 5) == "/mnt/" and fs.exists(src) and fs.copy(src, dst) then break end
+    end
+    if not fs.exists(dst) then
+      io.stderr:write("Missing " .. dst .. ": insert the update floppy and run its deploy.lua\n")
+      return
+    end
+  end
+end
+
 local ui = require("ui")
 local sound = require("sound")
 local cfg = require("config")
@@ -25,7 +40,15 @@ local tools = require("tools")
 computer.freeMemory()
 local tasks = require("tasks")
 local nav = require("nav")
+local loot = require("loot")
 computer.freeMemory()
+
+-- The autopilot is loaded only when a charger is saved or its screen is opened (RAM).
+local charger = {
+  ready = function() return false end, reserve = function() return 0 end, place = function() return nil end,
+  prepare = function(j) j.world, j.trip = nil, nil end, verifyPose = function() end,
+}
+local chargerHooks = nil
 
 local remote, remoteErr, curPlan, curPassInfo = nil, nil, nil, nil
 local curStateLabel = "IDLE"
@@ -91,6 +114,13 @@ local function ensureRemoteLoaded(forceLoad)
     remoteErr = tostring(mod or "load failed"):match("([^\r\n]+)") or "load failed"
   end
   return remote
+end
+
+local function loadCharger()
+  if charger.trip then return end
+  computer.freeMemory()
+  charger = require("charger")
+  charger.init(cfg, ui, sound, nav, chargerHooks)
 end
 
 local function saveCheckpoint()
@@ -163,8 +193,22 @@ local function goHome(task, plan)
   return true
 end
 
+-- Remote charger trip from the dock. Returns "ok" or a stop code.
+local function chargeTrip()
+  local yaw = nav.compassYaw()
+  nav.releaseRadar() -- RAM for the route planner
+  local res = charger.trip(job)
+  nav.setCompassYaw(yaw)
+  nav.reserve = charger.reserve(job)
+  if res ~= "noroute" then return res end
+  sound.alert()
+  if ui.modal("NO ROUTE TO CHARGER", { "The robot is back at the dock.", "Clear a way, or charge it here." }, { "RETRY", "ABORT" }, 60) == 2 then return "abort" end
+  return ui.batteryPct() < cfg.fullEnergyPct and chargeTrip() or "ok"
+end
+
 local function performHomeService(task, plan, passInfo, reason)
   local savedPose = nav.getPose()
+  if task.trashJunk then loot.dropJunk(true) end -- the chest gets useful items only
   addLog("Home: " .. reason)
   drawTelemetry(task, plan, passInfo, "TO HOME")
   if reason == "Low battery" then sound.lowBattery()
@@ -175,22 +219,32 @@ local function performHomeService(task, plan, passInfo, reason)
   job.trips = job.trips + 1; saveCheckpoint()
 
   drawTelemetry(task, plan, passInfo, "DUMPING")
-  local dumped, dumpSt = nav.dumpToChest()
-  while dumpSt == "no_chest" and nav.usedSlots() > 0 do
+  local dumped, dumpSt = nav.dumpToChest(task.trashJunk and loot.fillerSlot or nil)
+  while dumpSt == "no_chest" and nav.usedSlots() > tools.slotCount() + (loot.fillerSlot and 1 or 0) do
     addLog("Chest missing!")
     drawTelemetry(task, plan, passInfo, "NO CHEST")
     sound.alert()
     if ui.modal("CHEST MISSING", { "No container on " .. string.upper(cfg.chestSide) .. " side.", "Place chest at Home, then RETRY." }, { "RETRY", "ABORT" }) == 2 then
       return "abort"
     end
-    dumped, dumpSt = nav.dumpToChest()
+    dumped, dumpSt = nav.dumpToChest(task.trashJunk and loot.fillerSlot or nil)
   end
+  loot.reset()
   addLog("Dumped " .. dumped .. " stacks")
 
   -- Top up on every visit (saves whole trips). Only a low battery waits for a charger that is not working.
-  local lastE = computer.energy()
-  if ui.batteryPct() < cfg.fullEnergyPct then addLog("Charging -> " .. cfg.fullEnergyPct .. "%") end
-  while ui.batteryPct() < cfg.fullEnergyPct do
+  local lastE, topUp = computer.energy(), true
+  if reason == "Low battery" and charger.ready(job) then
+    os.sleep(1.5)
+    if computer.energy() <= lastE then -- no charger at the dock: use the saved one
+      local res = chargeTrip()
+      if res ~= "ok" then return res end
+      topUp = false
+    end
+    lastE = computer.energy()
+  end
+  if topUp and ui.batteryPct() < cfg.fullEnergyPct then addLog("Charging -> " .. cfg.fullEnergyPct .. "%") end
+  while topUp and ui.batteryPct() < cfg.fullEnergyPct do
     drawTelemetry(task, plan, passInfo, "CHARGING")
     local k = ui.waitKey(1.0)
     local rc = popRemoteCmd()
@@ -265,7 +319,10 @@ local function runTask(task)
   -- Inventory / battery / tool check: "ok" or a stop code
   local function checkService()
     local free = nav.freeSlots()
-    if task.trashJunk and free <= cfg.minFreeSlots then nav.dropJunk(); free = nav.freeSlots() end
+    if task.trashJunk and free <= cfg.minFreeSlots then
+      if loot.dropJunk(false) < 4 then loot.dropJunk(true) end -- full stacks first: most room per throw
+      free = nav.freeSlots()
+    end
     if nav.needsLowEnergyReturn() then return service("Low battery") end
     if free <= cfg.minFreeSlots then return service("Inventory full") end
     if nav.blocksDug - lastDurDug >= 90 then
@@ -304,6 +361,10 @@ local function runTask(task)
     tools.equipKind("soft", cfg.minToolDurability, 3)
   end
 
+  nav.onLearn = function(info, kind)
+    addLog((info.name:match(":(.+)$") or info.name) .. " -> " .. (kind == "soft" and "SHOVEL" or kind == "stone" and "HAMMER" or "1x1"))
+  end
+
   while true do
     -- Fresh layer: cheapest serpentine from here. Interrupted layer: the very same serpentine (saved key).
     local fresh = job.laneIdx == 0 and job.stepIdx == 0
@@ -319,7 +380,7 @@ local function runTask(task)
     ctx.passIdx = job.passIdx
     nav.setPass(plan, passInfo, up)
     local final, stop = false, nil
-    local partial = not fresh or not nav.isCompassCalibrated() -- leftovers of an interrupted layer are not in memory
+    local partial = false -- some lane could not be finished: look at the layer again after the cleanup
 
     -- Bedrock in the walking row: walk one row higher for the rest of the layer and make it the last one.
     -- At most one row above the layer: that level is already open, so 3x3 swings down finish the bumpy floor.
@@ -374,6 +435,7 @@ local function runTask(task)
               local left = math.abs(tx - nav.pos.x) + math.abs(tz - nav.pos.z)
               ok, err = nav.advance(d, seg.wide, passInfo, left == 1)
               if not ok and err == "bedrock" and raise() then ok = true end
+              if not ok and err == "hard" then ok = nav.goTo(tx, passInfo.walkY, tz) end -- walk around it
             end
           end
           if not ok then
@@ -388,9 +450,17 @@ local function runTask(task)
             local s = s0
             while s < s1 do
               if ahead == "bedrock" and not raise() then break end
-              ok, ahead = nav.advance(dir, seg.wide, passInfo, s + 1 == s1)
+              local n = 1
+              if ahead == "hard" then
+                -- Unbreakable but not bedrock (warded, too hard): climb over it, the lane goes on behind it
+                n, partial = 2, true
+                if s + 2 > s1 or not nav.hop(dir) then break end
+                ok, ahead = true, nav.work(dir, seg.wide, passInfo, s + 2 == s1)
+              else
+                ok, ahead = nav.advance(dir, seg.wide, passInfo, s + 1 == s1)
+              end
               if ok then
-                s = s + 1
+                s = s + n
                 job.stepIdx = s
                 stop = housekeeping()
                 if stop ~= "ok" then return STOP[stop] end
@@ -398,7 +468,7 @@ local function runTask(task)
                 if nav.pos.x ~= cx or nav.pos.z ~= cz or nav.pos.y ~= passInfo.walkY then
                   partial = true; break -- could not get back into this lane after a home trip
                 end
-              elseif ahead ~= "bedrock" then
+              elseif ahead ~= "bedrock" and ahead ~= "hard" then
                 addLog("Blocked: " .. tostring(ahead)); partial = true; break
               end
             end
@@ -409,9 +479,9 @@ local function runTask(task)
     fresh = false
 
     -- Leftovers (other material, cave edges). The bumpy bedrock floor is best effort: 3+ blocks per swing only.
-    if final then partial = false end
+    -- Every layer is scanned once more when its lanes are done, so nothing is taken for granted.
     for _ = 1, 3 do
-      if partial then nav.surveyPass(plan, true) end
+      if not final then nav.surveyPass(plan, true) end
       if nav.leftCount() == 0 then break end
       drawTelemetry(task, plan, passInfo, "CLEANUP")
       if nav.atHome() then nav.moveToY(passInfo.walkY) end
@@ -419,7 +489,7 @@ local function runTask(task)
       local n, st = nav.cleanLeftovers(plan.aoe == 3 and passInfo.aoe3, addLog, housekeeping, final and 3 or 1)
       if st ~= "ok" then return STOP[st] end
       if n > 0 then addLog("Cleaned " .. n) end
-      if not partial then break end
+      if final or (n == 0 and not partial) then break end
     end
 
     if final then addLog("Bedrock reached"); return "done" end
@@ -460,8 +530,19 @@ end
 
 local function runQueue(isFresh)
   if #job.queue == 0 then return end
-  if isFresh then nav.setPose(0, 0, 0, 0); job.atHome = true end
+  if isFresh then nav.setPose(0, 0, 0, 0); job.atHome = true; charger.prepare(job, isFresh == "local") end
+  nav.reserve = charger.reserve(job)
   job.active = true; saveCheckpoint(); sound.taskStart()
+  if job.trip then
+    loadCharger() -- power was lost on the way to or from the charger
+    local res = chargeTrip()
+    if res == "stuck" or res == "abort" then
+      if res == "abort" then clearCheckpoint() end
+      sendTelem("IDLE", true); sound.alert()
+      ui.modal("JOB ABORTED", { res == "abort" and "Returned to Home." or "Autopilot found no way to the dock." }, { "OK" }, 10)
+      return
+    end
+  end
 
   while job.activeIdx <= #job.queue do
     local task = job.queue[job.activeIdx]
@@ -487,16 +568,17 @@ local function runQueue(isFresh)
       nav.releaseRadar()
       if res ~= "stuck" then clearCheckpoint() end
       curPlan, curPassInfo = nil, nil; sendTelem("IDLE", true); sound.alert()
-      ui.modal("JOB ABORTED", { res == "stuck" and "Stopped in the pit. Position is saved." or "Returned to Home." }, { "OK" }, 4)
+      ui.modal("JOB ABORTED", { res == "stuck" and "Stopped on the way. Position is saved." or "Returned to Home." }, { "OK" }, 4)
       return
     end
   end
 
   local lastTask = job.queue[#job.queue]
+  if lastTask.trashJunk then loot.dropJunk(true) end
   job.passIdx = math.max(2, job.passIdx)
   local home = goHome(lastTask, curPlan or tasks.buildScanPlan(lastTask, tools.getMaxAoe()))
   nav.releaseRadar()
-  if home then nav.dumpToChest(); clearCheckpoint() end
+  if home then nav.dumpToChest(lastTask.trashJunk and loot.fillerSlot or nil); loot.reset(); clearCheckpoint() end
   curPlan, curPassInfo = nil, nil; sendTelem("COMPLETE", true); sound.complete()
   ui.modal("TASKS COMPLETE", { "Cleared: " .. nav.blocksDug, "Trips: " .. job.trips }, { "OK" }, 6)
   sendTelem("IDLE", true)
@@ -507,7 +589,7 @@ local function showToolsScreen()
   while true do
     ensureRemoteLoaded(true)
     local isPaired = remote and remote.isPaired()
-    local actions = { isPaired and ("UNPAIR (" .. remote.baseName() .. ")") or "CONNECT TO COMPLEX", "RESCAN TOOLS", "SWAP TOOL", "DUMP TO CHEST", "CHECK UPDATE", "BACK" }
+    local actions = { isPaired and ("UNPAIR (" .. remote.baseName() .. ")") or "CONNECT TO COMPLEX", "RESCAN TOOLS", "SWAP TOOL", "DUMP TO CHEST", "CHARGER", "CHECK UPDATE", "BACK" }
     local w, h = ui.size()
     ui.header("SYSTEM & LINK", string.format("BAT:%3d%%", ui.batteryPct()))
     ui.box(1, 2, w, h - 3, "HARDWARE")
@@ -516,7 +598,7 @@ local function showToolsScreen()
     ui.text(3, 5, "Link : " .. (remote and remote.statusLine() or (hasRadioHw() and ("ERR: " .. tostring(remoteErr or "INIT")) or "NO RADIO")), false, w - 4)
     ui.hline(1, 6, w, "ACTIONS")
     for i = 1, #actions do ui.menuRow(3, 6 + i, w - 4, actions[i], "", sel == i, w - 8) end
-    ui.footer("Shift+Dig 1x1 active on edges", "[Up/Dn]Nav [Ent]Run [Q]Back")
+    ui.footer(charger.place() and "Charger: SAVED" or "Charger: NOT SET", "[Up/Dn]Nav [Ent]Run [Q]Back")
 
     local k = ui.waitKey(1.5); sendTelem("IDLE", false)
     if k == "remote_cmd" then return end
@@ -540,7 +622,8 @@ local function showToolsScreen()
       elseif sel == 2 then tools.inspectEquipped(); tools.scanInventory()
       elseif sel == 3 then tools.swapAlternate(cfg.minToolDurability)
       elseif sel == 4 then nav.dumpToChest()
-      elseif sel == 5 then checkMediaUpdate(true)
+      elseif sel == 5 then loadCharger(); charger.screen()
+      elseif sel == 6 then checkMediaUpdate(true)
       else return end
     end
   end
@@ -566,7 +649,7 @@ local function showQueueScreen()
     elseif (k == "delete" or k == "x") and #job.queue > 0 then table.remove(job.queue, sel); sel = math.max(1, math.min(sel, #job.queue))
     elseif k == "enter" and #job.queue > 0 then
       job.activeIdx = 1; job.passIdx = 1; job.laneIdx = 0; job.stepIdx = 0; job.trips = 0; nav.blocksDug = 0
-      runQueue(true); return
+      runQueue("local"); return
     elseif k == "q" or k == "back" then return end
   end
 end
@@ -578,7 +661,7 @@ local function cycle(list, cur, d)
 end
 
 local function mainMenu()
-  local draft = tasks.newTask({ mode = "quarry", width = 16, length = 16, height = 6, startY = 0, vertical = "down", origin = "bot_left", aoeMode = "auto", stepY = 3, trashJunk = false })
+  local draft = tasks.newTask({ mode = "quarry", width = 16, length = 16, height = 6, startY = 0, vertical = "down", origin = "bot_left", aoeMode = "auto", stepY = 3 })
   local sel, btnSel = 1, 1
   local BUTTONS = { "START", "+QUEUE", "QUEUE", "SYSTEM" }
 
@@ -623,7 +706,7 @@ local function mainMenu()
     table.insert(fields, { key = "startY", label = "Start Y",    val = string.format("< %3d >", draft.startY) })
     table.insert(fields, { key = "origin", label = "Origin",     val = "< " .. tasks.originLabel(draft.origin) .. " >" })
     table.insert(fields, { key = "aoe",    label = "Tool AoE",   val = (draft.aoeMode == "auto") and string.format("< AUTO (%dx%d) >", det, det) or ("< " .. string.upper(draft.aoeMode) .. " >") })
-    table.insert(fields, { key = "trash",  label = "Trash Junk", val = draft.trashJunk and "< ON >" or "< OFF >" })
+    table.insert(fields, { key = "trash",  label = "Keep Loot",  val = draft.trashJunk and "< ORES ONLY >" or "< EVERYTHING >" })
 
     local actionRow = #fields + 1
     if sel > actionRow then sel = actionRow end
@@ -659,7 +742,7 @@ local function mainMenu()
         if btnSel == 1 then
           job.queue = { tasks.newTask(draft) }
           job.activeIdx = 1; job.passIdx = 1; job.laneIdx = 0; job.stepIdx = 0; job.trips = 0; nav.blocksDug = 0
-          runQueue(true)
+          runQueue("local")
         elseif btnSel == 2 then table.insert(job.queue, tasks.newTask(draft))
         elseif btnSel == 3 then showQueueScreen()
         elseif btnSel == 4 then showToolsScreen() end
@@ -675,7 +758,21 @@ local function main()
   if not ok then io.stderr:write("UI init failed: " .. tostring(err) .. "\n"); return end
   sound.enabled = (cfg.soundEnabled ~= false)
   ui.setBuildLabel(getLocalVersionLabel())
-  tools.init(); nav.init(cfg, tools); computer.freeMemory()
+  tools.init(); nav.init(cfg, tools)
+  loot.init(cfg, tools, function(name) addLog("Kept unknown: " .. name) end)
+  chargerHooks = {
+    log = addLog, save = saveCheckpoint, popCmd = popRemoteCmd,
+    draw = function(st)
+      local t = job.active and job.queue[job.activeIdx] or nil
+      if t then drawTelemetry(t, curPlan, curPassInfo, st) else sendTelem(st, false) end
+    end,
+    avoid = function(x, z)
+      local b = curPlan and curPlan.bounds
+      return b ~= nil and tasks.inBoundsXZ(b, x, z) and not (x == 0 and z == 0)
+    end,
+  }
+  if fs.exists("/maxim/places.txt") then loadCharger() end
+  computer.freeMemory()
   ensureRemoteLoaded(false)
   checkMediaUpdate(false)
   sendTelem("BOOT", true)
@@ -686,12 +783,12 @@ local function main()
     local sp = saved.pose or { x = 0, y = 0, z = 0, dir = 0 }
     if saved.atHome then
       if ui.modal("RESUME TASK", { tasks.formatSummary(activeTask), string.format("At Home. P%d L%d", saved.passIdx or 1, (saved.laneIdx or 0) + 1) }, { "RESUME", "DISCARD" }, cfg.autoResumeSec) == 1 then
-        job = saved; nav.setPose(0, 0, 0, sp.dir); nav.blocksDug = job.blocksDug or 0; runQueue(false)
+        job = saved; nav.setPose(0, 0, 0, sp.dir); charger.verifyPose(job, true); nav.blocksDug = job.blocksDug or 0; runQueue(false)
       else clearCheckpoint() end
     else
       local c = ui.modal("RESUME TASK", { tasks.formatSummary(activeTask), string.format("Pos X:%d Y:%d Z:%d P%d", sp.x, sp.y, sp.z, saved.passIdx or 1), "HERE=spot | HOME=dock" }, { "HERE", "HOME", "DISCARD" }, cfg.autoResumeSec)
-      if c == 1 then job = saved; nav.setPose(sp.x, sp.y, sp.z, sp.dir); nav.setCompassYaw(saved.yaw); nav.blocksDug = job.blocksDug or 0; runQueue(false)
-      elseif c == 2 then job = saved; nav.setPose(0, 0, 0, 0); job.atHome = true; nav.blocksDug = job.blocksDug or 0; runQueue(false)
+      if c == 1 then job = saved; nav.setPose(sp.x, sp.y, sp.z, sp.dir); nav.setCompassYaw(saved.yaw); charger.verifyPose(job); nav.blocksDug = job.blocksDug or 0; runQueue(false)
+      elseif c == 2 then job = saved; nav.setPose(0, 0, 0, 0); job.atHome = true; charger.prepare(job, true); nav.blocksDug = job.blocksDug or 0; runQueue(false)
       else clearCheckpoint() end
     end
   end

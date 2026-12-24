@@ -29,7 +29,9 @@ return {
   -- Persistent state file path on robot HDD
   statePath = "/maxim/digger_state.lua",
 
-  -- Blocks dropped when "Trash Junk" is enabled on a task
+  -- "Keep Loot: ORES ONLY" throws stone, dirt & co. away by itself (loot.lua). These two lists have the last word:
+  -- item id or displayed name; keepItems wins over trashItems. Example: ["chisel:marble2"] = true
+  keepItems = {},
   trashItems = {
     ["minecraft:cobblestone"] = true,
     ["minecraft:dirt"] = true,
