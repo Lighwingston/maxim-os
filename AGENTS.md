@@ -104,4 +104,4 @@
 
 ## Latest change
 
-Shipped `BUILD 0.3.4`: fixed pairing modal closing & post-pair OFFLINE status (2s auto-close on robot `LINK ESTABLISHED` modal + duplicate beacon purge + 4s heartbeat ping & 18s timeout), added dedicated `2: UPDATES` tab in `COMPLEX` with direct GitHub online update & floppy writer (`updater.lua`), switched UI accent to Industrial Yellow (`#F5B800`) with `[!]` red/amber danger badges and modals, and replaced `@^` map symbols with true square solid-color blocks (black unit square inside blue zone).
+Shipped `BUILD 0.3.5`: fixed robot reconnect after picking up & re-placing (persistent `unitId` + HMAC lookup + broadcast signed `PING` when offline or pressing `[G] Ping`, auto-healing new computer/modem UUIDs in `paired.lua`), and eliminated `COMPLEX` screen flickering by switching to dirty-flag in-place redraws (no full `ui.clear()` every second).

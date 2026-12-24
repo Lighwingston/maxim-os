@@ -128,12 +128,13 @@ local function rawTransmit(targetAddr, viaTunnel, rawStr)
   return sent
 end
 
-function M.sendPacket(targetAddr, viaTunnel, pktType, body, secret, sessionId)
+function M.sendPacket(targetAddr, viaTunnel, pktType, body, secret, sessionId, unitId)
   txSeq = txSeq + 1
   local inner = {
     v = 1,
     t = pktType,
     src = computer.address(),
+    uid = unitId,
     sid = sessionId or 0,
     seq = txSeq,
     b = body or {},
@@ -165,6 +166,7 @@ function M.parseModemEvent(ev, localAddr, senderAddr, port, dist, payload)
   return {
     type = inner.t,
     src = inner.src or senderAddr,
+    uid = inner.uid,
     senderAddr = senderAddr,
     localAddr = localAddr,
     viaTunnel = viaTunnel,

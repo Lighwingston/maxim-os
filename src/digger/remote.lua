@@ -102,7 +102,7 @@ function M.sendTelemetry(job, curPlan, curPassInfo, logs, stateLabel, force)
     minZ = b and b.minZ or 0, maxZ = b and b.maxZ or 0,
     walkY = curPassInfo and curPassInfo.walkY or nav.pos.y,
     logs = logTail,
-  }, pairCfg.secret, SESSION_ID)
+  }, pairCfg.secret, SESSION_ID, pairCfg.unitId)
 end
 
 local getSnapshotFn = nil
@@ -110,11 +110,15 @@ local getSnapshotFn = nil
 local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
   local pkt = net.parseModemEvent(ev, localAddr, senderAddr, port, dist, payload)
   if not pkt or not M.isPaired() then return nil end
-  if (not pkt.viaTunnel) and pkt.src ~= pairCfg.baseAddr then return nil end
   if not pkt.verify(pairCfg.secret, pkt.type == "CMD") then return nil end
 
+  -- Auto-heal route if Base PC modem/tunnel changed
+  local changed = (pairCfg.viaTunnel ~= pkt.viaTunnel)
+    or ((not pkt.viaTunnel) and pkt.senderAddr and pairCfg.baseModem ~= pkt.senderAddr)
   pairCfg.viaTunnel = pkt.viaTunnel
   if not pkt.viaTunnel and pkt.senderAddr then pairCfg.baseModem = pkt.senderAddr end
+  if changed then net.saveStore(pairCfg) end
+
   if pkt.type == "PING" then
     if getSnapshotFn then getSnapshotFn(true) end
     return nil
@@ -133,7 +137,7 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
       return nil
     end
     table.insert(remoteCmdQueue, pkt.body or {})
-    net.sendPacket(pairCfg.baseModem or pairCfg.baseAddr, pairCfg.viaTunnel, "ACK", { cmd = cmd, ok = true }, pairCfg.secret, SESSION_ID)
+    net.sendPacket(pairCfg.baseModem or pairCfg.baseAddr, pairCfg.viaTunnel, "ACK", { cmd = cmd, ok = true }, pairCfg.secret, SESSION_ID, pairCfg.unitId)
     return "remote_cmd"
   end
   return nil
@@ -149,7 +153,7 @@ end
 
 function M.unpair()
   if M.isPaired() then
-    net.sendPacket(pairCfg.baseModem or pairCfg.baseAddr, pairCfg.viaTunnel, "UNPAIR", {}, pairCfg.secret, SESSION_ID)
+    net.sendPacket(pairCfg.baseModem or pairCfg.baseAddr, pairCfg.viaTunnel, "UNPAIR", {}, pairCfg.secret, SESSION_ID, pairCfg.unitId)
   end
   pairCfg = {}
   net.saveStore(pairCfg)
@@ -179,6 +183,7 @@ function M.runPairing()
     if b.target ~= computer.address() or b.nonce ~= nonce then return nil end
     if b.auth ~= net.sign(pin .. ":" .. nonce, tostring(b.secret or "")) then return nil end
     accepted = {
+      unitId = b.unitId or computer.address(),
       baseAddr = pkt.src,
       baseModem = pkt.senderAddr,
       baseName = b.baseName or "COMPLEX",
@@ -215,7 +220,7 @@ function M.runPairing()
   if accepted then
     pairCfg = accepted
     net.saveStore(pairCfg)
-    net.sendPacket(pairCfg.baseModem or pairCfg.baseAddr, pairCfg.viaTunnel, "PAIR_DONE", { name = pairCfg.robotName }, pairCfg.secret, SESSION_ID)
+    net.sendPacket(pairCfg.baseModem or pairCfg.baseAddr, pairCfg.viaTunnel, "PAIR_DONE", { name = pairCfg.robotName }, pairCfg.secret, SESSION_ID, pairCfg.unitId)
     if onLog then onLog("Paired -> " .. pairCfg.baseName) end
     if getSnapshotFn then getSnapshotFn(true) end
     sound.complete()

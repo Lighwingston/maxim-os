@@ -328,114 +328,134 @@ end
 
 function M.showUnitDetail(ctx, unit)
   local ui, sound = ctx.ui, ctx.sound
-  ctx.pingUnit(unit)
+  ctx.pingUnit(unit, true)
+  local needFullClear = true
+  local dirty = true
+  local lastOnline = nil
+  local lastPing = computer.uptime()
+  local hitBtns = {}
 
   while true do
-    ctx.checkIncomingPairModal()
-    local w, h = ui.size()
+    if ctx.checkIncomingPairModal() then needFullClear = true; dirty = true end
+    local now = computer.uptime()
+    if (now - lastPing) >= 4.0 then
+      lastPing = now
+      ctx.pingUnit(unit, false)
+    end
+    if ctx.consumeDirty and ctx.consumeDirty() then dirty = true end
+
+    local online = (now - (unit.lastSeen or -999)) <= ctx.cfg.offlineTimeoutSec
+    if online ~= lastOnline then lastOnline = online; dirty = true end
+
     local t = unit.telem or {}
-    local online = (computer.uptime() - (unit.lastSeen or -999)) <= ctx.cfg.offlineTimeoutSec
     local st = online and (t.st or "IDLE") or "OFFLINE"
-    local alertTag, alertMsg, hasAlert = getAlertInfo(unit, online)
 
-    ui.clear()
-    ui.header("CONNECTIONS // " .. (unit.name or unit.addr:sub(1, 6)),
-      string.format("%s  |  PWR %3d%%", st, t.bat or 0))
+    if dirty or needFullClear then
+      if needFullClear then ui.clear(); needFullClear = false end
+      dirty = false
+      hitBtns = {}
 
-    local mapW = math.max(30, math.floor(w * 0.56))
-    local rightX = mapW + 1
-    local rightW = w - mapW
-    local panelH = h - 3
+      local w, h = ui.size()
+      local alertTag, alertMsg, hasAlert = getAlertInfo(unit, online)
 
-    drawTaskAreaMap(ui, unit, 1, 2, mapW, panelH, hasAlert and alertTag ~= "WARN")
+      ui.header("CONNECTIONS // " .. (unit.name or unit.addr:sub(1, 6)),
+        string.format("%s  |  PWR %3d%%", st, t.bat or 0))
 
-    ui.box(rightX, 2, rightW, panelH, "TELEMETRY", (hasAlert and alertTag ~= "WARN") and C_ERR or nil)
-    local rx, rw = rightX + 2, rightW - 4
+      local mapW = math.max(30, math.floor(w * 0.56))
+      local rightX = mapW + 1
+      local rightW = w - mapW
+      local panelH = h - 3
 
-    local pSteps = math.max(1, t.pSteps or 1)
-    local pDone = math.min(pSteps, t.pDone or 0)
-    local passRatio = (t.active and (pDone / pSteps)) or 0
-    local pIdx = t.pIdx or 1
-    local pTot = math.max(pIdx, t.pTot or 1)
-    local totalRatio = t.active and math.min(1, ((pIdx - 1) + passRatio) / math.max(1, pTot)) or 0
+      drawTaskAreaMap(ui, unit, 1, 2, mapW, panelH, hasAlert and alertTag ~= "WARN")
 
-    local areaW = (t.maxX or 0) - (t.minX or 0) + 1
-    local areaL = (t.maxZ or 0) - (t.minZ or 0) + 1
-    local passBlocksEst = areaW * areaL * ((t.aoe == 3) and 3 or 1)
-    local remBlocks = t.active and math.max(0, math.floor(passBlocksEst * (1 - passRatio) + 0.5)) or 0
+      ui.box(rightX, 2, rightW, panelH, "TELEMETRY", (hasAlert and alertTag ~= "WARN") and C_ERR or nil)
+      local rx, rw = rightX + 2, rightW - 4
 
-    local rowY = 3
-    if hasAlert then
-      local isCrit = (alertTag ~= "WARN")
-      ui.badge(rx, rowY, "!", isCrit and 0xFFFFFF or 0x000000, isCrit and C_ERR or C_YELLOW)
-      ui.colorText(rx + 4, rowY, padRight(" " .. alertMsg, rw - 4), isCrit and 0xFCA5A5 or C_YELLOW, isCrit and C_ERR_BG or C_BAR_BG, rw - 4)
-      rowY = rowY + 2
-    end
+      local pSteps = math.max(1, t.pSteps or 1)
+      local pDone = math.min(pSteps, t.pDone or 0)
+      local passRatio = (t.active and (pDone / pSteps)) or 0
+      local pIdx = t.pIdx or 1
+      local pTot = math.max(pIdx, t.pTot or 1)
+      local totalRatio = t.active and math.min(1, ((pIdx - 1) + passRatio) / math.max(1, pTot)) or 0
 
-    local stColor = (not online and C_ERR) or ((st == "DIGGING" or st == "MOVING") and C_YELLOW) or C_OK
-    ui.text(rx, rowY, "Unit  : " .. padRight(unit.name or "UNIT", 16), false, rw)
-    ui.colorText(rx + 25, rowY, "[" .. st .. "]", stColor, C_BG, math.max(0, rw - 25))
-    ui.text(rx, rowY + 1, string.format("Task  : %s", t.task or "NONE"), false, rw)
-    ui.text(rx, rowY + 2, string.format("Coords: X:%-4d Y:%-4d Z:%-4d", t.x or 0, t.y or 0, t.z or 0), false, rw)
-    ui.text(rx, rowY + 3, string.format("Power : %3d%%      Tool : %s", t.bat or 0, t.tool or "---"), false, rw)
-    ui.text(rx, rowY + 4, string.format("Cargo : %2d free   Dug  : %-6d Trips:%d", t.free or 0, t.dug or 0, t.trips or 0), false, rw)
+      local areaW = (t.maxX or 0) - (t.minX or 0) + 1
+      local areaL = (t.maxZ or 0) - (t.minZ or 0) + 1
+      local passBlocksEst = areaW * areaL * ((t.aoe == 3) and 3 or 1)
+      local remBlocks = t.active and math.max(0, math.floor(passBlocksEst * (1 - passRatio) + 0.5)) or 0
 
-    local barW = math.max(8, rw - 16)
-    local pRow = rowY + 6
-    ui.text(rx, pRow,     string.format("Pass %2d:", pIdx), false, 8)
-    ui.progressBar(rx + 8, pRow, barW, passRatio)
-    ui.text(rx, pRow + 1, "Total  :", false, 8)
-    ui.progressBar(rx + 8, pRow + 1, barW, totalRatio)
-    ui.dimText(rx, pRow + 2, string.format("Remaining: ~%d blk  |  Pass %d/%d", remBlocks, pIdx, pTot), rw)
-
-    local ctlH = pRow + 4
-    ui.hline(rightX, ctlH, rightW, "CONTROLS")
-    local btns1 = {
-      { key = "space", lbl = (st == "HOLD" or st == "PAUSED") and "[Spc] RESUME" or "[Spc] HOLD", fg = C_YELLOW },
-      { key = "p",     lbl = "[P] DOCK",   fg = C_YELLOW },
-      { key = "h",     lbl = "[H] ABORT",  fg = C_ERR },
-    }
-    local btns2 = {
-      { key = "n", lbl = "[N] TASK",   fg = C_FG },
-      { key = "d", lbl = "[D] DUMP",   fg = C_FG },
-      { key = "r", lbl = "[R] RENAME", fg = C_FG },
-    }
-    local hitBtns = {}
-    local function drawBtnRow(yPos, list)
-      local cx = rx
-      for i = 1, #list do
-        local b = list[i]
-        ui.colorText(cx, yPos, b.lbl, b.fg, C_BAR_BG, rw - (cx - rx))
-        table.insert(hitBtns, { y = yPos, x1 = cx, x2 = cx + #b.lbl - 1, key = b.key })
-        cx = cx + #b.lbl + 2
+      local rowY = 3
+      if hasAlert then
+        local isCrit = (alertTag ~= "WARN")
+        ui.badge(rx, rowY, "!", isCrit and 0xFFFFFF or 0x000000, isCrit and C_ERR or C_YELLOW)
+        ui.colorText(rx + 4, rowY, padRight(" " .. alertMsg, rw - 4), isCrit and 0xFCA5A5 or C_YELLOW, isCrit and C_ERR_BG or C_BAR_BG, rw - 4)
+        rowY = rowY + 2
       end
-    end
-    drawBtnRow(ctlH + 1, btns1)
-    drawBtnRow(ctlH + 2, btns2)
 
-    local logH = ctlH + 4
-    ui.hline(rightX, logH, rightW, "LOG")
-    local logs = t.logs or {}
-    local maxLogs = (2 + panelH - 2) - (logH + 1)
-    local startIdx = math.max(1, #logs - maxLogs + 1)
-    local lRow = logH + 1
-    if #logs == 0 then
-      ui.dimText(rx, lRow, "No entries.", rw)
-    else
-      for i = startIdx, #logs do
-        if lRow <= panelH then
-          ui.dimText(rx, lRow, "> " .. tostring(logs[i]), rw)
-          lRow = lRow + 1
+      local stColor = (not online and C_ERR) or ((st == "DIGGING" or st == "MOVING") and C_YELLOW) or C_OK
+      ui.text(rx, rowY, "Unit  : " .. padRight(unit.name or "UNIT", 16), false, rw)
+      ui.colorText(rx + 25, rowY, "[" .. st .. "]", stColor, C_BG, math.max(0, rw - 25))
+      ui.text(rx, rowY + 1, string.format("Task  : %s", t.task or "NONE"), false, rw)
+      ui.text(rx, rowY + 2, string.format("Coords: X:%-4d Y:%-4d Z:%-4d", t.x or 0, t.y or 0, t.z or 0), false, rw)
+      ui.text(rx, rowY + 3, string.format("Power : %3d%%      Tool : %s", t.bat or 0, t.tool or "---"), false, rw)
+      ui.text(rx, rowY + 4, string.format("Cargo : %2d free   Dug  : %-6d Trips:%d", t.free or 0, t.dug or 0, t.trips or 0), false, rw)
+
+      local barW = math.max(8, rw - 16)
+      local pRow = rowY + 6
+      ui.text(rx, pRow,     string.format("Pass %2d:", pIdx), false, 8)
+      ui.progressBar(rx + 8, pRow, barW, passRatio)
+      ui.text(rx, pRow + 1, "Total  :", false, 8)
+      ui.progressBar(rx + 8, pRow + 1, barW, totalRatio)
+      ui.dimText(rx, pRow + 2, string.format("Remaining: ~%d blk  |  Pass %d/%d", remBlocks, pIdx, pTot), rw)
+
+      local ctlH = pRow + 4
+      ui.hline(rightX, ctlH, rightW, "CONTROLS")
+      local btns1 = {
+        { key = "space", lbl = (st == "HOLD" or st == "PAUSED") and "[Spc] RESUME" or "[Spc] HOLD", fg = C_YELLOW },
+        { key = "p",     lbl = "[P] DOCK",   fg = C_YELLOW },
+        { key = "h",     lbl = "[H] ABORT",  fg = C_ERR },
+      }
+      local btns2 = {
+        { key = "n", lbl = "[N] TASK",   fg = C_FG },
+        { key = "d", lbl = "[D] DUMP",   fg = C_FG },
+        { key = "r", lbl = "[R] RENAME", fg = C_FG },
+      }
+      local function drawBtnRow(yPos, list)
+        local cx = rx
+        for i = 1, #list do
+          local b = list[i]
+          ui.colorText(cx, yPos, b.lbl, b.fg, C_BAR_BG, rw - (cx - rx))
+          table.insert(hitBtns, { y = yPos, x1 = cx, x2 = cx + #b.lbl - 1, key = b.key })
+          cx = cx + #b.lbl + 2
         end
       end
+      drawBtnRow(ctlH + 1, btns1)
+      drawBtnRow(ctlH + 2, btns2)
+
+      local logH = ctlH + 4
+      ui.hline(rightX, logH, rightW, "LOG")
+      local logs = t.logs or {}
+      local maxLogs = (2 + panelH - 2) - (logH + 1)
+      local startIdx = math.max(1, #logs - maxLogs + 1)
+      local lRow = logH + 1
+      if #logs == 0 then
+        ui.dimText(rx, lRow, "No entries.", rw)
+      else
+        for i = startIdx, #logs do
+          if lRow <= panelH then
+            ui.dimText(rx, lRow, "> " .. tostring(logs[i]), rw)
+            lRow = lRow + 1
+          end
+        end
+      end
+
+      ui.footer(
+        string.format("LINK: %s  |  ID: %s", unit.viaTunnel and "TUNNEL" or "WIRELESS", (unit.addr or ""):sub(1, 13)),
+        "[Spc]Hold/Res [P]Dock [H]Abort [N]Task [D]Dump [R]Rename [G]Ping [Q]Back"
+      )
     end
 
-    ui.footer(
-      string.format("LINK: %s  |  ID: %s", unit.viaTunnel and "TUNNEL" or "WIRELESS", (unit.addr or ""):sub(1, 13)),
-      "[Spc]Hold/Res [P]Dock [H]Abort [N]Task [D]Dump [R]Rename [Q]Back"
-    )
-
     local k, tx, ty = ui.waitKey(1.0)
+    if k ~= nil then dirty = true end
     if k == "touch" then
       for i = 1, #hitBtns do
         local hb = hitBtns[i]
@@ -455,14 +475,15 @@ function M.showUnitDetail(ctx, unit)
       if ui.modal("ABORT OPERATION", { "Halt active task on " .. (unit.name or "unit") .. "?", "Unit will return to dock." }, { "ABORT", "CANCEL" }, nil, { danger = true }) == 1 then
         sound.alert(); ctx.sendCmd(unit, { cmd = "ABORT" })
       end
+      needFullClear = true
     elseif k == "d" then
       sound.confirm(); ctx.sendCmd(unit, { cmd = t.active and "SERVICE" or "DUMP" })
     elseif k == "n" then
-      sound.confirm(); promptRemoteTaskModal(ui, sound, unit, ctx.sendCmd)
+      sound.confirm(); promptRemoteTaskModal(ui, sound, unit, ctx.sendCmd); needFullClear = true
     elseif k == "r" then
-      sound.confirm(); promptRenameModal(ui, sound, unit, ctx.sendCmd, ctx.saveFleet)
+      sound.confirm(); promptRenameModal(ui, sound, unit, ctx.sendCmd, ctx.saveFleet); needFullClear = true
     elseif k == "g" then
-      ctx.pingUnit(unit)
+      sound.confirm(); ctx.pingUnit(unit, true)
     end
   end
 end

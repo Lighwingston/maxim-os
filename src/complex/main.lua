@@ -1,5 +1,6 @@
--- MAXIM-ELECTRONICS // COMPLEX Base Control System v1.2
+-- MAXIM-ELECTRONICS // COMPLEX Base Control System v1.3
 -- Industrial Yellow/Black Tier 3 Terminal. Modules: CONNECTIONS | UPDATES.
+-- Flicker-free dirty-flag renderer + self-healing wireless routing across robot pick-up/re-place!
 
 do
   local fs = require("filesystem")
@@ -30,9 +31,10 @@ local C_DIM    = 0x7A7A7A
 local C_FG     = 0xE6E6E6
 
 local SESSION_ID = math.floor((computer.uptime() * 1000) % 1000000)
-local fleetStore = { units = {} }
+local fleetStore = { units = {} } -- unitId -> { id, addr, modemAddr, name, unit, secret, viaTunnel, lastSeen, telem }
 local pendingPairs = {}
-local updateCache = nil -- { checkedAt, localVer, onlineInfo, mediaInfo, err }
+local updateCache = nil
+local uiDirty = true
 
 local function getLocalVersionLabel()
   local ok, v = pcall(dofile, "/maxim/version.lua")
@@ -64,13 +66,15 @@ local function refreshUpdateStatus()
       floppyMount = upd.findWritableFloppy(),
     }
   end)
+  uiDirty = true
 end
 
 local function saveFleet()
   local diskTbl = { units = {} }
-  for addr, u in pairs(fleetStore.units) do
-    diskTbl.units[addr] = {
-      addr = addr, modemAddr = u.modemAddr, name = u.name, unit = u.unit or "DIGGER",
+  for id, u in pairs(fleetStore.units) do
+    diskTbl.units[id] = {
+      id = id, addr = u.addr or id, modemAddr = u.modemAddr,
+      name = u.name, unit = u.unit or "DIGGER",
       secret = u.secret, viaTunnel = u.viaTunnel == true,
     }
   end
@@ -81,12 +85,13 @@ local function loadFleet()
   local raw = net.loadStore({ units = {} })
   fleetStore = { units = {} }
   if type(raw.units) == "table" then
-    for addr, u in pairs(raw.units) do
+    for id, u in pairs(raw.units) do
       if type(u) == "table" and u.secret then
-        fleetStore.units[addr] = {
-          addr = addr,
+        fleetStore.units[id] = {
+          id = id,
+          addr = u.addr or id,
           modemAddr = u.modemAddr,
-          name = u.name or ("UNIT-" .. tostring(addr):sub(1, 4):upper()),
+          name = u.name or ("UNIT-" .. tostring(id):sub(1, 4):upper()),
           unit = u.unit or "DIGGER",
           secret = u.secret,
           viaTunnel = u.viaTunnel == true,
@@ -105,18 +110,26 @@ local function getUnitList()
   return list
 end
 
+local function isUnitOnline(u)
+  return (computer.uptime() - (u.lastSeen or -999)) <= (cfg.offlineTimeoutSec or 18)
+end
+
 local function sendCmd(unit, cmdBody)
   if not unit or not unit.secret then return false end
-  return net.sendPacket(unit.modemAddr or unit.addr, unit.viaTunnel, "CMD", cmdBody, unit.secret, SESSION_ID)
+  -- If unit is online, unicast to its current modem UUID; if offline/moved, broadcast signed packet so it auto-heals!
+  local dst = (not unit.viaTunnel and isUnitOnline(unit)) and unit.modemAddr or nil
+  return net.sendPacket(dst, unit.viaTunnel, "CMD", cmdBody, unit.secret, SESSION_ID)
 end
 
-local function pingUnit(unit)
+local function pingUnit(unit, forceBroadcast)
   if not unit or not unit.secret then return false end
-  return net.sendPacket(unit.modemAddr or unit.addr, unit.viaTunnel, "PING", {}, unit.secret, SESSION_ID)
+  -- Broadcast signed PING when offline or when user presses [G] Ping so re-placed robots (new modem UUID) reconnect instantly!
+  local dst = ((not forceBroadcast) and (not unit.viaTunnel) and isUnitOnline(unit)) and unit.modemAddr or nil
+  return net.sendPacket(dst, unit.viaTunnel, "PING", {}, unit.secret, SESSION_ID)
 end
 
-local function pingAllUnits()
-  for _, u in pairs(fleetStore.units) do pingUnit(u) end
+local function pingAllUnits(forceBroadcast)
+  for _, u in pairs(fleetStore.units) do pingUnit(u, forceBroadcast) end
 end
 
 local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
@@ -126,17 +139,19 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
   if pkt.type == "PAIR_REQ" then
     local b = pkt.body or {}
     if not b.pin or not b.nonce then return nil end
-    local existing = fleetStore.units[pkt.src]
-    if existing and existing.lastNonce == tostring(b.nonce) then
-      existing.modemAddr = pkt.senderAddr
-      existing.viaTunnel = pkt.viaTunnel == true
-      existing.lastSeen = computer.uptime()
-      local auth = net.sign(tostring(b.pin) .. ":" .. tostring(b.nonce), existing.secret)
-      net.sendPacket(pkt.senderAddr, pkt.viaTunnel, "PAIR_ACCEPT", {
-        target = pkt.src, nonce = b.nonce, secret = existing.secret, auth = auth,
-        baseName = cfg.baseName or "COMPLEX", assignedName = existing.name,
-      })
-      return nil
+    -- If we already accepted this exact pairing session (in-flight duplicate beacon), re-send PAIR_ACCEPT silently!
+    for _, existing in pairs(fleetStore.units) do
+      if (existing.addr == pkt.src or existing.id == pkt.src) and existing.lastNonce == tostring(b.nonce) then
+        existing.modemAddr = pkt.senderAddr
+        existing.viaTunnel = pkt.viaTunnel == true
+        existing.lastSeen = computer.uptime()
+        local auth = net.sign(tostring(b.pin) .. ":" .. tostring(b.nonce), existing.secret)
+        net.sendPacket(pkt.senderAddr, pkt.viaTunnel, "PAIR_ACCEPT", {
+          target = pkt.src, unitId = existing.id, nonce = b.nonce, secret = existing.secret, auth = auth,
+          baseName = cfg.baseName or "COMPLEX", assignedName = existing.name,
+        })
+        return nil
+      end
     end
     for i = 1, #pendingPairs do
       if pendingPairs[i].addr == pkt.src then
@@ -164,33 +179,51 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
     return "pair_req"
   end
 
-  local unit = fleetStore.units[pkt.src]
-  if not unit and pkt.viaTunnel then
+  -- Lookup unit by persistent `uid`, then `src`, then HMAC verification fallback (auto-heals if robot was broken & re-placed!)
+  local unit = (pkt.uid and fleetStore.units[pkt.uid]) or fleetStore.units[pkt.src]
+  if unit and not pkt.verify(unit.secret, false) then
+    unit = nil
+  end
+  if not unit then
     for _, cand in pairs(fleetStore.units) do
-      if pkt.verify(cand.secret, false) then unit = cand; break end
+      if pkt.verify(cand.secret, false) then
+        unit = cand
+        break
+      end
     end
   end
-  if not unit or not pkt.verify(unit.secret, false) then return nil end
+  if not unit then return nil end
+
+  local wasOnline = isUnitOnline(unit)
+  local routeChanged = (unit.viaTunnel ~= pkt.viaTunnel)
+    or ((not pkt.viaTunnel) and pkt.senderAddr and unit.modemAddr ~= pkt.senderAddr)
+    or (pkt.src and unit.addr ~= pkt.src)
 
   unit.lastSeen = computer.uptime()
   unit.viaTunnel = pkt.viaTunnel
+  if pkt.src then unit.addr = pkt.src end
   if not pkt.viaTunnel and pkt.senderAddr then unit.modemAddr = pkt.senderAddr end
+  if routeChanged then saveFleet() end
 
   if pkt.type == "TELEM" then
     unit.telem = pkt.body or {}
     if type(unit.telem.name) == "string" and #unit.telem.name > 0 then
       unit.name = unit.telem.name
     end
+    uiDirty = true
+    if not wasOnline then return "telem_wake" end
     return nil
   elseif pkt.type == "PAIR_DONE" then
     if unit.telem and (unit.telem.st == "LINKING" or unit.telem.st == "OFFLINE") then
       unit.telem.st = "IDLE"
     end
-    pingUnit(unit)
+    uiDirty = true
+    pingUnit(unit, false)
     return "pair_done"
   elseif pkt.type == "UNPAIR" then
-    fleetStore.units[unit.addr] = nil
+    fleetStore.units[unit.id] = nil
     saveFleet()
+    uiDirty = true
     return "unpaired"
   end
   return nil
@@ -210,23 +243,24 @@ local function checkIncomingPairModal()
     "Authorize connection?",
   }, { "ACCEPT", "DECLINE" })
 
-  -- Purge any duplicate beacons queued for this unit while the modal was open!
   for i = #pendingPairs, 1, -1 do
     if pendingPairs[i].addr == req.addr then table.remove(pendingPairs, i) end
   end
 
+  uiDirty = true
   if choice == 1 then
     local secret = net.randomHex(16)
     local auth = net.sign(req.pin .. ":" .. req.nonce, secret)
-    fleetStore.units[req.addr] = {
-      addr = req.addr, modemAddr = req.modemAddr, name = req.name, unit = req.unit,
+    local uid = req.addr
+    fleetStore.units[uid] = {
+      id = uid, addr = req.addr, modemAddr = req.modemAddr, name = req.name, unit = req.unit,
       secret = secret, viaTunnel = req.viaTunnel == true, lastNonce = req.nonce,
       lastSeen = computer.uptime(),
       telem = { name = req.name, unit = req.unit, st = "IDLE", bat = req.bat },
     }
     saveFleet()
     net.sendPacket(req.modemAddr, req.viaTunnel, "PAIR_ACCEPT", {
-      target = req.addr, nonce = req.nonce, secret = secret, auth = auth,
+      target = req.addr, unitId = uid, nonce = req.nonce, secret = secret, auth = auth,
       baseName = cfg.baseName or "COMPLEX", assignedName = req.name,
     })
     sound.complete()
@@ -307,67 +341,104 @@ local function runComplex()
   loadFleet()
   ui.setMessageHandler(onModemMessage)
   withUpdater(function(upd) upd.promptIfAvailable(ui, sound) end)
-  pingAllUnits()
+  pingAllUnits(true)
 
   local activeTab = 1 -- 1 = CONNECTIONS, 2 = UPDATES
   local selUnit = 1
   local selUpd = 1
   local lastPing = computer.uptime()
+  local lastOnlineSig = ""
+  local needFullClear = true
+  local rowMap, updActions, updHitRows = {}, nil, {}
 
   local ctx = {
     ui = ui, sound = sound, cfg = cfg,
     getUnitList = getUnitList,
     checkIncomingPairModal = checkIncomingPairModal,
     sendCmd = sendCmd, pingUnit = pingUnit, saveFleet = saveFleet,
+    consumeDirty = function() local d = uiDirty; uiDirty = false; return d end,
+    markDirty = function() uiDirty = true end,
   }
 
   while true do
-    checkIncomingPairModal()
+    if checkIncomingPairModal() then
+      needFullClear = true; uiDirty = true
+    end
+
     local now = computer.uptime()
-    if (now - lastPing) >= 4.0 then lastPing = now; pingAllUnits() end
+    if (now - lastPing) >= 4.0 then
+      lastPing = now
+      pingAllUnits(false)
+    end
 
     local list = getUnitList()
     if selUnit > #list then selUnit = math.max(1, #list) end
 
-    ui.clear()
-    ui.header(cfg.baseName or "COMPLEX", net.radioSummary())
+    -- Detect online/offline transitions without forcing unnecessary redraws every second!
+    local sigParts = {}
+    for i = 1, #list do
+      sigParts[i] = list[i].id .. ":" .. (isUnitOnline(list[i]) and "1" or "0")
+    end
+    local onlineSig = table.concat(sigParts, ",")
+    if onlineSig ~= lastOnlineSig then
+      lastOnlineSig = onlineSig
+      uiDirty = true
+    end
 
-    -- Tab bar: [ 1: CONNECTIONS ]  [ 2: UPDATES ]
-    local tab1 = " 1: CONNECTIONS "
-    local tab2 = " 2: UPDATES "
-    local t1x, t2x = 2, 2 + #tab1 + 2
-    ui.colorText(t1x, 2, tab1, activeTab == 1 and 0x000000 or C_FG, activeTab == 1 and C_YELLOW or C_BAR_BG)
-    ui.colorText(t2x, 2, tab2, activeTab == 2 and 0x000000 or C_FG, activeTab == 2 and C_YELLOW or C_BAR_BG)
+    if uiDirty or needFullClear then
+      if needFullClear then
+        ui.clear()
+        needFullClear = false
+      end
+      uiDirty = false
 
-    local rowMap, updActions, updHitRows = {}, nil, {}
-    if activeTab == 1 then
-      rowMap = connMod.drawConnectionsView(ctx, selUnit)
-      ui.footer(
-        string.format("UNITS: %d  |  RADIO: %s", #list, net.radioSummary()),
-        "[Ent/Click] Open  [G] Ping  [X] Disconnect  [Tab] Updates  [Q] Shell"
-      )
-    else
-      updActions, updHitRows = drawUpdatesView(selUpd)
-      ui.footer(
-        "Update COMPLEX directly from GitHub or write robot floppy",
-        "[Up/Dn] Select  [Ent/Click] Run  [Tab] Connections  [Q] Shell"
-      )
+      ui.header(cfg.baseName or "COMPLEX", net.radioSummary())
+
+      -- Tab bar (cleared cleanly in-place, never full-screen clear!)
+      local w = select(1, ui.size())
+      ui.colorText(1, 2, string.rep(" ", w), C_FG, C_BG)
+      local tab1 = " 1: CONNECTIONS "
+      local tab2 = " 2: UPDATES "
+      local t1x, t2x = 2, 2 + #tab1 + 2
+      ui.colorText(t1x, 2, tab1, activeTab == 1 and 0x000000 or C_FG, activeTab == 1 and C_YELLOW or C_BAR_BG)
+      ui.colorText(t2x, 2, tab2, activeTab == 2 and 0x000000 or C_FG, activeTab == 2 and C_YELLOW or C_BAR_BG)
+
+      if activeTab == 1 then
+        rowMap = connMod.drawConnectionsView(ctx, selUnit)
+        ui.footer(
+          string.format("UNITS: %d  |  RADIO: %s", #list, net.radioSummary()),
+          "[Ent/Click] Open  [G] Ping  [X] Disconnect  [Tab] Updates  [Q] Shell"
+        )
+      else
+        updActions, updHitRows = drawUpdatesView(selUpd)
+        ui.footer(
+          "Update COMPLEX directly from GitHub or write robot floppy",
+          "[Up/Dn] Select  [Ent/Click] Run  [Tab] Connections  [Q] Shell"
+        )
+      end
     end
 
     local k, tx, ty = ui.waitKey(1.0)
+    if k ~= nil then uiDirty = true end
+
     if k == "media_added" then
       os.sleep(0.3)
       withUpdater(function(upd) upd.promptIfAvailable(ui, sound) end)
       if activeTab == 2 then refreshUpdateStatus() end
+      needFullClear = true
     elseif k == "touch" and ty == 2 then
-      if tx >= t1x and tx < t1x + #tab1 then activeTab = 1; sound.confirm()
-      elseif tx >= t2x and tx < t2x + #tab2 then
+      local tab1 = " 1: CONNECTIONS "
+      local tab2 = " 2: UPDATES "
+      local t1x, t2x = 2, 2 + #tab1 + 2
+      if tx >= t1x and tx < t1x + #tab1 and activeTab ~= 1 then
+        activeTab = 1; sound.confirm()
+      elseif tx >= t2x and tx < t2x + #tab2 and activeTab ~= 2 then
         activeTab = 2; sound.confirm()
         if not updateCache then refreshUpdateStatus() end
       end
-    elseif k == "1" then
+    elseif k == "1" and activeTab ~= 1 then
       activeTab = 1; sound.confirm()
-    elseif k == "2" then
+    elseif k == "2" and activeTab ~= 2 then
       activeTab = 2; sound.confirm()
       if not updateCache then refreshUpdateStatus() end
     elseif k == "tab" then
@@ -377,26 +448,32 @@ local function runComplex()
       if cfg.confirmShellExit == false or ui.modal("OPENOS SHELL", { "Exit COMPLEX to shell?" }, { "YES", "NO" }) == 1 then
         break
       end
+      needFullClear = true
     elseif activeTab == 1 then
       if k == "touch" and rowMap[ty] then
         selUnit = rowMap[ty]; sound.confirm()
         connMod.showUnitDetail(ctx, list[selUnit])
+        needFullClear = true
       elseif k == "up" and #list > 0 then
         selUnit = (selUnit - 2) % #list + 1
       elseif k == "down" and #list > 0 then
         selUnit = selUnit % #list + 1
       elseif (k == "enter" or k == "space") and #list > 0 then
-        sound.confirm(); connMod.showUnitDetail(ctx, list[selUnit])
+        sound.confirm()
+        connMod.showUnitDetail(ctx, list[selUnit])
+        needFullClear = true
       elseif k == "g" then
-        sound.confirm(); pingAllUnits()
+        sound.confirm()
+        pingAllUnits(true) -- Force broadcast ping so re-placed robots reconnect immediately!
       elseif (k == "x" or k == "delete") and #list > 0 then
         local u = list[selUnit]
         if ui.modal("DISCONNECT", { "Remove " .. (u.name or "unit") .. "?" }, { "REMOVE", "CANCEL" }, nil, { danger = true }) == 1 then
           net.sendPacket(u.modemAddr or u.addr, u.viaTunnel, "UNPAIR", {}, u.secret, SESSION_ID)
-          fleetStore.units[u.addr] = nil; saveFleet()
+          fleetStore.units[u.id] = nil; saveFleet()
         end
+        needFullClear = true
       end
-    else
+    elseif updActions then
       if k == "touch" and updHitRows[ty] then
         selUpd = updHitRows[ty]; k = "enter"
       end
@@ -417,6 +494,7 @@ local function runComplex()
               upd.applyOnline(ui, sound, info, nil)
             end
           end)
+          needFullClear = true
         elseif act == "media" then
           withUpdater(function(upd)
             local info = upd.checkMedia()
@@ -426,6 +504,7 @@ local function runComplex()
               upd.applyFromMedia(ui, sound, info, false)
             end
           end)
+          needFullClear = true
         elseif act == "floppy" then
           withUpdater(function(upd)
             local mount = upd.findWritableFloppy()
@@ -438,6 +517,7 @@ local function runComplex()
               refreshUpdateStatus()
             end
           end)
+          needFullClear = true
         end
       end
     end
