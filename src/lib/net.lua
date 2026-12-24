@@ -6,7 +6,6 @@ local component = require("component")
 local computer = require("computer")
 local filesystem = require("filesystem")
 local serialization = require("serialization")
-local bit32 = require("bit32")
 
 local M = {}
 
@@ -26,7 +25,7 @@ local function toHex(s)
 end
 
 -- Fast, zero-dependency 64-bit keyed MAC (uses hardware Data Card SHA-256 when installed,
--- or compact Lua 5.2 bit32 FNV/DJB2 dual-mix fallback so 512KB robots never need extra cards!)
+-- or pure Lua 5.2/5.3-portable dual-mix hash so it works on both Lua 5.2 & 5.3 CPUs!)
 function M.sign(secret, payloadStr)
   local raw = tostring(secret or "") .. "|" .. tostring(payloadStr or "")
   if dataCard and dataCard.sha256 then
@@ -35,12 +34,11 @@ function M.sign(secret, payloadStr)
       return toHex(digest):sub(1, 16)
     end
   end
-  local h1, h2 = 0x811C9DC5, 0x01000193
+  local h1, h2 = 2166136261, 5381
   for i = 1, #raw do
     local b = string.byte(raw, i)
-    h1 = bit32.bxor(h1, b)
-    h1 = (h1 * 16777619) % 4294967296
-    h2 = ((h2 * 33) + bit32.bxor(b, i)) % 4294967296
+    h1 = ((h1 * 16777619) + b + i) % 4294967296
+    h2 = ((h2 * 33) + b * 17 + (h1 % 256)) % 4294967296
   end
   return string.format("%08x%08x", h1, h2)
 end

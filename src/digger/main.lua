@@ -27,7 +27,7 @@ local tasks = require("tasks")
 local nav = require("nav")
 computer.freeMemory()
 
-local remote, curPlan, curPassInfo = nil, nil, nil
+local remote, remoteErr, curPlan, curPassInfo = nil, nil, nil, nil
 local curStateLabel = "IDLE"
 local AOE_MODES = { "auto", "3x3", "1x1" }
 local logs = {}
@@ -72,16 +72,23 @@ local function popRemoteCmd()
   return remote and remote.popCmd() or nil
 end
 
+local function hasRadioHw()
+  return component.isAvailable("modem") or component.isAvailable("tunnel")
+end
+
 local function ensureRemoteLoaded(forceLoad)
   if remote then return remote end
-  if not (component.isAvailable("modem") or component.isAvailable("tunnel")) then return nil end
+  if not hasRadioHw() then remoteErr = "NO RADIO"; return nil end
   if (not forceLoad) and (not fs.exists("/maxim/paired.lua")) then return nil end
   computer.freeMemory()
   local ok, mod = pcall(require, "remote")
   if ok and mod then
     remote = mod
+    remoteErr = nil
     remote.init(ui, sound, tools, nav, addLog, function(f) sendTelem(curStateLabel, f) end)
     computer.freeMemory()
+  else
+    remoteErr = tostring(mod or "load failed"):match("([^\r\n]+)") or "load failed"
   end
   return remote
 end
@@ -490,7 +497,7 @@ local function showToolsScreen()
     ui.box(1, 2, w, h - 3, "HARDWARE")
     ui.text(3, 3, string.format("Inv:%s Geo:%s AoE:%dx%d", tools.hasController() and "OK" or "NO", nav.hasGeolyzer() and "OK" or "NO", tools.getMaxAoe(), tools.getMaxAoe()), false, w - 4)
     ui.text(3, 4, "Tool : " .. tools.statusText(), false, w - 4)
-    ui.text(3, 5, "Link : " .. (remote and remote.statusLine() or "NO RADIO"), false, w - 4)
+    ui.text(3, 5, "Link : " .. (remote and remote.statusLine() or (hasRadioHw() and ("ERR: " .. tostring(remoteErr or "INIT")) or "NO RADIO")), false, w - 4)
     ui.hline(1, 6, w, "ACTIONS")
     for i = 1, #actions do ui.menuRow(3, 6 + i, w - 4, actions[i], "", sel == i, w - 8) end
     ui.footer("Shift+Dig 1x1 active on edges", "[Up/Dn]Nav [Ent]Run [Q]Back")
@@ -504,7 +511,13 @@ local function showToolsScreen()
     elseif k == "enter" or k == "space" then
       sound.confirm()
       if sel == 1 then
-        if not remote then sound.alert(); ui.modal("NO RADIO", { "Install Wireless or Linked Card." }, { "OK" })
+        if not remote then
+          sound.alert()
+          if hasRadioHw() then
+            ui.modal("LINK MODULE ERROR", { tostring(remoteErr or "Failed to load remote.lua"), "Re-run floppy deploy/update." }, { "OK" })
+          else
+            ui.modal("NO RADIO", { "Install Wireless or Linked Card." }, { "OK" })
+          end
         elseif isPaired then
           if ui.modal("UNPAIR", { "Disconnect from " .. remote.baseName() .. "?" }, { "UNPAIR", "CANCEL" }) == 1 then remote.unpair() end
         else remote.runPairing() end

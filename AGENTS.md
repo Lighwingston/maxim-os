@@ -104,4 +104,4 @@
 
 ## Latest change
 
-Shipped `BUILD 0.3.1`: fixed `maxim_ui.lua` `gpu` upvalue ordering bug and 384KB robot startup OOM (lazy-loading `remote.lua` only when paired or opening `SYSTEM`, shrinking `digger/main.lua` by ~5.5 KB), added touch/click support + corporate color palette (`#102038` / `#38BDF8` / `#1D4ED8`), and redesigned `COMPLEX` into a clean single-tab `CONNECTIONS` list (unit + status + task only) with click/Enter opening the live blue zone map + red unit dot HUD.
+Shipped `BUILD 0.3.2`: removed `require("bit32")` from `src/lib/net.lua` so Wireless/Linked Card pairing works on both Lua 5.2 and Lua 5.3 OpenComputers CPUs (previously `pcall(require, "remote")` failed silently on Lua 5.3 CPUs and falsely showed `NO RADIO`), and added explicit error reporting in `digger/main.lua` if `remote.lua` ever fails to load.
