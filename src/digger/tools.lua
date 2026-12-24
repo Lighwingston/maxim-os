@@ -1,7 +1,7 @@
--- MAXIM-ELECTRONICS // Smart Tool Manager v2.0
+-- MAXIM-ELECTRONICS // Smart Tool Manager v3.0
 -- Auto-detects equipped & stored tools via Inventory Controller,
--- identifies 3x3 AoE tools (Thermal Foundation Hammer/Excavator) vs 1x1 tools,
--- protects tool slots from dumping, and auto-swaps stone <-> soft tools.
+-- supports O(1) in-memory slot tracking on swap, 3x3 vs 1x1 tool preference,
+-- and exact Geolyzer block-to-tool classification.
 
 local component = require("component")
 local robot = require("robot")
@@ -12,6 +12,9 @@ local ic = nil
 local currentType = "stone" -- "stone" | "soft" | "wood" | "unknown"
 local currentAoe = 1        -- 3 for 3x3 tools (Hammer/Excavator), 1 for 1x1 tools
 local currentLabel = "TOOL"
+local currentName = ""
+local currentDamage = 0
+local currentMaxDamage = 0
 local toolSlots = {}        -- slot -> { kind, aoe, name, label, damage, maxDamage }
 
 local STONE_PATTERNS = {
@@ -44,21 +47,31 @@ local SOFT_DROPS = {
   ["minecraft:flint"] = true,
 }
 
-local LIQUID_OR_AIR = {
+local PASSABLE_BLOCKS = {
   ["minecraft:air"] = true,
   ["minecraft:water"] = true,
   ["minecraft:flowing_water"] = true,
   ["minecraft:lava"] = true,
   ["minecraft:flowing_lava"] = true,
+  ["minecraft:tallgrass"] = true,
+  ["minecraft:double_plant"] = true,
+  ["minecraft:yellow_flower"] = true,
+  ["minecraft:red_flower"] = true,
+  ["minecraft:deadbush"] = true,
+  ["minecraft:vine"] = true,
+  ["minecraft:fire"] = true,
+  ["minecraft:snow_layer"] = true,
+  ["minecraft:brown_mushroom"] = true,
+  ["minecraft:red_mushroom"] = true,
 }
 
 -- Classify a Geolyzer analyze(side) result into exact required tool kind:
--- returns nil (air/liquid), "bedrock" (unbreakable), "soft" (shovel/excavator),
+-- returns nil (air/liquid/passable), "bedrock" (unbreakable), "soft" (shovel/excavator),
 -- "wood" (axe), or "stone" (hammer/pickaxe).
 function M.toolKindForBlock(info)
   if not info or not info.name then return nil end
   local name = string.lower(info.name)
-  if LIQUID_OR_AIR[name] then return nil end
+  if PASSABLE_BLOCKS[name] then return nil end
   if name == "minecraft:bedrock" or (info.hardness and info.hardness < 0) then
     return "bedrock"
   end
@@ -76,19 +89,19 @@ function M.toolKindForBlock(info)
 end
 
 -- Equip the exact right tool BEFORE swinging based on Geolyzer block info.
-function M.prepareForBlock(info, minDurability)
+function M.prepareForBlock(info, minDurability, preferAoe)
   local kind = M.toolKindForBlock(info)
   if not kind then return true, "clear" end
   if kind == "bedrock" then return false, "bedrock" end
   if kind == "wood" then
     if M.hasKind("wood", minDurability) then
-      M.equipKind("wood", minDurability)
+      M.equipKind("wood", minDurability, preferAoe)
     else
-      M.equipKind("stone", minDurability)
+      M.equipKind("stone", minDurability, preferAoe)
     end
     return true, "wood"
   end
-  M.equipKind(kind, minDurability)
+  M.equipKind(kind, minDurability, preferAoe)
   return true, kind
 end
 
@@ -187,6 +200,9 @@ function M.inspectEquipped()
         currentType = kind
         currentAoe = aoe
         currentLabel = stack.label or stack.name
+        currentName = stack.name or ""
+        currentDamage = stack.damage or 0
+        currentMaxDamage = stack.maxDamage or 0
       end
     end
     pcall(ic.equip) -- put tool right back
@@ -201,18 +217,20 @@ function M.scanInventory()
   if not ic then return toolSlots end
   local size = robot.inventorySize()
   for slot = 1, size do
-    local ok, stack = pcall(ic.getStackInInternalSlot, slot)
-    if ok and stack then
-      local kind, aoe = M.classifyItem(stack)
-      if kind then
-        toolSlots[slot] = {
-          kind = kind,
-          aoe = aoe,
-          name = stack.name,
-          label = stack.label or stack.name,
-          damage = stack.damage or 0,
-          maxDamage = stack.maxDamage or 0,
-        }
+    if robot.count(slot) > 0 then
+      local ok, stack = pcall(ic.getStackInInternalSlot, slot)
+      if ok and stack then
+        local kind, aoe = M.classifyItem(stack)
+        if kind then
+          toolSlots[slot] = {
+            kind = kind,
+            aoe = aoe,
+            name = stack.name or "",
+            label = stack.label or stack.name,
+            damage = stack.damage or 0,
+            maxDamage = stack.maxDamage or 0,
+          }
+        end
       end
     end
   end
@@ -234,21 +252,28 @@ function M.isProtectedSlot(slot)
   return toolSlots[slot] ~= nil
 end
 
--- Find a usable tool of targetKind in inventory (prefers 3x3 tools over 1x1)
-local function findToolSlot(targetKind, minDurability)
-  M.scanInventory()
+-- Find a usable tool of targetKind in cached toolSlots (O(1) table lookup, no world ticks).
+-- preferAoe: 3 prefers 3x3 tools, 1 prefers 1x1 tools (defaults to 3).
+local function findToolSlot(targetKind, minDurability, preferAoe)
   minDurability = minDurability or 0.04
+  preferAoe = preferAoe or 3
   local bestSlot, bestInfo = nil, nil
   for slot, info in pairs(toolSlots) do
-    if info.kind == targetKind then
+    if info.kind == targetKind and robot.count(slot) > 0 then
       local usable = true
       if info.maxDamage and info.maxDamage > 0 then
-        local rem = 1.0 - (info.damage / info.maxDamage)
+        local rem = 1.0 - ((info.damage or 0) / info.maxDamage)
         usable = (rem > minDurability)
       end
       if usable then
-        if not bestInfo or (info.aoe > bestInfo.aoe) then
+        if not bestInfo then
           bestSlot, bestInfo = slot, info
+        else
+          local infoMatch = (info.aoe == preferAoe)
+          local bestMatch = (bestInfo.aoe == preferAoe)
+          if infoMatch and not bestMatch then
+            bestSlot, bestInfo = slot, info
+          end
         end
       end
     end
@@ -256,36 +281,78 @@ local function findToolSlot(targetKind, minDurability)
   return bestSlot, bestInfo
 end
 
-function M.equipKind(targetKind, minDurability)
+function M.equipKind(targetKind, minDurability, preferAoe)
   if not ic then return false end
+  minDurability = minDurability or 0.04
+  preferAoe = preferAoe or 3
+
   if currentType == targetKind and M.hasToolEquipped() then
     local dur = M.getDurability()
-    if dur == nil or dur > (minDurability or 0.04) then
-      return true
+    local healthy = (dur == nil or dur > minDurability)
+    if healthy then
+      -- Already holding exact kind & preferred AoE -> zero-cost fast return
+      if currentAoe == preferAoe then
+        return true
+      end
+      -- Check if a better AoE match exists; if not, keep current tool
+      local betterSlot, betterInfo = findToolSlot(targetKind, minDurability, preferAoe)
+      if not betterSlot or betterInfo.aoe ~= preferAoe then
+        return true
+      end
     end
   end
-  local slot, info = findToolSlot(targetKind, minDurability)
+
+  local slot, info = findToolSlot(targetKind, minDurability, preferAoe)
   if not slot then
-    return false
+    -- Cache miss fallback: rescan once in case user inserted a new tool
+    M.scanInventory()
+    slot, info = findToolSlot(targetKind, minDurability, preferAoe)
+    if not slot then
+      return false
+    end
   end
+
+  -- Snapshot currently equipped tool durability before swapping into `slot`
+  local prevDur = M.getDurability()
+  local hadEquipped = M.hasToolEquipped()
+  local prevInfo = nil
+  if hadEquipped then
+    local estDmg = currentDamage
+    if prevDur and currentMaxDamage and currentMaxDamage > 0 then
+      estDmg = math.floor((1.0 - prevDur) * currentMaxDamage + 0.5)
+    end
+    prevInfo = {
+      kind = currentType,
+      aoe = currentAoe,
+      name = currentName,
+      label = currentLabel,
+      damage = estDmg,
+      maxDamage = currentMaxDamage,
+    }
+  end
+
   local prevSlot = robot.select()
   robot.select(slot)
   local ok, swapped = pcall(ic.equip)
+  robot.select(prevSlot)
+
   if ok and swapped then
-    currentType = targetKind
+    currentType = info.kind
     currentAoe = info.aoe or 1
     currentLabel = info.label or targetKind
-    M.scanInventory()
-    robot.select(prevSlot)
+    currentName = info.name or ""
+    currentDamage = info.damage or 0
+    currentMaxDamage = info.maxDamage or 0
+    -- O(1) cache update: old equipped tool is now sitting in `slot`
+    toolSlots[slot] = prevInfo
     return true
   end
-  robot.select(prevSlot)
   return false
 end
 
-function M.swapAlternate(minDurability)
+function M.swapAlternate(minDurability, preferAoe)
   local alt = (currentType == "stone") and "soft" or "stone"
-  return M.equipKind(alt, minDurability)
+  return M.equipKind(alt, minDurability, preferAoe)
 end
 
 function M.hasKind(targetKind, minDurability)
@@ -309,7 +376,7 @@ end
 
 -- Inspect ONLY the single slot whose count increased after a swing,
 -- and auto-switch Hammer <-> Excavator based on the actual block drop.
-function M.adaptFromPickup(prevCounts, minDurability)
+function M.adaptFromPickup(prevCounts, minDurability, preferAoe)
   if not ic or not prevCounts then return false end
   local size = robot.inventorySize()
   for slot = 1, size do
@@ -321,9 +388,9 @@ function M.adaptFromPickup(prevCounts, minDurability)
           local name = string.lower(stack.name)
           local isSoft = (SOFT_DROPS[name] == true)
           if isSoft and currentType ~= "soft" then
-            return M.equipKind("soft", minDurability)
+            return M.equipKind("soft", minDurability, preferAoe)
           elseif not isSoft and currentType == "soft" then
-            return M.equipKind("stone", minDurability)
+            return M.equipKind("stone", minDurability, preferAoe)
           end
         end
         return false
@@ -333,23 +400,23 @@ function M.adaptFromPickup(prevCounts, minDurability)
   return false
 end
 
-function M.ensureHealthy(minDurability)
+function M.ensureHealthy(minDurability, preferAoe)
   minDurability = minDurability or 0.04
   local dur = M.getDurability()
   if dur == nil then
     if ic and not M.hasToolEquipped() then
-      return M.equipKind("stone", minDurability) or M.equipKind("soft", minDurability)
+      return M.equipKind("stone", minDurability, preferAoe) or M.equipKind("soft", minDurability, preferAoe)
     end
     return true
   end
   if dur > minDurability then
     return true
   end
-  return M.equipKind(currentType, minDurability)
+  return M.equipKind(currentType, minDurability, preferAoe)
 end
 
 function M.statusText()
-  local tag = (currentType == "soft") and "SHV" or "HAM"
+  local tag = (currentType == "soft") and "SHV" or ((currentType == "wood") and "AXE" or "HAM")
   local aoeTag = (currentAoe == 3) and "3x3" or "1x1"
   local dur = M.getDurability()
   if dur then

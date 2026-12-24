@@ -1,10 +1,16 @@
--- MAXIM-ELECTRONICS // Navigation, Geolyzer 6-Side Vision & Safe Digging v3.0
+-- MAXIM-ELECTRONICS // Navigation, Geolyzer 6-Side Vision & Safe Digging v4.0
 -- Coordinate system: Home = (0, 0, 0), dir: 0=+X, 1=+Z, 2=-X, 3=-Z, y=vertical.
+-- Features:
+--   * Air-first returnHome / goToWork (transits through previously excavated layers)
+--   * Hover-free wall climbing along actual boundary shaft (0, y, 0) for corner origins
+--   * Turn-cost-sorted cell cleaning (0-turn Geolyzer pre-inspection, no 180-deg spins)
+--   * Lane-transition end-wall sweep & single-bump bedrock hop-over
 
 local robot = require("robot")
 local computer = require("computer")
 local component = require("component")
 local sides = require("sides")
+local tasks = require("tasks")
 
 local M = {}
 
@@ -34,7 +40,7 @@ function M.hasGeolyzer()
   return geo ~= nil
 end
 
--- Safe Geolyzer analyze on any robot-relative side (0 turns, zero noise)
+-- Safe Geolyzer analyze on any robot-relative side (0 turns, 0 ticks)
 function M.analyze(side)
   if not geo then return nil end
   local ok, info = pcall(geo.analyze, side)
@@ -51,6 +57,13 @@ function M.relSide(targetDir)
   if diff == 1 then return sides.right end
   if diff == 2 then return sides.back end
   return sides.left
+end
+
+-- Turn cost (0, 1, or 2 quarter-turns) to face targetDir from M.dir
+local function turnCost(targetDir)
+  local diff = (targetDir - M.dir) % 4
+  if diff == 3 then return 1 end
+  return diff
 end
 
 function M.setPose(x, y, z, dir)
@@ -96,45 +109,32 @@ function M.face(targetDir)
 end
 
 -- Smart dig helper:
--- With Geolyzer: inspects block BEFORE swinging -> instant bedrock skip + exact Hammer/Excavator pre-equip!
--- Without Geolyzer: falls back to pickup-based & swing-time tool adaptation.
-local function smartDig(side, detectFn, swingFn)
-  if geo then
-    local info = M.analyze(side)
-    local kind = tools and tools.toolKindForBlock(info) or nil
-    if not kind then
-      -- Check for entity blocking even when block is air
-      local blocked, what = detectFn()
-      if not blocked and what ~= "entity" then
-        return true, "clear"
-      end
-    elseif kind == "bedrock" then
-      return false, "bedrock"
-    end
-  else
-    local blocked, what = detectFn()
-    if not blocked and what ~= "solid" and what ~= "entity" then
-      return true, "clear"
-    end
-  end
-
-  local retries = 0
+-- * With Geolyzer: inspects block BEFORE swinging -> instant bedrock skip + exact tool pre-equip.
+-- * Without Geolyzer: pickup-based & swing-time tool adaptation.
+-- * Separates failed retries (12) from total swings (128) so tall gravel/sand columns clear cleanly.
+local function smartDig(side, detectFn, swingFn, preferAoe)
+  local failCount = 0
+  local totalSwings = 0
   local triedAlt = false
   local swappedSlow = false
 
-  while retries < 24 do
-    -- With Geolyzer: always equip the EXACT right tool BEFORE every swing
+  while failCount < 12 and totalSwings < 128 do
     if geo and tools then
       local info = M.analyze(side)
-      local prepOk, prepKind = tools.prepareForBlock(info, cfg.minToolDurability)
+      local prepOk, prepKind = tools.prepareForBlock(info, cfg.minToolDurability, preferAoe)
       if not prepOk and prepKind == "bedrock" then
         return false, "bedrock"
       end
       if prepKind == "clear" then
         local blocked, what = detectFn()
         if not blocked and what ~= "entity" then
-          return true, (retries > 0) and "dug" or "clear"
+          return true, (totalSwings > 0) and "dug" or "clear"
         end
+      end
+    elseif totalSwings == 0 then
+      local blocked, what = detectFn()
+      if not blocked and what ~= "solid" and what ~= "entity" then
+        return true, "clear"
       end
     end
 
@@ -144,39 +144,40 @@ local function smartDig(side, detectFn, swingFn)
     local dt = computer.uptime() - t0
 
     if ok then
+      totalSwings = totalSwings + 1
+      failCount = 0
+      triedAlt = false
       local aoe = (tools and tools.getCurrentAoe() == 3) and 9 or 1
       M.blocksDug = M.blocksDug + aoe
+
       if prevCounts then
-        local adapted = tools.adaptFromPickup(prevCounts, cfg.minToolDurability)
+        local adapted = tools.adaptFromPickup(prevCounts, cfg.minToolDurability, preferAoe)
         if not adapted and not swappedSlow and dt >= (cfg.slowSwingSec or 1.25) then
           swappedSlow = true
-          tools.swapAlternate(cfg.minToolDurability)
+          tools.swapAlternate(cfg.minToolDurability, preferAoe)
         end
       end
-      triedAlt = false
-      retries = retries + 1
 
-      -- Re-check immediately (handles falling sand/gravel cleanly)
+      -- Re-check immediately (handles falling gravel/sand without extra sleep)
       local blocked, what = detectFn()
       if not blocked and what ~= "solid" and what ~= "entity" then
         return true, "dug"
       end
     else
-      local _, what = detectFn()
+      local blocked, what = detectFn()
+      if not blocked and what ~= "solid" and what ~= "entity" then
+        return true, (totalSwings > 0) and "dug" or "clear"
+      end
       if what == "entity" then
         os.sleep(0.2)
-        retries = retries + 1
+        failCount = failCount + 1
       elseif not triedAlt and tools and tools.hasController() then
         triedAlt = true
-        if not tools.swapAlternate(cfg.minToolDurability) then
+        if not tools.swapAlternate(cfg.minToolDurability, preferAoe) then
           return false, "bedrock"
         end
       else
         return false, "bedrock"
-      end
-      local blocked2, what2 = detectFn()
-      if not blocked2 and what2 ~= "solid" and what2 ~= "entity" then
-        return true, "clear"
       end
     end
   end
@@ -184,58 +185,117 @@ local function smartDig(side, detectFn, swingFn)
   return false, "stuck"
 end
 
-function M.digForward()
-  return smartDig(sides.front, robot.detect, robot.swing)
+function M.digForward(preferAoe)
+  return smartDig(sides.front, robot.detect, robot.swing, preferAoe)
 end
 
-function M.digUp()
-  return smartDig(sides.up, robot.detectUp, robot.swingUp)
+function M.digUp(preferAoe)
+  return smartDig(sides.up, robot.detectUp, robot.swingUp, preferAoe)
 end
 
-function M.digDown()
-  return smartDig(sides.down, robot.detectDown, robot.swingDown)
+function M.digDown(preferAoe)
+  return smartDig(sides.down, robot.detectDown, robot.swingDown, preferAoe)
 end
 
--- Inspect a compass direction (0..3) using Geolyzer WITHOUT turning first.
--- Only turns and digs if a breakable solid block is actually present!
-local function digDirectionIfSolid(targetDir)
-  if geo then
-    local info = M.analyze(M.relSide(targetDir))
-    local kind = tools and tools.toolKindForBlock(info) or nil
-    if not kind then
-      return true, "clear"
-    end
-    if kind == "bedrock" then
-      return false, "bedrock"
-    end
-    -- Pre-equip exact tool before turning
-    tools.prepareForBlock(info, cfg.minToolDurability)
-    M.face(targetDir)
-    return M.digForward()
+-- Check if target block in compass direction `targetDir` is inside `bounds`
+local function neighborInBounds(bounds, targetDir)
+  if not bounds then return true end
+  local nx = M.pos.x + DX[targetDir]
+  local nz = M.pos.z + DZ[targetDir]
+  return tasks.inBoundsXZ(bounds, nx, nz)
+end
+
+-- Check if a horizontal 3x3 swing from M.pos toward targetDir stays strictly inside bounds
+local function canSafeAoe3Swing(bounds, targetDir)
+  if not bounds then return true end
+  local nx = M.pos.x + DX[targetDir]
+  local nz = M.pos.z + DZ[targetDir]
+  if not tasks.inBoundsXZ(bounds, nx, nz) then return false end
+  -- Horizontal 3x3 swing spreads +-1 perpendicular to targetDir
+  if targetDir == 0 or targetDir == 2 then
+    return (nz - 1 >= bounds.minZ) and (nz + 1 <= bounds.maxZ)
+  else
+    return (nx - 1 >= bounds.minX) and (nx + 1 <= bounds.maxX)
   end
-  -- Fallback without Geolyzer
-  M.face(targetDir)
-  return M.digForward()
 end
 
--- Complete 3x3 cell cleaner using Geolyzer 6-side zero-turn vision:
--- 1. Checks UP and DOWN (pre-equips exact tool via Geolyzer, 0 wasted swings).
--- 2. In 3x3 mode with Geolyzer: checks LEFT and RIGHT of the lane WITHOUT TURNING!
---    If air -> 0 turns, 0 swings. If leftover dirt/stone -> equips exact tool, turns, 1 swing!
--- 3. At lane ends (stepMin/stepMax): checks end-cap wall via Geolyzer WITHOUT TURNING;
---    only turns & swings if solid blocks remain.
-function M.cleanCell(plan, tx, tz, wantUp, wantDown, skipBackCap)
+-- Inspect a compass direction (0..3) using Geolyzer WITHOUT turning.
+-- Returns "clear", "bedrock", or "solid" (plus info table).
+local function inspectDir(targetDir)
+  if not geo then return "unknown", nil end
+  local info = M.analyze(M.relSide(targetDir))
+  local kind = tools and tools.toolKindForBlock(info) or nil
+  if not kind then return "clear", info end
+  if kind == "bedrock" then return "bedrock", info end
+  return "solid", info
+end
+
+-- Clean a list of horizontal compass directions in minimal-turn order!
+-- With Geolyzer: filters to ONLY solid in-bounds directions BEFORE turning once.
+local function cleanHorizontalDirs(dirs, bounds, preferAoe)
+  local bedrockHit = false
+  local toDig = {}
+
+  for i = 1, #dirs do
+    local d = dirs[i]
+    if neighborInBounds(bounds, d) and (preferAoe ~= 3 or canSafeAoe3Swing(bounds, d)) then
+      if geo then
+        local st = inspectDir(d)
+        if st == "bedrock" then
+          bedrockHit = true
+        elseif st == "solid" then
+          table.insert(toDig, d)
+        end
+      else
+        table.insert(toDig, d)
+      end
+    end
+  end
+
+  -- Greedily pick the nearest-turn direction next (eliminates 180-degree thrashing)
+  while #toDig > 0 do
+    local bestIdx = 1
+    local bestCost = turnCost(toDig[1])
+    for i = 2, #toDig do
+      local c = turnCost(toDig[i])
+      if c < bestCost then
+        bestCost = c
+        bestIdx = i
+      end
+    end
+    local d = table.remove(toDig, bestIdx)
+    M.face(d)
+    local ok, err = M.digForward(preferAoe)
+    if not ok and err == "bedrock" then
+      bedrockHit = true
+    end
+  end
+
+  return not bedrockHit, bedrockHit and "bedrock" or "ok"
+end
+
+-- Complete, minimal-turn cell cleaner at the robot's ACTUAL position M.pos:
+-- 1. Vertical (up/down) — 0 turns, exact Geolyzer tool pre-equip.
+--    Note: On the penultimate cell of a 3x3 lane (preserveEndAnchor=true), we skip
+--    digUp/digDown so the final cell keeps its solid y+-1 anchor blocks to clear the end-cap wall!
+-- 2. Horizontal (3x3 mode only) — checks end-cap wall (start/end of lane) + left/right
+--    side walls via Geolyzer with 0 turns, then digs ONLY solid ones in nearest-turn order!
+function M.cleanCell(plan, passInfo, laneDir, isLaneStart, isLaneEnd, skipStartBackCap, preserveEndAnchor)
   local bedrockHit = false
   local isAoe3 = (plan.aoe == 3)
+  local preferAoe = plan.aoe
+  local skipVert = isAoe3 and preserveEndAnchor
+  local wantUp = (not skipVert) and passInfo.digUp and (M.pos.y + 1 <= passInfo.yMax)
+  local wantDown = (not skipVert) and passInfo.digDown and (M.pos.y - 1 >= passInfo.yMin)
 
-  -- 1) Vertical cleanup (Up / Down)
+  -- 1) Vertical cleanup (0 turns)
   if geo then
     if wantUp then
-      local okU, errU = M.digUp()
+      local okU, errU = M.digUp(preferAoe)
       if not okU and errU == "bedrock" then bedrockHit = true end
     end
     if wantDown then
-      local okD, errD = M.digDown()
+      local okD, errD = M.digDown(preferAoe)
       if not okD and errD == "bedrock" then bedrockHit = true end
     end
   else
@@ -248,17 +308,17 @@ function M.cleanCell(plan, tx, tz, wantUp, wantDown, skipBackCap)
       if isAoe3 and M.lastMoveDug and tools and tools.hasController() then
         prevKind = tools.getCurrentType()
         local alt = (prevKind == "stone") and "soft" or "stone"
-        if tools.hasKind(alt, cfg.minToolDurability) and tools.equipKind(alt, cfg.minToolDurability) then
+        if tools.hasKind(alt, cfg.minToolDurability) and tools.equipKind(alt, cfg.minToolDurability, preferAoe) then
           preSwapped = true
         end
       end
-      if hasUp then M.digUp() end
+      if hasUp then M.digUp(preferAoe) end
       if hasDown then
-        local okD, errD = M.digDown()
+        local okD, errD = M.digDown(preferAoe)
         if not okD and errD == "bedrock" then bedrockHit = true end
       end
       if preSwapped and prevKind and tools.getCurrentType() ~= prevKind and robot.detect() then
-        tools.equipKind(prevKind, cfg.minToolDurability)
+        tools.equipKind(prevKind, cfg.minToolDurability, preferAoe)
       end
     end
   end
@@ -267,34 +327,40 @@ function M.cleanCell(plan, tx, tz, wantUp, wantDown, skipBackCap)
     return not bedrockHit, bedrockHit and "bedrock" or "ok"
   end
 
-  -- 2) Geolyzer zero-turn side inspection: catches ANY dirt/stone left on left/right of 3x3 lane!
-  -- Because tx/tz are strictly inside [min+1..max-1], both cross neighbors are guaranteed in bounds.
+  -- 2) Horizontal cleanup (only directions that belong to this cell)
+  local hDirs = {}
   if geo then
-    local posCross = (plan.axis == "x") and 1 or 0
-    local negCross = (plan.axis == "x") and 3 or 2
-    local okN, errN = digDirectionIfSolid(negCross)
-    if not okN and errN == "bedrock" then bedrockHit = true end
-    local okP, errP = digDirectionIfSolid(posCross)
-    if not okP and errP == "bedrock" then bedrockHit = true end
+    -- Left & right side walls of the 3x3 lane (0 turns if already air!)
+    table.insert(hDirs, plan.negCross)
+    table.insert(hDirs, plan.posCross)
   end
 
-  -- 3) End-cap walls at walkMin / walkMax (zero turns if already air via Geolyzer!)
-  local posAxis = (plan.axis == "x") and 0 or 1
-  local negAxis = (plan.axis == "x") and 2 or 3
-  local coord = (plan.axis == "x") and tx or tz
+  -- End-cap wall directly ahead at lane end (0 turns when already facing laneDir!)
+  if isLaneEnd then
+    table.insert(hDirs, laneDir)
+  end
 
-  if not skipBackCap then
-    if coord == plan.stepMin and plan.capNeg then
-      local okC, errC = digDirectionIfSolid(negAxis)
-      if not okC and errC == "bedrock" then bedrockHit = true end
-    end
-    if coord == plan.stepMax and plan.capPos then
-      local okC, errC = digDirectionIfSolid(posAxis)
-      if not okC and errC == "bedrock" then bedrockHit = true end
-    end
+  -- Start-cap wall behind us at lane start (0 turns via Geolyzer if already air!)
+  if isLaneStart and (geo or not skipStartBackCap) then
+    table.insert(hDirs, (laneDir + 2) % 4)
+  end
+
+  local okH, errH = cleanHorizontalDirs(hDirs, plan.bounds, preferAoe)
+  if not okH and errH == "bedrock" then
+    bedrockHit = true
   end
 
   return not bedrockHit, bedrockHit and "bedrock" or "ok"
+end
+
+-- Zero-turn sweep called at each intermediate step during a lane-to-lane turnaround:
+-- catches any leftover end-wall blocks between lanes without destroying the next lane's y+-1 anchors!
+function M.sweepTransitionStep(plan, passInfo, endWallDir)
+  if not geo or plan.aoe ~= 3 then return true, "ok" end
+  if endWallDir ~= nil then
+    return cleanHorizontalDirs({ endWallDir }, plan.bounds, 3)
+  end
+  return true, "ok"
 end
 
 -- Place 1 temporary block below if hover flight limit is reached over a deep cave
@@ -322,7 +388,7 @@ local function tryBridgeDown()
 end
 
 -- Fast forward: moves immediately if clear, digs with exact tool only when blocked
-function M.forward(canDig)
+function M.forward(canDig, preferAoe)
   local didDig = false
   for _ = 1, 16 do
     local ok, reason = robot.forward()
@@ -333,9 +399,11 @@ function M.forward(canDig)
       return true
     end
     if reason == "impossible move" and not cfg.hasHoverUpgrade then
-      tryBridgeDown()
+      if not tryBridgeDown() then
+        return false, "hover_limit"
+      end
     elseif canDig then
-      local dug, derr = M.digForward()
+      local dug, derr = M.digForward(preferAoe)
       if derr == "dug" then didDig = true end
       if not dug and derr == "bedrock" then
         M.lastMoveDug = didDig
@@ -347,7 +415,7 @@ function M.forward(canDig)
         robot.swing()
         os.sleep(0.2)
       else
-        os.sleep(0.1)
+        return false, "blocked"
       end
     end
   end
@@ -355,15 +423,17 @@ function M.forward(canDig)
   return false, "blocked"
 end
 
-function M.up(canDig)
+function M.up(canDig, preferAoe)
   for _ = 1, 16 do
-    local ok = robot.up()
+    local ok, reason = robot.up()
     if ok then
       M.pos.y = M.pos.y + 1
       return true
     end
-    if canDig then
-      local dug, derr = M.digUp()
+    if reason == "impossible move" and not cfg.hasHoverUpgrade then
+      return false, "hover_limit"
+    elseif canDig then
+      local dug, derr = M.digUp(preferAoe)
       if not dug and derr == "bedrock" then
         return false, "bedrock"
       end
@@ -373,14 +443,14 @@ function M.up(canDig)
         robot.swingUp()
         os.sleep(0.2)
       else
-        os.sleep(0.1)
+        return false, "blocked"
       end
     end
   end
   return false, "blocked"
 end
 
-function M.down(canDig)
+function M.down(canDig, preferAoe)
   for _ = 1, 16 do
     local ok = robot.down()
     if ok then
@@ -388,7 +458,7 @@ function M.down(canDig)
       return true
     end
     if canDig then
-      local dug, derr = M.digDown()
+      local dug, derr = M.digDown(preferAoe)
       if not dug and derr == "bedrock" then
         return false, "bedrock"
       end
@@ -398,21 +468,57 @@ function M.down(canDig)
         robot.swingDown()
         os.sleep(0.2)
       else
-        os.sleep(0.1)
+        return false, "blocked"
       end
     end
   end
   return false, "blocked"
 end
 
-function M.moveToXZ(tx, tz, canDig)
-  local alignedX = (M.dir == 0 and tx > M.pos.x) or (M.dir == 2 and tx < M.pos.x)
-  local alignedZ = (M.dir == 1 and tz > M.pos.z) or (M.dir == 3 and tz < M.pos.z)
+-- Move along X and Z to (tx, tz) with minimal turns, optional step callback,
+-- and optional 1-block bedrock hop-over (opts = { preferAoe, onStep, allowHop, maxHopY }).
+function M.moveToXZ(tx, tz, canDig, opts)
+  opts = opts or {}
+  local preferAoe = opts.preferAoe
+  local onStep = opts.onStep
+  local allowHop = opts.allowHop and canDig
+  local baseY = M.pos.y
+  local maxHopY = opts.maxHopY or (baseY + 2)
+
+  local function stepToward(targetDir)
+    M.face(targetDir)
+    local ok, err = M.forward(canDig, preferAoe)
+    if ok then
+      -- If we had hopped up to clear bedrock, try to descend back to baseY
+      while M.pos.y > baseY do
+        local okD = M.down(canDig, preferAoe)
+        if not okD then break end
+      end
+      if onStep then onStep() end
+      return true
+    end
+
+    -- Single-bump bedrock bypass: hop up 1 block (into already-dug air) and step forward
+    if err == "bedrock" and allowHop and M.pos.y < maxHopY then
+      local okU = M.up(canDig, preferAoe)
+      if okU then
+        M.face(targetDir)
+        local okF, errF = M.forward(canDig, preferAoe)
+        if okF then
+          if M.pos.y > baseY then M.down(canDig, preferAoe) end
+          if onStep then onStep() end
+          return true
+        end
+        return false, errF
+      end
+    end
+
+    return false, err
+  end
 
   local function moveX()
     while M.pos.x ~= tx do
-      M.face((tx > M.pos.x) and 0 or 2)
-      local ok, err = M.forward(canDig)
+      local ok, err = stepToward((tx > M.pos.x) and 0 or 2)
       if not ok then return false, err end
     end
     return true
@@ -420,12 +526,14 @@ function M.moveToXZ(tx, tz, canDig)
 
   local function moveZ()
     while M.pos.z ~= tz do
-      M.face((tz > M.pos.z) and 1 or 3)
-      local ok, err = M.forward(canDig)
+      local ok, err = stepToward((tz > M.pos.z) and 1 or 3)
       if not ok then return false, err end
     end
     return true
   end
+
+  local alignedX = (M.dir == 0 and tx > M.pos.x) or (M.dir == 2 and tx < M.pos.x)
+  local alignedZ = (M.dir == 1 and tz > M.pos.z) or (M.dir == 3 and tz < M.pos.z)
 
   if alignedZ and not alignedX then
     local ok, err = moveZ()
@@ -437,94 +545,199 @@ function M.moveToXZ(tx, tz, canDig)
   return moveZ()
 end
 
-function M.moveToY(ty, canDig)
+function M.moveToY(ty, canDig, preferAoe)
   while M.pos.y < ty do
-    local ok, err = M.up(canDig)
+    local ok, err = M.up(canDig, preferAoe)
     if not ok then return false, err end
   end
   while M.pos.y > ty do
-    local ok, err = M.down(canDig)
+    local ok, err = M.down(canDig, preferAoe)
     if not ok then return false, err end
   end
   return true
 end
 
--- Clamp (x, z) to safe inner box [minX+1..maxX-1, minZ+1..maxZ-1] when 3x3 AoE is active
-local function safeInnerXZ(x, z, bounds, isAoe3)
-  if not bounds then return x, z end
-  local loX, hiX = bounds.minX, bounds.maxX
-  local loZ, hiZ = bounds.minZ, bounds.maxZ
-  if isAoe3 and bounds.width >= 3 then
-    loX, hiX = bounds.minX + 1, bounds.maxX - 1
+-- Step horizontally at Y=0 from Home (0,0,0) to (sx, 0, sz) without breaking surface blocks.
+-- If a 1-block surface bump sits at (sx, 0, sz), hops cleanly over via Y=1!
+local function moveSurfaceSafe(tx, tz)
+  if M.pos.x == tx and M.pos.z == tz then return true end
+  local ok = M.moveToXZ(tx, tz, false)
+  if ok then return true end
+  -- Try hopping over a 1-block surface obstacle via Y + 1
+  if M.up(false) then
+    local ok2 = M.moveToXZ(tx, tz, false)
+    if ok2 then return true end
   end
-  if isAoe3 and bounds.length >= 3 then
-    loZ, hiZ = bounds.minZ + 1, bounds.maxZ - 1
-  end
-  return math.max(loX, math.min(hiX, x)), math.max(loZ, math.min(hiZ, z))
+  return false, "surface_blocked"
 end
 
-local function nearestWallXZ(x, z, bounds, isAoe3)
-  local loX, hiX = bounds.minX, bounds.maxX
-  local loZ, hiZ = bounds.minZ, bounds.maxZ
-  if isAoe3 and bounds.width >= 3 then
-    loX, hiX = bounds.minX + 1, bounds.maxX - 1
-  end
-  if isAoe3 and bounds.length >= 3 then
-    loZ, hiZ = bounds.minZ + 1, bounds.maxZ - 1
-  end
-  local dMinX = math.abs(x - loX)
-  local dMaxX = math.abs(x - hiX)
-  local dMinZ = math.abs(z - loZ)
-  local dMaxZ = math.abs(z - hiZ)
-  local best = math.min(dMinX, dMaxX, dMinZ, dMaxZ)
-  local cx = math.max(loX, math.min(hiX, x))
-  local cz = math.max(loZ, math.min(hiZ, z))
-  if best == dMinX then return loX, cz end
-  if best == dMaxX then return hiX, cz end
-  if best == dMinZ then return cx, loZ end
-  return cx, hiZ
-end
+-- Smart Air-First Return Home:
+-- 1. When passIdx > 1, steps vertically into the ALREADY-EXCAVATED previous pass layer
+--    (y + 3 for down, y - 3 for up) so it NEVER plows through undug rock while full!
+-- 2. Without Hover Upgrade at depth (y < -7), flies in open air to the actual boundary
+--    wall shaft (0, y, 0 for all 4 corner origins) and climbs straight up the wall!
+function M.returnHome(plan, ctx)
+  local bounds = plan and plan.bounds or nil
+  local isAoe3 = plan and (plan.aoe == 3) or false
+  local passIdx = ctx and ctx.passIdx or 1
+  local startY = ctx and ctx.startY or 0
+  local vertical = ctx and ctx.vertical or "down"
 
-function M.returnHome(bounds, isAoe3)
   if M.pos.y < 0 then
-    local sx, sz
-    if not cfg.hasHoverUpgrade and bounds and M.pos.y < -6 then
-      sx, sz = nearestWallXZ(M.pos.x, M.pos.z, bounds, isAoe3)
-    else
-      sx, sz = safeInnerXZ(0, 0, bounds, isAoe3)
+    -- Step UP into already-excavated open air if we are past pass 1
+    if passIdx > 1 then
+      local airY = math.min(startY - 1, M.pos.y + 3)
+      if airY > M.pos.y and airY <= 0 then
+        M.moveToY(airY, true, plan and plan.aoe)
+      end
     end
-    M.moveToXZ(sx, sz, true)
-    M.moveToY(0, true)
+
+    local useWallClimb = (not cfg.hasHoverUpgrade) and (M.pos.y < -7) and (bounds ~= nil)
+    if useWallClimb then
+      local wx, wz = tasks.wallShaftXZ(bounds, M.pos.x, M.pos.z)
+      -- Fly in open air to the wall shaft (never swing 3x3 on the boundary!)
+      local okW = M.moveToXZ(wx, wz, not isAoe3)
+      if okW then
+        local okUp = M.moveToY(0, not isAoe3)
+        if okUp then
+          M.moveToXZ(0, 0, false)
+          M.face(0)
+          return true
+        end
+      end
+    end
+
+    -- Standard inner-shaft climb (safe for 3x3 digging if gravel fell into shaft)
+    local sx, sz = tasks.safeInnerXZ(bounds, isAoe3, 0, 0)
+    M.moveToXZ(sx, sz, true, { preferAoe = plan and plan.aoe })
+    M.moveToY(0, true, plan and plan.aoe)
+    moveSurfaceSafe(0, 0)
+    M.moveToY(0, false)
+  elseif M.pos.y > 0 then
+    -- Room-UP mode: drop into already-excavated air below before flying horizontally
+    if passIdx > 1 and vertical == "up" then
+      local airY = math.max(0, M.pos.y - 3)
+      M.moveToY(airY, true, plan and plan.aoe)
+    end
+    local sx, sz = tasks.safeInnerXZ(bounds, isAoe3, 0, 0)
+    M.moveToXZ(sx, sz, true, { preferAoe = plan and plan.aoe })
+    M.moveToY(0, true, plan and plan.aoe)
     M.moveToXZ(0, 0, false)
   else
-    M.moveToY(0, true)
-    M.moveToXZ(0, 0, false)
+    moveSurfaceSafe(0, 0)
+    M.moveToY(0, false)
   end
+
   M.face(0)
   return true
 end
 
-function M.goToWork(target, bounds, isAoe3)
-  if M.pos.y == 0 and M.pos.x == 0 and M.pos.z == 0 and target.y < 0 then
-    local sx, sz = safeInnerXZ(0, 0, bounds, isAoe3)
-    if sx ~= 0 or sz ~= 0 then
-      M.moveToXZ(sx, sz, false)
+-- Smart Air-First Go To Work:
+-- * Pass N -> Pass N+1 (already at target XZ): drops straight down/up to target.y (0 turns).
+-- * From Home (0, 0, 0) on Pass > 1: descends in open air to transitY = target.y + 3,
+--   flies horizontally in 100% open air to (target.x, target.z), then drops 3 blocks!
+-- * From Home (0, 0, 0) on Pass 1: moves cleanly to safeInnerXZ (hops surface obstacles),
+--   descends to target.y, then moves to (target.x, target.z).
+function M.goToWork(target, plan, ctx)
+  local bounds = plan and plan.bounds or nil
+  local isAoe3 = plan and (plan.aoe == 3) or false
+  local preferAoe = plan and plan.aoe or 1
+  local passIdx = ctx and ctx.passIdx or 1
+  local startY = ctx and ctx.startY or 0
+  local vertical = ctx and ctx.vertical or "down"
+
+  -- Fast path: already at exact target XZ (e.g. seamless 3D serpentine pass transition!)
+  if M.pos.x == target.x and M.pos.z == target.z then
+    local okY, errY = M.moveToY(target.y, true, preferAoe)
+    if target.dir ~= nil then M.face(target.dir) end
+    return okY, errY
+  end
+
+  local atHome = (M.pos.x == 0 and M.pos.y == 0 and M.pos.z == 0)
+
+  if atHome and target.y < 0 then
+    -- Pass > 1: use already-excavated open air above target.y!
+    if passIdx > 1 and startY == 0 then
+      local transitY = math.min(-1, target.y + 3)
+      local canUseHomeShaft = bounds and tasks.inBoundsXZ(bounds, 0, 0) and tasks.isOnBoundaryXZ(bounds, 0, 0)
+      local shaftOk = false
+
+      if canUseHomeShaft then
+        -- Descend straight down (0, y, 0) in open air (never swings 3x3 on boundary!)
+        shaftOk = M.moveToY(transitY, false)
+      end
+
+      if not shaftOk then
+        -- Fallback to inner shaft if (0, y, 0) was obstructed or center origin
+        local sx, sz = tasks.safeInnerXZ(bounds, isAoe3, 0, 0)
+        local okS, errS = moveSurfaceSafe(sx, sz)
+        if not okS then return false, errS end
+        local okD, errD = M.moveToY(transitY, true, preferAoe)
+        if not okD then return false, errD end
+      end
+
+      -- Fly horizontally in 100% open air to directly above target
+      local okXZ, errXZ = M.moveToXZ(target.x, target.z, true, { preferAoe = preferAoe })
+      if not okXZ then return false, errXZ end
+
+      -- Drop straight down 3 blocks to target.y
+      local okY, errY = M.moveToY(target.y, true, preferAoe)
+      if target.dir ~= nil then M.face(target.dir) end
+      return okY, errY
     end
-    M.moveToY(target.y, true)
-    M.moveToXZ(target.x, target.z, true)
-  elseif not cfg.hasHoverUpgrade and bounds and target.y < -6 and M.pos.y > target.y + 6 then
-    local wx, wz = nearestWallXZ(target.x, target.z, bounds, isAoe3)
-    M.moveToXZ(wx, wz, true)
-    M.moveToY(target.y, true)
-    M.moveToXZ(target.x, target.z, true)
+
+    -- Pass 1 (or custom startY < 0): enter via safeInnerXZ so 3x3 never over-digs Home!
+    local sx, sz = tasks.safeInnerXZ(bounds, isAoe3, 0, 0)
+    local okS, errS = moveSurfaceSafe(sx, sz)
+    if not okS then return false, errS end
+
+    local okD, errD = M.moveToY(target.y, true, preferAoe)
+    if not okD then return false, errD end
+
+    local okXZ, errXZ = M.moveToXZ(target.x, target.z, true, { preferAoe = preferAoe })
+    if target.dir ~= nil then M.face(target.dir) end
+    return okXZ, errXZ
+  elseif atHome and target.y > 0 and vertical == "up" then
+    -- Room-UP from Home (0, 0, 0): climb inside safeInnerXZ or use 1x1 tool before 3x3 swings!
+    local sx, sz = tasks.safeInnerXZ(bounds, isAoe3, 0, 0)
+    if passIdx > 1 then
+      local transitY = math.max(0, target.y - 3)
+      -- Already excavated lower pass: move without swinging 3x3 on boundary
+      local okS = M.moveToXZ(sx, sz, not isAoe3)
+      if not okS then M.moveToXZ(sx, sz, true, { preferAoe = 1 }) end
+      M.moveToY(transitY, true, preferAoe)
+      local okXZ, errXZ = M.moveToXZ(target.x, target.z, true, { preferAoe = preferAoe })
+      if not okXZ then return false, errXZ end
+      local okY, errY = M.moveToY(target.y, true, preferAoe)
+      if target.dir ~= nil then M.face(target.dir) end
+      return okY, errY
+    else
+      -- Pass 1 of Room-UP: step up to target.y (e.g. Y=1) FIRST with 1x1 preference so we
+      -- never break Y=-1 floor below Home, then enter safeInnerXZ!
+      if not M.moveToXZ(sx, sz, false) then
+        M.moveToY(target.y, true, 1)
+        M.moveToXZ(sx, sz, true, { preferAoe = 1 })
+      else
+        M.moveToY(target.y, true, preferAoe)
+      end
+      local okXZ, errXZ = M.moveToXZ(target.x, target.z, true, { preferAoe = preferAoe })
+      if target.dir ~= nil then M.face(target.dir) end
+      return okXZ, errXZ
+    end
   else
-    M.moveToXZ(target.x, target.z, true)
-    M.moveToY(target.y, true)
+    -- General resume (e.g. in-place resume after chunk unload / server restart)
+    if M.pos.y ~= target.y and passIdx > 1 and target.y < 0 then
+      local transitY = math.min(-1, math.max(M.pos.y, target.y + 3))
+      if M.pos.y < transitY then
+        M.moveToY(transitY, true, preferAoe)
+      end
+    end
+    local okXZ, errXZ = M.moveToXZ(target.x, target.z, true, { preferAoe = preferAoe })
+    if not okXZ then return false, errXZ end
+    local okY, errY = M.moveToY(target.y, true, preferAoe)
+    if target.dir ~= nil then M.face(target.dir) end
+    return okY, errY
   end
-  if target.dir ~= nil then
-    M.face(target.dir)
-  end
-  return true
 end
 
 -- Inventory helpers

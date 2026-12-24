@@ -103,4 +103,4 @@
 
 ## Latest change
 
-Upgraded `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.108`): full Geolyzer 6-side zero-turn integration (`geolyzer.analyze` pre-swing exact Hammer/Excavator selection, instant bedrock detection, zero-turn left/right/end-cap leftover dirt/stone cleanup).
+Reworked `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.110`): air-first returnHome/goToWork transit through previously excavated layers, hover-free boundary wall climbing, fixed `skipFirstBack` end-wall bug, turn-cost-sorted cell cleaning with penultimate-step anchor preservation, O(1) tool swap tracking, bedrock hop-over & final-layer sweep.

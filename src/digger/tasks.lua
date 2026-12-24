@@ -1,4 +1,4 @@
--- MAXIM-ELECTRONICS // Task Geometry, 3x3 AoE Lane Planner & 3D Serpentine
+-- MAXIM-ELECTRONICS // Task Geometry, 3x3 AoE Lane Planner & 3D Serpentine v3.0
 -- Pure Lua 5.2 logic (offline testable without OpenOS).
 
 local M = {}
@@ -94,6 +94,46 @@ function M.inBoundsXZ(bounds, x, z)
   return x >= bounds.minX and x <= bounds.maxX and z >= bounds.minZ and z <= bounds.maxZ
 end
 
+-- Is (x, z) touching the outer boundary of bounds (adjacent to solid exterior quarry wall)?
+function M.isOnBoundaryXZ(bounds, x, z)
+  if not bounds then return false end
+  return x == bounds.minX or x == bounds.maxX or z == bounds.minZ or z == bounds.maxZ
+end
+
+-- Clamp (x, z) to safe inner box [minX+1..maxX-1, minZ+1..maxZ-1] when 3x3 AoE is active
+function M.safeInnerXZ(bounds, isAoe3, x, z)
+  if not bounds then return x, z end
+  local loX, hiX = bounds.minX, bounds.maxX
+  local loZ, hiZ = bounds.minZ, bounds.maxZ
+  if isAoe3 and bounds.width >= 3 then
+    loX, hiX = bounds.minX + 1, bounds.maxX - 1
+  end
+  if isAoe3 and bounds.length >= 3 then
+    loZ, hiZ = bounds.minZ + 1, bounds.maxZ - 1
+  end
+  return math.max(loX, math.min(hiX, x)), math.max(loZ, math.min(hiZ, z))
+end
+
+-- Best boundary cell inside bounds for hover-free wall climbing (adjacent to exterior solid wall).
+-- Prefers Home (0, 0) whenever Home sits on the boundary (all 4 corner origins!).
+function M.wallShaftXZ(bounds, x, z)
+  if not bounds then return 0, 0 end
+  if M.inBoundsXZ(bounds, 0, 0) and M.isOnBoundaryXZ(bounds, 0, 0) then
+    return 0, 0
+  end
+  local cx = math.max(bounds.minX, math.min(bounds.maxX, x))
+  local cz = math.max(bounds.minZ, math.min(bounds.maxZ, z))
+  local dMinX = math.abs(cx - bounds.minX)
+  local dMaxX = math.abs(cx - bounds.maxX)
+  local dMinZ = math.abs(cz - bounds.minZ)
+  local dMaxZ = math.abs(cz - bounds.maxZ)
+  local best = math.min(dMinX, dMaxX, dMinZ, dMaxZ)
+  if best == dMinX then return bounds.minX, cz end
+  if best == dMaxX then return bounds.maxX, cz end
+  if best == dMinZ then return cx, bounds.minZ end
+  return cx, bounds.maxZ
+end
+
 -- Compute exact lane center coordinates across [minV .. maxV] for AoE 1 or 3.
 -- Uses {2, 3} spacing decomposition for span >= 5 so EVERY lane center is >= 2 blocks
 -- from the previous lane (guaranteed solid target for 3x3 swings, ZERO over-dig).
@@ -153,12 +193,15 @@ function M.buildScanPlan(task, detectedAoe)
   local walkMax = (effAoe == 3) and (stepMax - 1) or stepMax
 
   -- Start pass 1 at whichever end of lanes & steps is closest to Home (0, 0)
-  -- so robot immediately walks INTO the area instead of walking across or backwards.
   local startRevLane = math.abs(lanes[#lanes]) < math.abs(lanes[1])
   local startRevStep = math.abs(walkMax) < math.abs(walkMin)
 
   return {
     axis = axis,
+    posAxis = (axis == "x") and 0 or 1,
+    negAxis = (axis == "x") and 2 or 3,
+    posCross = (axis == "x") and 1 or 0,
+    negCross = (axis == "x") and 3 or 2,
     lanes = lanes,
     laneCount = #lanes,
     stepMin = walkMin,
@@ -171,6 +214,17 @@ function M.buildScanPlan(task, detectedAoe)
     startRevStep = startRevStep,
     bounds = bounds,
   }
+end
+
+-- Direction of travel (0..3) along a given passIdx (1-indexed) and laneIdx (0-indexed)
+function M.laneDir(plan, passIdx, laneIdx)
+  local flipPass = ((passIdx % 2) == 0)
+  local revStep = plan.startRevStep
+  if (laneIdx % 2) == 1 then revStep = not revStep end
+  if flipPass and ((plan.laneCount % 2) == 1) then
+    revStep = not revStep
+  end
+  return revStep and plan.negAxis or plan.posAxis
 end
 
 -- 3D Serpentine coordinate lookup (0-indexed laneIdx and stepIdx, 1-indexed passIdx).
@@ -197,6 +251,7 @@ function M.cellXZ(plan, passIdx, laneIdx, stepIdx)
 end
 
 -- Plan a vertical pass (1-indexed), shifted by task.startY (default 0).
+-- Returns { walkY, yMin, yMax, digUp, digDown, aoe3 } or nil if task is finished.
 function M.planPass(task, passIdx, detectedAoe)
   local aoe = M.resolveAoe(task, detectedAoe)
   local step = (task.stepY == 3 or aoe == 3) and 3 or 1
@@ -206,15 +261,21 @@ function M.planPass(task, passIdx, detectedAoe)
   if task.mode == "quarry" then
     if step == 3 then
       local topY = baseY - (offset + 1)
+      local wy = topY - 1
       return {
-        walkY = topY - 1,
+        walkY = wy,
+        yMin = wy - 1,
+        yMax = wy + 1,
         digUp = true,
         digDown = true,
         aoe3 = (aoe == 3),
       }
     else
+      local wy = baseY - (offset + 1)
       return {
-        walkY = baseY - (offset + 1),
+        walkY = wy,
+        yMin = wy,
+        yMax = wy,
         digUp = false,
         digDown = false,
         aoe3 = false,
@@ -227,7 +288,14 @@ function M.planPass(task, passIdx, detectedAoe)
   if not use3 then
     if passIdx > h then return nil end
     local wy = (task.vertical == "up") and (baseY + passIdx - 1) or (baseY - passIdx)
-    return { walkY = wy, digUp = false, digDown = false, aoe3 = false }
+    return {
+      walkY = wy,
+      yMin = wy,
+      yMax = wy,
+      digUp = false,
+      digDown = false,
+      aoe3 = false,
+    }
   end
 
   local yCenters
@@ -243,7 +311,14 @@ function M.planPass(task, passIdx, detectedAoe)
 
   local wy = yCenters[passIdx]
   if not wy then return nil end
-  return { walkY = wy, digUp = true, digDown = true, aoe3 = (aoe == 3) }
+  return {
+    walkY = wy,
+    yMin = wy - 1,
+    yMax = wy + 1,
+    digUp = true,
+    digDown = true,
+    aoe3 = (aoe == 3),
+  }
 end
 
 function M.formatSummary(task)

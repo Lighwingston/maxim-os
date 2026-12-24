@@ -94,8 +94,17 @@ local function drawTelemetry(task, plan, passInfo, stateLabel)
   )
 end
 
+local function navCtx(task)
+  return {
+    passIdx = job.passIdx,
+    startY = task.startY or 0,
+    vertical = task.vertical or "down",
+  }
+end
+
 local function performHomeService(task, plan, reason)
   local savedPose = nav.getPose()
+  local ctx = navCtx(task)
   addLog("Home: " .. reason)
   drawTelemetry(task, plan, nil, "TO HOME")
   if reason == "Low battery" then
@@ -106,7 +115,7 @@ local function performHomeService(task, plan, reason)
     sound.homeTrip()
   end
 
-  nav.returnHome(plan.bounds, plan.aoe == 3)
+  nav.returnHome(plan, ctx)
   job.atHome = true
   job.trips = job.trips + 1
   saveCheckpoint()
@@ -127,7 +136,8 @@ local function performHomeService(task, plan, reason)
     addLog("Charged")
   end
 
-  if not tools.ensureHealthy(cfg.minToolDurability) then
+  tools.scanInventory()
+  if not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then
     addLog("Tool low/missing")
     sound.alert()
     local choice = ui.modal("TOOL ALERT", {
@@ -137,7 +147,7 @@ local function performHomeService(task, plan, reason)
     if choice == 2 then return "abort" end
     tools.inspectEquipped()
     tools.scanInventory()
-    tools.ensureHealthy(cfg.minToolDurability)
+    tools.ensureHealthy(cfg.minToolDurability, plan.aoe)
   end
 
   if nav.freeSlots() < cfg.minFreeSlots then
@@ -152,7 +162,7 @@ local function performHomeService(task, plan, reason)
 
   drawTelemetry(task, plan, nil, "RESUMING")
   job.atHome = false
-  nav.goToWork(savedPose, plan.bounds, plan.aoe == 3)
+  nav.goToWork(savedPose, plan, ctx)
   saveCheckpoint()
   return "ok"
 end
@@ -169,7 +179,7 @@ local function runTask(task)
   -- with Geolyzer, smartDig analyzes every block directly before swinging!
   if not nav.hasGeolyzer() and job.passIdx == 1 and (task.startY or 0) >= -2 and task.vertical == "down" then
     if tools.hasKind("soft", cfg.minToolDurability) then
-      tools.equipKind("soft", cfg.minToolDurability)
+      tools.equipKind("soft", cfg.minToolDurability, plan.aoe)
     end
   end
 
@@ -182,39 +192,89 @@ local function runTask(task)
       return "done"
     end
 
+    local ctx = navCtx(task)
     local bedrockHits = 0
     local passSteps = plan.laneCount * plan.stepCount
+    local finalBedrockPass = false
+
+    -- Capture resume indices BEFORE the loop so start-of-pass checks are accurate
+    local resumeLane = job.laneIdx
+    local resumeStep = job.stepIdx
 
     -- Drive cleanly from current pose (Home or previous pass end) to exact resume cell
-    local startX, startZ = tasks.cellXZ(plan, job.passIdx, job.laneIdx, job.stepIdx)
+    local startX, startZ = tasks.cellXZ(plan, job.passIdx, resumeLane, resumeStep)
     drawTelemetry(task, plan, passInfo, "MOVING")
     job.atHome = false
     local descendedAtStart = (nav.pos.y > passInfo.walkY)
-    local okMove, errMove = nav.goToWork({ x = startX, y = passInfo.walkY, z = startZ }, plan.bounds, plan.aoe == 3)
+    local okMove, errMove = nav.goToWork({ x = startX, y = passInfo.walkY, z = startZ }, plan, ctx)
     saveCheckpoint()
-    if not okMove and errMove == "bedrock" then
-      addLog("Bedrock at Y=" .. passInfo.walkY)
-      return "done"
+
+    if not okMove then
+      if errMove == "surface_blocked" then
+        addLog("Surface blocked at start!")
+        sound.alert()
+        nav.returnHome(plan, ctx)
+        job.atHome = true
+        saveCheckpoint()
+        return "paused"
+      elseif errMove == "bedrock" then
+        -- If we stopped above target walkY (e.g. 1-2 blocks above bedrock floor),
+        -- still harvest this final layer instead of abandoning diamonds!
+        if task.mode == "quarry" and nav.pos.y > passInfo.walkY and nav.pos.y < (task.startY or 0) then
+          addLog("Bedrock near Y=" .. passInfo.walkY .. " -> final sweep at Y=" .. nav.pos.y)
+          passInfo.walkY = nav.pos.y
+          passInfo.yMin = nav.pos.y - 1
+          passInfo.yMax = nav.pos.y + 1
+          finalBedrockPass = true
+        else
+          addLog("Bedrock at Y=" .. passInfo.walkY)
+          return "done"
+        end
+      end
     end
 
-    for l = job.laneIdx, plan.laneCount - 1 do
-      local sStart = (l == job.laneIdx) and job.stepIdx or 0
+    for l = resumeLane, plan.laneCount - 1 do
+      local sStart = (l == resumeLane) and resumeStep or 0
+      local laneDir = tasks.laneDir(plan, job.passIdx, l)
+      local backCapDir = (laneDir + 2) % 4
+
       for s = sStart, plan.stepCount - 1 do
         job.laneIdx = l
         job.stepIdx = s
 
         local tx, tz = tasks.cellXZ(plan, job.passIdx, l, s)
-        local okXZ, errXZ = nav.moveToXZ(tx, tz, true)
+        local isLaneStart = (s == 0)
+        local isLaneEnd = (s == plan.stepCount - 1)
+        local isTransition = isLaneStart and (l > resumeLane)
+
+        -- Move to (tx, tz): during lane transitions, sweep ceiling/floor/end-wall at each
+        -- intermediate step with 0 extra turns via Geolyzer!
+        local moveOpts = {
+          preferAoe = plan.aoe,
+          allowHop = (task.mode == "quarry"),
+          maxHopY = passInfo.yMax,
+        }
+        if isTransition and nav.hasGeolyzer() and plan.aoe == 3 then
+          moveOpts.onStep = function()
+            if nav.pos.x ~= tx or nav.pos.z ~= tz then
+              nav.sweepTransitionStep(plan, passInfo, backCapDir)
+            end
+          end
+        end
+
+        local okXZ, errXZ = nav.moveToXZ(tx, tz, true, moveOpts)
         if not okXZ and errXZ == "bedrock" then
           bedrockHits = bedrockHits + 1
         end
 
-        -- Geolyzer 6-side zero-turn cleaner: checks up/down/left/right/end-caps
-        -- without turning unless a solid leftover block (e.g. dirt pocket) is actually there.
-        local skipFirstBack = (l == job.laneIdx and s == sStart and descendedAtStart and plan.stepCount > 1)
-        local okClean, errClean = nav.cleanCell(plan, tx, tz, passInfo.digUp, passInfo.digDown, skipFirstBack)
-        if not okClean and errClean == "bedrock" then
-          bedrockHits = bedrockHits + 1
+        -- Only clean the cell if we actually reached (tx, tz) (or are at valid work position)
+        if okXZ or (nav.pos.x == tx and nav.pos.z == tz) then
+          local skipFirstBack = (l == resumeLane and s == resumeStep and descendedAtStart and plan.stepCount > 1)
+          local preserveEndAnchor = (plan.stepCount >= 3 and s == plan.stepCount - 2)
+          local okClean, errClean = nav.cleanCell(plan, passInfo, laneDir, isLaneStart, isLaneEnd, skipFirstBack, preserveEndAnchor)
+          if not okClean and errClean == "bedrock" then
+            bedrockHits = bedrockHits + 1
+          end
         end
 
         -- Periodic checkpoint every 8 steps so sudden power-off remembers exact cell + pose
@@ -243,14 +303,13 @@ local function runTask(task)
         end
         if key == "p" then
           addLog("Paused -> Home")
-          -- Return Home FIRST, then save checkpoint so saved pose is (0,0,0,0) with exact lane/step!
-          nav.returnHome(plan.bounds, plan.aoe == 3)
+          nav.returnHome(plan, navCtx(task))
           job.atHome = true
           saveCheckpoint()
           return "paused"
         elseif key == "h" then
           addLog("Aborted -> Home")
-          nav.returnHome(plan.bounds, plan.aoe == 3)
+          nav.returnHome(plan, navCtx(task))
           job.atHome = true
           return "aborted"
         end
@@ -264,7 +323,7 @@ local function runTask(task)
           needReason = "Low battery"
         elseif nav.freeSlots() <= cfg.minFreeSlots then
           needReason = "Inventory full"
-        elseif not tools.ensureHealthy(cfg.minToolDurability) then
+        elseif not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then
           needReason = "Tool low"
         end
 
@@ -281,7 +340,7 @@ local function runTask(task)
       saveCheckpoint()
     end
 
-    if task.mode == "quarry" and bedrockHits >= math.max(1, math.floor(passSteps * 0.25)) then
+    if finalBedrockPass or (task.mode == "quarry" and bedrockHits >= math.max(2, math.floor(passSteps * 0.25))) then
       addLog("Bedrock floor reached")
       return "done"
     end
@@ -333,7 +392,7 @@ local function runQueue(isFreshStart)
 
   local lastTask = job.queue[#job.queue]
   local lastPlan = tasks.buildScanPlan(lastTask, tools.getMaxAoe())
-  nav.returnHome(lastPlan.bounds, lastPlan.aoe == 3)
+  nav.returnHome(lastPlan, { passIdx = math.max(2, job.passIdx), startY = lastTask.startY or 0, vertical = lastTask.vertical or "down" })
   nav.dumpToChest()
   clearCheckpoint()
   sound.complete()
