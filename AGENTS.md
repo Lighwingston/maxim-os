@@ -103,4 +103,4 @@
 
 ## Latest change
 
-Added 3D Geolyzer Area Radar & Pass Verification (`BUILD 0.2.111`): auto-calibrating `worldYaw` compass (zero Navigation Upgrade), full-pass `geolyzer.scan` leftover detection, nearest-neighbor safe cleanup with 1×1 tool / safe-3×3 / bare-hand corner support (`0` missed blocks, `0` over-dig).
+Optimized `MAXIM-ELECTRONICS // DIGGER` speed & empty-area skipping (`BUILD 0.2.112`): pre-pass 3D Geolyzer radar skips empty passes in ~1.6s, snipes sparse passes (≤36 blocks) directly without snaking, trims empty lanes/ends, uses 3-step strided vertical checks, single-swing movement digs, cached `inventorySize()`, and throttled durability checks.

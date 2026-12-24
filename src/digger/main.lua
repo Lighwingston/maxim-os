@@ -175,6 +175,11 @@ local function runTask(task)
     plan.bounds.minX, plan.bounds.maxX, plan.bounds.minZ, plan.bounds.maxZ,
     plan.aoe == 3 and "3x3" or "1x1", nav.hasGeolyzer() and " GEO" or ""))
 
+  -- Calibrate Geolyzer 3D compass up-front (0-move 4-side match, or 1-step open-air probe)
+  if nav.hasGeolyzer() and not nav.isCompassCalibrated() then
+    nav.calibrateCompassByMove()
+  end
+
   -- Without Geolyzer, pre-equip Excavator for surface topsoil (Y >= -2);
   -- with Geolyzer, smartDig analyzes every block directly before swinging!
   if not nav.hasGeolyzer() and job.passIdx == 1 and (task.startY or 0) >= -2 and task.vertical == "down" then
@@ -184,6 +189,7 @@ local function runTask(task)
   end
 
   local lastDraw = 0
+  local lastDurCheckDug = nav.blocksDug
 
   while true do
     local passInfo = tasks.planPass(task, job.passIdx, plan.aoe)
@@ -201,8 +207,70 @@ local function runTask(task)
     local resumeLane = job.laneIdx
     local resumeStep = job.stepIdx
 
-    -- Drive cleanly from current pose (Home or previous pass end) to exact resume cell
-    local startX, startZ = tasks.cellXZ(plan, job.passIdx, resumeLane, resumeStep)
+    -- PRE-PASS 3D GEOLYZER RADAR:
+    -- 1) Empty pass -> skip instantly (0 moves!)
+    -- 2) Sparse pass (<= 36 blocks) -> skip snake completely, fly directly to solid blocks!
+    -- 3) Partial/full pass -> trim empty lanes & empty leading/trailing cells!
+    local preList, preMap, preFull = nil, nil, false
+    if nav.hasGeolyzer() and nav.isCompassCalibrated() then
+      drawTelemetry(task, plan, passInfo, "GEO SCAN")
+      preList, preMap, preFull = nav.scanPassLeftovers(plan, passInfo)
+      if preFull and preList then
+        if #preList == 0 then
+          addLog("P" .. job.passIdx .. " empty -> skip")
+          job.passIdx = job.passIdx + 1
+          job.laneIdx = 0
+          job.stepIdx = 0
+          saveCheckpoint()
+          computer.freeMemory()
+          goto next_pass
+        elseif #preList <= 36 then
+          addLog("P" .. job.passIdx .. " sparse (" .. #preList .. ") -> snipe")
+          drawTelemetry(task, plan, passInfo, "SNIPING")
+          job.atHome = false
+          local cleared, geoBedrock = nav.cleanPassLeftovers(plan, passInfo, function(msg)
+            addLog(msg)
+            drawTelemetry(task, plan, passInfo, "SNIPING")
+          end, preList)
+          if cleared > 0 then
+            addLog("Sniped " .. cleared .. " blocks")
+          end
+          bedrockHits = bedrockHits + geoBedrock
+          if task.mode == "quarry" and bedrockHits >= math.max(2, math.floor(passSteps * 0.25)) then
+            addLog("Bedrock floor reached")
+            return "done"
+          end
+          job.passIdx = job.passIdx + 1
+          job.laneIdx = 0
+          job.stepIdx = 0
+          saveCheckpoint()
+          computer.freeMemory()
+          goto next_pass
+        end
+      end
+    end
+
+    -- Find first active (non-empty) cell in the pass so we don't fly to an empty start corner
+    local firstActiveLane, firstActiveStep = resumeLane, resumeStep
+    if preFull and preMap then
+      local foundFirst = false
+      for l = resumeLane, plan.laneCount - 1 do
+        local s0 = (l == resumeLane) and resumeStep or 0
+        local lDir = tasks.laneDir(plan, job.passIdx, l)
+        for s = s0, plan.stepCount - 1 do
+          local cx, cz = tasks.cellXZ(plan, job.passIdx, l, s)
+          if nav.cellHasSolid(preMap, plan, passInfo, cx, cz, s == 0, s == plan.stepCount - 1, lDir) then
+            firstActiveLane, firstActiveStep = l, s
+            foundFirst = true
+            break
+          end
+        end
+        if foundFirst then break end
+      end
+    end
+
+    -- Drive cleanly from current pose (Home or previous pass end) to exact first solid cell
+    local startX, startZ = tasks.cellXZ(plan, job.passIdx, firstActiveLane, firstActiveStep)
     drawTelemetry(task, plan, passInfo, "MOVING")
     job.atHome = false
     local descendedAtStart = (nav.pos.y > passInfo.walkY)
@@ -233,52 +301,76 @@ local function runTask(task)
       end
     end
 
-    for l = resumeLane, plan.laneCount - 1 do
-      local sStart = (l == resumeLane) and resumeStep or 0
+    -- If we weren't calibrated or out of range at Home, scan now that we're inside the pass!
+    if nav.hasGeolyzer() and not preFull and nav.isCompassCalibrated() then
+      preList, preMap, preFull = nav.scanPassLeftovers(plan, passInfo)
+    end
+
+    local useFastGeoSnake = nav.hasGeolyzer() and (plan.aoe == 3)
+
+    for l = firstActiveLane, plan.laneCount - 1 do
+      local sStart = (l == firstActiveLane) and firstActiveStep or 0
+      local sEnd = plan.stepCount - 1
       local laneDir = tasks.laneDir(plan, job.passIdx, l)
       local backCapDir = (laneDir + 2) % 4
 
-      for s = sStart, plan.stepCount - 1 do
+      -- Trim empty leading/trailing cells (or skip entire empty lane!) using pre-pass 3D radar map
+      if preFull and preMap then
+        local trimFirst, trimLast = nil, nil
+        for s = sStart, sEnd do
+          local cx, cz = tasks.cellXZ(plan, job.passIdx, l, s)
+          if nav.cellHasSolid(preMap, plan, passInfo, cx, cz, s == 0, s == plan.stepCount - 1, laneDir) then
+            if not trimFirst then trimFirst = s end
+            trimLast = s
+          end
+        end
+        if not trimFirst then
+          goto next_lane
+        end
+        sStart = trimFirst
+        sEnd = trimLast
+      end
+
+      for s = sStart, sEnd do
         job.laneIdx = l
         job.stepIdx = s
 
         local tx, tz = tasks.cellXZ(plan, job.passIdx, l, s)
         local isLaneStart = (s == 0)
         local isLaneEnd = (s == plan.stepCount - 1)
-        local isTransition = isLaneStart and (l > resumeLane)
 
-        -- Move to (tx, tz): during lane transitions, sweep ceiling/floor/end-wall at each
-        -- intermediate step with 0 extra turns via Geolyzer!
         local moveOpts = {
           preferAoe = plan.aoe,
           allowHop = (task.mode == "quarry"),
           maxHopY = passInfo.yMax,
         }
-        if isTransition and nav.hasGeolyzer() and plan.aoe == 3 then
-          moveOpts.onStep = function()
-            if nav.pos.x ~= tx or nav.pos.z ~= tz then
-              nav.sweepTransitionStep(plan, passInfo, backCapDir)
-            end
-          end
-        end
 
         local okXZ, errXZ = nav.moveToXZ(tx, tz, true, moveOpts)
         if not okXZ and errXZ == "bedrock" then
           bedrockHits = bedrockHits + 1
         end
 
-        -- Only clean the cell if we actually reached (tx, tz) (or are at valid work position)
         if okXZ or (nav.pos.x == tx and nav.pos.z == tz) then
-          local skipFirstBack = (l == resumeLane and s == resumeStep and descendedAtStart and plan.stepCount > 1)
-          local preserveEndAnchor = (plan.stepCount >= 3 and s == plan.stepCount - 2)
-          local okClean, errClean = nav.cleanCell(plan, passInfo, laneDir, isLaneStart, isLaneEnd, skipFirstBack, preserveEndAnchor)
-          if not okClean and errClean == "bedrock" then
-            bedrockHits = bedrockHits + 1
+          local skipFirstBack = (l == firstActiveLane and s == firstActiveStep and descendedAtStart and plan.stepCount > 1)
+          if useFastGeoSnake then
+            -- FAST MODE (Geolyzer 3D radar active):
+            -- 3-step strided vertical check (covers 100% of 3x3 ceiling/floor with 3x fewer calls!)
+            -- + end-caps; 0.8s end-of-pass 3D radar snipes any remaining side/corner pockets.
+            local checkVert = ((s - sStart) % 3 == 0) or (s == sEnd)
+            local okClean, errClean = nav.cleanFastCell(plan, passInfo, laneDir, isLaneStart, isLaneEnd, checkVert, skipFirstBack, preFull and preMap or nil)
+            if not okClean and errClean == "bedrock" then bedrockHits = bedrockHits + 1 end
+          else
+            -- Non-Geolyzer or 1x1 fallback: full per-cell clean
+            local preserveEndAnchor = (plan.stepCount >= 3 and s == plan.stepCount - 2)
+            local okClean, errClean = nav.cleanCell(plan, passInfo, laneDir, isLaneStart, isLaneEnd, skipFirstBack, preserveEndAnchor)
+            if not okClean and errClean == "bedrock" then
+              bedrockHits = bedrockHits + 1
+            end
           end
         end
 
-        -- Periodic checkpoint every 8 steps so sudden power-off remembers exact cell + pose
-        if (s % 8) == 7 then
+        -- Periodic checkpoint every 16 steps (reduces disk I/O stutter)
+        if (s % 16) == 15 then
           saveCheckpoint()
         end
 
@@ -323,8 +415,11 @@ local function runTask(task)
           needReason = "Low battery"
         elseif nav.freeSlots() <= cfg.minFreeSlots then
           needReason = "Inventory full"
-        elseif not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then
-          needReason = "Tool low"
+        elseif (nav.blocksDug - lastDurCheckDug) >= 27 then
+          lastDurCheckDug = nav.blocksDug
+          if not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then
+            needReason = "Tool low"
+          end
         end
 
         if needReason then
@@ -336,11 +431,12 @@ local function runTask(task)
         end
       end
 
-      -- Save checkpoint at end of each lane
+      -- Save checkpoint at end of each active lane
       saveCheckpoint()
+      ::next_lane::
     end
 
-    -- 3D Geolyzer Area Radar: scan the entire pass volume and clean ANY remaining blocks!
+    -- 3D Geolyzer Area Radar: scan the entire pass volume and snipe ANY remaining blocks!
     if nav.hasGeolyzer() then
       drawTelemetry(task, plan, passInfo, "GEO RADAR")
       local cleared, geoBedrock = nav.cleanPassLeftovers(plan, passInfo, function(msg)
@@ -363,6 +459,7 @@ local function runTask(task)
     job.stepIdx = 0
     saveCheckpoint()
     computer.freeMemory()
+    ::next_pass::
   end
 end
 

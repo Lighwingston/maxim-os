@@ -9,6 +9,7 @@ local robot = require("robot")
 local M = {}
 
 local ic = nil
+local invSize = 16
 local currentType = "stone" -- "stone" | "soft" | "wood" | "unknown"
 local currentAoe = 1        -- 3 for 3x3 tools (Hammer/Excavator), 1 for 1x1 tools
 local currentLabel = "TOOL"
@@ -177,7 +178,7 @@ function M.inspectEquipped()
   if not ic or not M.hasToolEquipped() then
     return false
   end
-  local size = robot.inventorySize()
+  local size = invSize
   local emptySlot = nil
   for slot = 1, size do
     if robot.count(slot) == 0 then
@@ -215,7 +216,7 @@ end
 function M.scanInventory()
   toolSlots = {}
   if not ic then return toolSlots end
-  local size = robot.inventorySize()
+  local size = invSize
   for slot = 1, size do
     if robot.count(slot) > 0 then
       local ok, stack = pcall(ic.getStackInInternalSlot, slot)
@@ -238,6 +239,7 @@ function M.scanInventory()
 end
 
 function M.init()
+  invSize = robot.inventorySize() or 16
   if component.isAvailable("inventory_controller") then
     ic = component.inventory_controller
   else
@@ -371,7 +373,7 @@ end
 -- soft block by hand without 3x3 over-digging). Returns slot number or nil.
 function M.unequipToEmpty()
   if not ic or not M.hasToolEquipped() then return nil end
-  local size = robot.inventorySize()
+  local size = invSize
   local emptySlot = nil
   for slot = 1, size do
     if robot.count(slot) == 0 and not toolSlots[slot] then
@@ -434,8 +436,7 @@ end
 function M.snapshotCounts()
   if not ic then return nil end
   local counts = {}
-  local size = robot.inventorySize()
-  for slot = 1, size do
+  for slot = 1, invSize do
     counts[slot] = robot.count(slot)
   end
   return counts
@@ -445,8 +446,7 @@ end
 -- and auto-switch Hammer <-> Excavator based on the actual block drop.
 function M.adaptFromPickup(prevCounts, minDurability, preferAoe)
   if not ic or not prevCounts then return false end
-  local size = robot.inventorySize()
-  for slot = 1, size do
+  for slot = 1, invSize do
     if not toolSlots[slot] then
       local nowCount = robot.count(slot)
       if nowCount > (prevCounts[slot] or 0) then
