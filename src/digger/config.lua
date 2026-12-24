@@ -27,7 +27,7 @@ return {
   autoResumeSec = 5,
 
   -- Persistent state file path on robot HDD
-  statePath = "/home/maxim/digger_state.lua",
+  statePath = "/maxim/digger_state.lua",
 
   -- Blocks dropped when "Trash Junk" is enabled on a task
   trashItems = {

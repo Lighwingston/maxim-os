@@ -1,20 +1,20 @@
--- MAXIM-ELECTRONICS // Deployment Installer v1.1
--- Run on your Tier 3 PC (with Internet Card) to install/update onto a Floppy Disk.
+-- MAXIM-ELECTRONICS // Deployment Installer v1.2
+-- Run on a PC with Internet Card to write MAXIM-OS onto a Floppy Disk.
 --
 -- Usage:
---   /tmp/install.lua                  (auto-detects floppy & uses default GitHub repo)
---   /tmp/install.lua <target_mount>   (e.g. /tmp/install.lua /mnt/bae)
---   /tmp/install.lua <url> <mount> [--force-config]
+--   install.lua                   (auto-detects floppy, uses default repo)
+--   install.lua <mount_path>      (explicit target mount)
+--   install.lua <url> <mount> [--force-config]
 
 local component = require("component")
 local filesystem = require("filesystem")
 local internet = require("internet")
 local shell = require("shell")
 
-local DEFAULT_BASE_URL = "https://raw.githubusercontent.com/Lighwingston/maxim-os/main/src"
+local DEFAULT_URL = "https://raw.githubusercontent.com/Lighwingston/maxim-os/main/src"
 
 local args, opts = shell.parse(...)
-local baseUrl = DEFAULT_BASE_URL
+local baseUrl = DEFAULT_URL
 local targetRoot = ""
 
 if args[1] and args[1]:sub(1, 4) == "http" then
@@ -25,11 +25,10 @@ elseif args[1] then
 end
 
 if not component.isAvailable("internet") then
-  io.stderr:write("Error: Internet Card required on this PC.\n")
+  io.stderr:write("ERROR: Internet Card required.\n")
   return
 end
 
--- Auto-detect writable floppy disk (~512 KB) in /mnt/ when targetRoot is omitted
 local function findFloppyMount()
   for proxy, path in filesystem.mounts() do
     if path and path:sub(1, 5) == "/mnt/" then
@@ -47,38 +46,31 @@ if targetRoot == "" and not opts["local"] then
   local detected = findFloppyMount()
   if detected then
     targetRoot = detected
-    print("[AUTO] Detected floppy at " .. targetRoot)
   else
-    io.stderr:write("Error: No writable floppy found in /mnt/!\n")
-    io.stderr:write("Insert a blank floppy, or pass --local to install on this PC.\n")
+    io.stderr:write("ERROR: No writable floppy detected. Insert floppy or pass mount path.\n")
     return
   end
 end
 
--- Normalize slashes
-if baseUrl:sub(-1) == "/" then
-  baseUrl = baseUrl:sub(1, -2)
-end
-if targetRoot ~= "" and targetRoot:sub(-1) == "/" then
-  targetRoot = targetRoot:sub(1, -2)
-end
+if baseUrl:sub(-1) == "/" then baseUrl = baseUrl:sub(1, -2) end
+if targetRoot ~= "" and targetRoot:sub(-1) == "/" then targetRoot = targetRoot:sub(1, -2) end
 
+-- Flat /maxim/ layout on target device
 local FILES = {
-  { src = "lib/maxim_ui.lua",  dst = "/home/maxim/lib/maxim_ui.lua" },
-  { src = "lib/sound.lua",     dst = "/home/maxim/lib/sound.lua" },
-  { src = "lib/boot.lua",      dst = "/home/maxim/boot.lua" },
-  { src = "digger/config.lua", dst = "/home/maxim/digger/config.lua", keepExisting = true },
-  { src = "digger/state.lua",  dst = "/home/maxim/digger/state.lua" },
-  { src = "digger/tools.lua",  dst = "/home/maxim/digger/tools.lua" },
-  { src = "digger/nav.lua",    dst = "/home/maxim/digger/nav.lua" },
-  { src = "digger/tasks.lua",  dst = "/home/maxim/digger/tasks.lua" },
-  { src = "digger/main.lua",   dst = "/home/maxim/digger/main.lua" },
+  { src = "lib/maxim_ui.lua",  dst = "/maxim/ui.lua" },
+  { src = "lib/sound.lua",     dst = "/maxim/sound.lua" },
+  { src = "lib/boot.lua",      dst = "/maxim/boot.lua" },
+  { src = "digger/config.lua", dst = "/maxim/config.lua", keepExisting = true },
+  { src = "digger/state.lua",  dst = "/maxim/state.lua" },
+  { src = "digger/tools.lua",  dst = "/maxim/tools.lua" },
+  { src = "digger/nav.lua",    dst = "/maxim/nav.lua" },
+  { src = "digger/tasks.lua",  dst = "/maxim/tasks.lua" },
+  { src = "digger/main.lua",   dst = "/maxim/digger.lua" },
 }
 
 local function download(url)
   local sep = url:find("?", 1, true) and "&" or "?"
-  local fullUrl = url .. sep .. "cb=" .. tostring(os.time())
-  local handle = internet.request(fullUrl)
+  local handle = internet.request(url .. sep .. "cb=" .. tostring(os.time()))
   local chunks = {}
   for chunk in handle do
     table.insert(chunks, chunk)
@@ -91,100 +83,111 @@ local function writeFile(fullPath, content)
   if dir and not filesystem.exists(dir) then
     filesystem.makeDirectory(dir)
   end
-  local f, err = io.open(fullPath, "w")
+  local f, err = io.open(fullPath, "wb")
   if not f then return false, err end
   f:write(content)
   f:close()
-  return true
+  return filesystem.exists(fullPath)
 end
 
-print("== MAXIM-ELECTRONICS INSTALLER v1.1 ==")
-print("Target: " .. (targetRoot == "" and "/ (local)" or targetRoot))
+print("MAXIM-ELECTRONICS // INSTALLER v1.2")
+print("TARGET: " .. (targetRoot == "" and "/ (local)" or targetRoot))
 
 for i = 1, #FILES do
   local item = FILES[i]
   local fullDst = targetRoot .. item.dst
   if item.keepExisting and filesystem.exists(fullDst) and not opts["force-config"] then
-    print("[SKIP] " .. item.dst .. " (keeping existing config)")
+    print("[SKIP] " .. item.dst)
   else
     local url = baseUrl .. "/" .. item.src
-    io.write("[GET ] " .. item.src .. " ... ")
+    io.write("[GET ] " .. item.dst .. " ... ")
     local ok, body = pcall(download, url)
     if not ok or not body or #body == 0 then
-      print("FAILED!")
+      print("FAIL")
       io.stderr:write("  URL: " .. url .. "\n")
       return
     end
     local wok, werr = writeFile(fullDst, body)
     if not wok then
-      print("WRITE ERR: " .. tostring(werr))
+      print("WRITE ERROR: " .. tostring(werr))
       return
     end
     print("OK (" .. #body .. " B)")
   end
 end
 
--- Create top-level launcher: /home/digger.lua
-writeFile(targetRoot .. "/home/digger.lua", 'dofile("/home/maxim/digger/main.lua")\n')
-print("[OK  ] Created launcher: /home/digger.lua")
-
--- Auto-boot MAXIM-ELECTRONICS BIOS POST on robot startup (/home/.shrc)
-writeFile(targetRoot .. "/home/.shrc", "/home/maxim/boot.lua\n")
-print("[OK  ] Configured auto-boot: /home/.shrc")
-
--- Create ultra-low-RAM 1-step robot deploy script on floppy
-if targetRoot ~= "" then
-  local deployScript = table.concat({
-    '-- MAXIM-ELECTRONICS // Low-RAM Floppy-to-Robot Installer',
+if targetRoot == "" then
+  -- Direct local install
+  writeFile("/home/digger.lua", 'dofile("/maxim/digger.lua")\n')
+  writeFile("/home/.shrc", "/maxim/boot.lua\n")
+  print("[OK  ] Installed locally. Reboot to start.")
+else
+  -- Floppy install: generate self-contained robot deploy script
+  local deployLines = {
+    '-- MAXIM-ELECTRONICS // Robot Deploy Utility',
     'local fs = require("filesystem")',
-    'local srcRoot = fs.path(debug.getinfo(1, "S").source:sub(2))',
-    'if srcRoot:sub(-1) == "/" then srcRoot = srcRoot:sub(1, -2) end',
-    'local list = {',
-    '  "/home/maxim/lib/maxim_ui.lua",',
-    '  "/home/maxim/lib/sound.lua",',
-    '  "/home/maxim/boot.lua",',
-    '  "/home/maxim/digger/config.lua",',
-    '  "/home/maxim/digger/state.lua",',
-    '  "/home/maxim/digger/tools.lua",',
-    '  "/home/maxim/digger/nav.lua",',
-    '  "/home/maxim/digger/tasks.lua",',
-    '  "/home/maxim/digger/main.lua",',
-    '  "/home/digger.lua",',
+    'local srcRoot = nil',
+    'for proxy, path in fs.mounts() do',
+    '  if path and path:sub(1, 5) == "/mnt/" and fs.exists(path .. "/maxim/boot.lua") then',
+    '    srcRoot = path',
+    '    break',
+    '  end',
+    'end',
+    'if not srcRoot then',
+    '  io.stderr:write("ERROR: MAXIM-OS media not found in /mnt/.\\n")',
+    '  return',
+    'end',
+    'local files = {',
+    '  "/maxim/ui.lua",',
+    '  "/maxim/sound.lua",',
+    '  "/maxim/boot.lua",',
+    '  "/maxim/config.lua",',
+    '  "/maxim/state.lua",',
+    '  "/maxim/tools.lua",',
+    '  "/maxim/nav.lua",',
+    '  "/maxim/tasks.lua",',
+    '  "/maxim/digger.lua",',
     '}',
-    'print("Installing MAXIM-ELECTRONICS -> /home ...")',
-    'for i = 1, #list do',
-    '  local dst = list[i]',
+    'print("MAXIM-ELECTRONICS // DEPLOY (" .. srcRoot .. " -> /maxim)")',
+    'if not fs.exists("/maxim") then fs.makeDirectory("/maxim") end',
+    'local failed = 0',
+    'for i = 1, #files do',
+    '  local dst = files[i]',
     '  local src = srcRoot .. dst',
-    '  local dir = fs.path(dst)',
-    '  if dir and not fs.exists(dir) then fs.makeDirectory(dir) end',
     '  local fin = io.open(src, "rb")',
-    '  if fin then',
-    '    local fout = io.open(dst, "wb")',
-    '    while true do',
-    '      local buf = fin:read(4096)',
-    '      if not buf then break end',
-    '      fout:write(buf)',
-    '    end',
-    '    fin:close(); fout:close()',
-    '    print("[OK] " .. dst)',
+    '  if not fin then',
+    '    print("[ERR ] Missing " .. src)',
+    '    failed = failed + 1',
     '  else',
-    '    print("[MISS] " .. src)',
+    '    local fout = io.open(dst, "wb")',
+    '    if not fout then',
+    '      fin:close()',
+    '      print("[ERR ] Cannot write " .. dst)',
+    '      failed = failed + 1',
+    '    else',
+    '      while true do',
+    '        local buf = fin:read(4096)',
+    '        if not buf then break end',
+    '        fout:write(buf)',
+    '      end',
+    '      fin:close()',
+    '      fout:close()',
+    '      print("[OK  ] " .. dst)',
+    '    end',
     '  end',
     '  os.sleep(0)',
     'end',
-    'local f = io.open("/home/.shrc", "w")',
-    'if f then f:write("/home/maxim/boot.lua\\n"); f:close() end',
-    'print("[OK] /home/.shrc")',
-    'print("Done! Remove floppy and run: reboot")',
-  }, "\n") .. "\n"
-  writeFile(targetRoot .. "/deploy.lua", deployScript)
-  print("[OK  ] Created 1-step robot installer: " .. targetRoot .. "/deploy.lua")
-end
-
-print("")
-print("Installation complete!")
-if targetRoot ~= "" then
-  print("Put this floppy in the Robot and run:  " .. targetRoot .. "/deploy.lua")
-else
-  print("Reboot to enter MAXIM-ELECTRONICS BIOS automatically.")
+    'local fl = io.open("/home/digger.lua", "wb")',
+    'if fl then fl:write(\'dofile("/maxim/digger.lua")\\n\'); fl:close() end',
+    'local fs_sh = io.open("/home/.shrc", "wb")',
+    'if fs_sh then fs_sh:write("/maxim/boot.lua\\n"); fs_sh:close() end',
+    'if failed == 0 and fs.exists("/maxim/boot.lua") then',
+    '  print("[DONE] Verified /maxim/boot.lua and /home/.shrc.")',
+    '  print("Remove floppy and run: reboot")',
+    'else',
+    '  io.stderr:write("DEPLOY INCOMPLETE (" .. failed .. " errors).\\n")',
+    'end',
+  }
+  writeFile(targetRoot .. "/deploy.lua", table.concat(deployLines, "\n") .. "\n")
+  print("[OK  ] Media ready. Insert floppy into robot and run: <floppy>/deploy.lua")
 end

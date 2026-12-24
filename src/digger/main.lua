@@ -1,13 +1,13 @@
 -- MAXIM-ELECTRONICS // DIGGER-OS v1.0
 -- 90s BIOS-style excavation controller for OpenComputers 1.12.2 (Lua 5.2).
 
-package.path = "/home/maxim/lib/?.lua;/home/maxim/digger/?.lua;" .. package.path
+package.path = "/maxim/?.lua;" .. package.path
 
 local computer = require("computer")
 local event = require("event")
 local os = require("os")
 
-local ui = require("maxim_ui")
+local ui = require("ui")
 local sound = require("sound")
 local cfg = require("config")
 local stateStore = require("state")
