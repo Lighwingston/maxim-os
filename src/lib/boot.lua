@@ -72,7 +72,11 @@ local function runBoot()
   end
 
   if filesystem.exists(TARGET_APP) then
+    -- Free bootloader-only modules before loading main app (critical on 512KB robots)
+    package.loaded["updater"] = nil
+    updater = nil
     computer.freeMemory()
+    os.sleep(0)
     local chunk, err = loadfile(TARGET_APP)
     if chunk then
       return chunk()

@@ -86,6 +86,29 @@ local function copyFile(src, dst)
   return true
 end
 
+-- Remove temporary/obsolete files on robot drive to save disk space
+function M.cleanupDrive()
+  local junk = {
+    "/home/maxim",
+    "/maxim/digger_state.lua.tmp",
+    "/tmp",
+  }
+  for i = 1, #junk do
+    local p = junk[i]
+    if p ~= "/tmp" and filesystem.exists(p) then
+      pcall(filesystem.remove, p)
+    end
+  end
+  -- Clean any leftover *.tmp files inside /maxim/
+  if filesystem.exists("/maxim") then
+    for name in filesystem.list("/maxim") do
+      if name and name:sub(-4) == ".tmp" then
+        pcall(filesystem.remove, "/maxim/" .. name)
+      end
+    end
+  end
+end
+
 -- Apply update from media with live BIOS UI progress bar; preserves /maxim/config.lua
 function M.applyFromMedia(ui, sound, info, forceConfig)
   local w, h = ui.size()
@@ -117,17 +140,18 @@ function M.applyFromMedia(ui, sound, info, forceConfig)
     os.sleep(0)
   end
 
-  -- Refresh launcher and auto-boot entry
+  -- Refresh launcher and auto-boot entry, then clean obsolete/temp files
   local fl = io.open("/home/digger.lua", "wb")
   if fl then fl:write('dofile("/maxim/digger.lua")\n'); fl:close() end
   local fs_sh = io.open("/home/.shrc", "wb")
   if fs_sh then fs_sh:write("/maxim/boot.lua\n"); fs_sh:close() end
+  M.cleanupDrive()
 
   if failed == 0 then
     if sound then sound.complete() end
     ui.modal("UPDATE COMPLETE", {
       "Updated to " .. info.remote.label,
-      "Config preserved.",
+      "Config preserved. Drive cleaned.",
       "System will reboot now.",
     }, { "REBOOT" }, 3)
     computer.shutdown(true)

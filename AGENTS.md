@@ -103,4 +103,4 @@
 
 ## Latest change
 
-Optimized `MAXIM-ELECTRONICS // DIGGER` speed & empty-area skipping (`BUILD 0.2.112`): pre-pass 3D Geolyzer radar skips empty passes in ~1.6s, snipes sparse passes (≤36 blocks) directly without snaking, trims empty lanes/ends, uses 3-step strided vertical checks, single-swing movement digs, cached `inventorySize()`, and throttled durability checks.
+Reworked `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.113`): compact low-RAM flat integer voxel grid + bootloader memory release + post-update drive cleanup (fixes 512KB OOM without floppy), blocked-front recovery, 1-block air-gap ring protection, lane-transition corner-pillar anchor preservation, and 3×3 wall-center-first Geolyzer radar cleanup (`0` missed across all 7 benchmark scenarios).
