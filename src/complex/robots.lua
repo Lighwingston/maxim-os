@@ -1,5 +1,6 @@
--- MAXIM-ELECTRONICS // COMPLEX — Connections & Unit Control Module v1.1
--- Corporate Tier 3 UI: Connections list (unit + task) and Unit Detail HUD (blue block map + red dot, logs, controls).
+-- MAXIM-ELECTRONICS // COMPLEX — Connections & Unit Detail HUD v2.0
+-- Industrial Yellow (#F5B800) & Critical Red (#EF4444) corporate design.
+-- Square solid-block Zone Map (clean solid tiles, crisp black/red unit square, zero noisy symbols!).
 
 local computer = require("computer")
 local tasks = require("tasks")
@@ -7,20 +8,19 @@ local tasks = require("tasks")
 local M = {}
 
 local C_BG        = 0x000000
-local C_PANEL_BG  = 0x060B14
-local C_FG        = 0xE2E8F0
-local C_DIM       = 0x64748B
-local C_BORDER    = 0x3B4A62
-local C_BRAND     = 0x38BDF8
-local C_SEL_BG    = 0x1D4ED8
-local C_SEL_FG    = 0xFFFFFF
+local C_BAR_BG    = 0x16140D
+local C_FG        = 0xE6E6E6
+local C_DIM       = 0x7A7A7A
+local C_YELLOW    = 0xF5B800
 local C_OK        = 0x22C55E
-local C_AMBER     = 0xF59E0B
 local C_ERR       = 0xEF4444
-local C_AREA_TODO = 0x1E56C8
-local C_AREA_DONE = 0x0B2252
-local C_AREA_OUT  = 0x080D16
-local C_ROBOT_DOT = 0xFF2222
+local C_ERR_BG    = 0x2A0909
+local C_AREA_TODO = 0x1E56C8 -- Active unmined zone (clean solid blue squares)
+local C_AREA_DONE = 0x0C234E -- Cleared zone (deep navy solid squares)
+local C_AREA_OUT  = 0x090909 -- Outside task bounds
+local C_HOME_SQ   = 0xF5B800 -- Dock (0,0,0) solid industrial yellow square
+local C_UNIT_SQ   = 0x000000 -- Robot position: clean solid black square (with red fallback if outside zone)
+local C_UNIT_OUT  = 0xEF4444 -- Robot square when parked outside blue zone (red square)
 
 local function padRight(s, w)
   s = tostring(s or "")
@@ -31,6 +31,18 @@ end
 local function setCol(gpu, bg, fg)
   if gpu.getBackground() ~= bg then gpu.setBackground(bg) end
   if gpu.getForeground() ~= fg then gpu.setForeground(fg) end
+end
+
+local function getAlertInfo(unit, online)
+  local t = unit.telem or {}
+  local st = online and (t.st or "IDLE") or "OFFLINE"
+  if not online then return "OFFLINE", "UNIT SIGNAL LOST", true end
+  if st == "NO CHEST" or st == "NO CHEST!" then return "ALERT", "DOCK CONTAINER MISSING", true end
+  if st == "CHEST FULL" or st == "CHEST FULL!" then return "ALERT", "DOCK CONTAINER FULL", true end
+  if st == "TOOL LOW" or st == "TOOL LOW!" then return "ALERT", "TOOL CRITICAL / MISSING", true end
+  if (t.bat or 100) <= 18 then return "WARN", "LOW POWER (" .. (t.bat or 0) .. "%)", true end
+  if (t.toolPct or 100) <= 10 and (t.toolPct or 100) > 0 then return "WARN", "LOW TOOL DURABILITY", true end
+  return nil, nil, false
 end
 
 local function isBlockClearedInPass(t, bx, bz)
@@ -87,96 +99,109 @@ local function isBlockClearedInPass(t, bx, bz)
   return false
 end
 
-local function drawTaskAreaMap(ui, unit, mx, my, mw, mh)
+-- Square solid-block Zone Map (2-char cells `"  "` so each block renders as a true 1:1 square!)
+local function drawTaskAreaMap(ui, unit, mx, my, mw, mh, danger)
   local gpu = ui.getGpu()
   if not gpu or mw < 8 or mh < 6 then return end
   local isColor = ui.isColor()
   local t = unit.telem or {}
 
-  ui.box(mx, my, mw, mh, "ZONE MAP")
+  ui.box(mx, my, mw, mh, "ZONE MAP", danger and C_ERR or nil)
   local innerX, innerY = mx + 2, my + 1
   local innerW, innerH = mw - 4, mh - 3
 
   local minX, maxX = t.minX or 0, t.maxX or 0
   local minZ, maxZ = t.minZ or 0, t.maxZ or 0
   local rx, rz = t.x or 0, t.z or 0
+  local hasArea = t.active or (maxX > minX) or (maxZ > minZ)
 
   local viewMinX = math.min(minX, 0, rx)
   local viewMaxX = math.max(maxX, 0, rx)
   local viewMinZ = math.min(minZ, 0, rz)
   local viewMaxZ = math.max(maxZ, 0, rz)
-  if not t.active and maxX == 0 and minX == 0 and maxZ == 0 and minZ == 0 then
+  if not hasArea then
     viewMinX, viewMaxX, viewMinZ, viewMaxZ = -2, 13, -2, 13
   end
 
+  -- Always enforce square aspect: 2 horizontal terminal chars = 1 vertical row = 1 square block!
+  local cellW = 2
+  local maxCols = math.max(1, math.floor(innerW / cellW))
+  local maxRows = math.max(1, innerH)
   local spanX = viewMaxX - viewMinX + 1
   local spanZ = viewMaxZ - viewMinZ + 1
-  local cellW = ((spanZ * 2) <= innerW) and 2 or 1
-  local stepX = math.max(1, math.ceil(spanX / math.max(1, innerH)))
-  local stepZ = math.max(1, math.ceil(spanZ / math.max(1, math.floor(innerW / cellW))))
+  -- Uniform scale step across both X and Z so square zones stay true squares (never stretched rectangles!)
+  local step = math.max(1, math.ceil(spanX / maxRows), math.ceil(spanZ / maxCols))
 
-  local gridCols = math.min(math.floor(innerW / cellW), math.ceil(spanZ / stepZ))
-  local gridRows = math.min(innerH, math.ceil(spanX / stepX))
+  local gridRows = math.min(maxRows, math.ceil(spanX / step))
+  local gridCols = math.min(maxCols, math.ceil(spanZ / step))
   local startX = innerX + math.floor((innerW - (gridCols * cellW)) / 2)
   local startY = innerY + math.floor((innerH - gridRows) / 2)
 
   for r = 0, gridRows - 1 do
-    local bxHi = viewMaxX - (r * stepX)
-    local bxLo = math.max(viewMinX, bxHi - stepX + 1)
+    local bxHi = viewMaxX - (r * step)
+    local bxLo = math.max(viewMinX, bxHi - step + 1)
     local sy = startY + r
 
     for c = 0, gridCols - 1 do
-      local bzLo = viewMinZ + (c * stepZ)
-      local bzHi = math.min(viewMaxZ, bzLo + stepZ - 1)
+      local bzLo = viewMinZ + (c * step)
+      local bzHi = math.min(viewMaxZ, bzLo + step - 1)
       local sx = startX + (c * cellW)
 
       local hasRobot = (rx >= bxLo and rx <= bxHi and rz >= bzLo and rz <= bzHi)
       local hasHome = (0 >= bxLo and 0 <= bxHi and 0 >= bzLo and 0 <= bzHi)
-      local inTask = (t.active or (maxX > minX or maxZ > minZ))
-        and (bxHi >= minX and bxLo <= maxX and bzHi >= minZ and bzLo <= maxZ)
+      local inTask = hasArea and (bxHi >= minX and bxLo <= maxX and bzHi >= minZ and bzLo <= maxZ)
 
       if hasRobot then
-        local scrArrow = ((t.dir == 0) and "^") or ((t.dir == 1) and ">") or ((t.dir == 2) and "v") or "<"
-        setCol(gpu, isColor and C_ROBOT_DOT or 0xFFFFFF, isColor and 0xFFFFFF or 0x000000)
-        gpu.set(sx, sy, (cellW == 2) and ("@" .. scrArrow) or "@")
+        -- Clean solid square block for the robot (no weird "@^" glyphs!)
+        if isColor then
+          setCol(gpu, inTask and C_UNIT_SQ or C_UNIT_OUT, C_UNIT_OUT)
+          gpu.set(sx, sy, "  ")
+        else
+          setCol(gpu, 0xFFFFFF, 0x000000)
+          gpu.set(sx, sy, "  ")
+        end
       elseif hasHome then
-        setCol(gpu, isColor and (inTask and C_AREA_TODO or C_BG) or 0x000000, isColor and C_AMBER or 0xFFFFFF)
-        gpu.set(sx, sy, (cellW == 2) and "H " or "H")
+        if isColor then
+          setCol(gpu, C_HOME_SQ, 0x000000)
+          gpu.set(sx, sy, "  ")
+        else
+          setCol(gpu, 0x000000, 0xFFFFFF)
+          gpu.set(sx, sy, "[]")
+        end
       elseif inTask then
         local cleared = isBlockClearedInPass(t, bxLo, bzLo)
         if isColor then
-          if cleared then
-            setCol(gpu, C_AREA_DONE, 0x3A6EA5)
-            gpu.set(sx, sy, (cellW == 2) and ". " or ".")
-          else
-            setCol(gpu, C_AREA_TODO, 0x7FB3FF)
-            gpu.set(sx, sy, (cellW == 2) and "[]" or "#")
-          end
+          setCol(gpu, cleared and C_AREA_DONE or C_AREA_TODO, C_BG)
+          gpu.set(sx, sy, "  ")
         else
           setCol(gpu, 0x000000, 0xFFFFFF)
-          gpu.set(sx, sy, cleared and ((cellW == 2) and ". " or ".") or ((cellW == 2) and "##" or "#"))
+          gpu.set(sx, sy, cleared and ". " or "##")
         end
       else
-        setCol(gpu, isColor and C_AREA_OUT or 0x000000, isColor and 0x1E293B or 0xFFFFFF)
-        gpu.set(sx, sy, (cellW == 2) and "  " or " ")
+        setCol(gpu, isColor and C_AREA_OUT or C_BG, C_BG)
+        gpu.set(sx, sy, "  ")
       end
     end
   end
 
+  -- Clean swatch legend at bottom of Zone Map
   local legY = my + mh - 2
   setCol(gpu, C_BG, C_DIM)
   gpu.set(mx + 2, legY, padRight("", mw - 4))
   if isColor then
-    setCol(gpu, C_AREA_TODO, 0xFFFFFF); gpu.set(mx + 2, legY, "[]")
-    setCol(gpu, C_BG, C_DIM);           gpu.set(mx + 4, legY, " Pending ")
-    setCol(gpu, C_AREA_DONE, 0x7FB3FF); gpu.set(mx + 13, legY, ". ")
-    setCol(gpu, C_BG, C_DIM);           gpu.set(mx + 15, legY, " Cleared ")
-    setCol(gpu, C_ROBOT_DOT, 0xFFFFFF); gpu.set(mx + 24, legY, "@^")
-    setCol(gpu, C_BG, C_DIM);           gpu.set(mx + 26, legY, " Unit ")
-    setCol(gpu, C_BG, C_AMBER);         gpu.set(mx + 32, legY, "H")
-    setCol(gpu, C_BG, C_DIM);           gpu.set(mx + 33, legY, " Dock")
+    setCol(gpu, C_AREA_TODO, C_BG); gpu.set(mx + 2, legY, "  ")
+    setCol(gpu, C_BG, C_DIM);       gpu.set(mx + 4, legY, " Zone ")
+    setCol(gpu, C_AREA_DONE, C_BG); gpu.set(mx + 10, legY, "  ")
+    setCol(gpu, C_BG, C_DIM);       gpu.set(mx + 12, legY, " Done ")
+    setCol(gpu, C_UNIT_SQ, C_FG);   gpu.set(mx + 18, legY, "[]")
+    setCol(gpu, C_BG, C_DIM);       gpu.set(mx + 20, legY, " Unit ")
+    setCol(gpu, C_HOME_SQ, C_BG);   gpu.set(mx + 26, legY, "  ")
+    setCol(gpu, C_BG, C_DIM);       gpu.set(mx + 28, legY, " Dock")
+    if step > 1 then
+      gpu.set(mx + 34, legY, string.format(" (1:%d)", step))
+    end
   else
-    ui.dimText(mx + 2, legY, "## Pending  . Cleared  @ Unit  H Dock", mw - 4)
+    ui.dimText(mx + 2, legY, "## Zone  . Done  [] Unit", mw - 4)
   end
 end
 
@@ -227,7 +252,7 @@ local function promptRemoteTaskModal(ui, sound, unit, sendCmdFn)
     for i = 1, #btns do
       local lbl = "[ " .. btns[i] .. " ]"
       if ui.isColor() and sel == actionRow and btnSel == i then
-        ui.colorText(cx, btnY, lbl, C_SEL_FG, C_SEL_BG)
+        ui.colorText(cx, btnY, lbl, 0x000000, C_YELLOW)
       else
         ui.text(cx, btnY, lbl, sel == actionRow and btnSel == i)
       end
@@ -281,7 +306,7 @@ local function promptRenameModal(ui, sound, unit, sendCmdFn, saveFleetFn)
   while true do
     ui.box(bx, by, bw, bh, "RENAME UNIT")
     ui.text(bx + 2, by + 2, "Callsign (max 16):", false, bw - 4)
-    ui.colorText(bx + 2, by + 4, " " .. padRight(buf .. "_", bw - 6), C_SEL_FG, C_SEL_BG, bw - 4)
+    ui.colorText(bx + 2, by + 4, " " .. padRight(buf .. "_", bw - 6), 0x000000, C_YELLOW, bw - 4)
     ui.dimText(bx + 2, by + 6, "[Enter] Save  [Bksp] Del  [Esc] Cancel", bw - 4)
     local k = ui.waitKey(0.5)
     if k == "enter" then
@@ -311,19 +336,20 @@ function M.showUnitDetail(ctx, unit)
     local t = unit.telem or {}
     local online = (computer.uptime() - (unit.lastSeen or -999)) <= ctx.cfg.offlineTimeoutSec
     local st = online and (t.st or "IDLE") or "OFFLINE"
+    local alertTag, alertMsg, hasAlert = getAlertInfo(unit, online)
 
     ui.clear()
     ui.header("CONNECTIONS // " .. (unit.name or unit.addr:sub(1, 6)),
-      string.format("%s  |  BAT %3d%%", st, t.bat or 0))
+      string.format("%s  |  PWR %3d%%", st, t.bat or 0))
 
     local mapW = math.max(30, math.floor(w * 0.56))
     local rightX = mapW + 1
     local rightW = w - mapW
     local panelH = h - 3
 
-    drawTaskAreaMap(ui, unit, 1, 2, mapW, panelH)
+    drawTaskAreaMap(ui, unit, 1, 2, mapW, panelH, hasAlert and alertTag ~= "WARN")
 
-    ui.box(rightX, 2, rightW, panelH, "TELEMETRY")
+    ui.box(rightX, 2, rightW, panelH, "TELEMETRY", (hasAlert and alertTag ~= "WARN") and C_ERR or nil)
     local rx, rw = rightX + 2, rightW - 4
 
     local pSteps = math.max(1, t.pSteps or 1)
@@ -338,60 +364,68 @@ function M.showUnitDetail(ctx, unit)
     local passBlocksEst = areaW * areaL * ((t.aoe == 3) and 3 or 1)
     local remBlocks = t.active and math.max(0, math.floor(passBlocksEst * (1 - passRatio) + 0.5)) or 0
 
-    local stColor = (not online and C_ERR) or ((st == "DIGGING" or st == "MOVING") and C_AMBER) or C_OK
-    ui.text(rx, 3, "Unit  : " .. padRight(unit.name or "UNIT", 16), false, rw)
-    ui.colorText(rx + 25, 3, "[" .. st .. "]", stColor, C_BG, math.max(0, rw - 25))
-    ui.text(rx, 4, string.format("Task  : %s", t.task or "NONE"), false, rw)
-    ui.text(rx, 5, string.format("Coords: X:%-4d Y:%-4d Z:%-4d", t.x or 0, t.y or 0, t.z or 0), false, rw)
-    ui.text(rx, 6, string.format("Power : %3d%%      Tool : %s", t.bat or 0, t.tool or "---"), false, rw)
-    ui.text(rx, 7, string.format("Cargo : %2d free   Dug  : %-6d Trips:%d", t.free or 0, t.dug or 0, t.trips or 0), false, rw)
+    local rowY = 3
+    if hasAlert then
+      local isCrit = (alertTag ~= "WARN")
+      ui.badge(rx, rowY, "!", isCrit and 0xFFFFFF or 0x000000, isCrit and C_ERR or C_YELLOW)
+      ui.colorText(rx + 4, rowY, padRight(" " .. alertMsg, rw - 4), isCrit and 0xFCA5A5 or C_YELLOW, isCrit and C_ERR_BG or C_BAR_BG, rw - 4)
+      rowY = rowY + 2
+    end
+
+    local stColor = (not online and C_ERR) or ((st == "DIGGING" or st == "MOVING") and C_YELLOW) or C_OK
+    ui.text(rx, rowY, "Unit  : " .. padRight(unit.name or "UNIT", 16), false, rw)
+    ui.colorText(rx + 25, rowY, "[" .. st .. "]", stColor, C_BG, math.max(0, rw - 25))
+    ui.text(rx, rowY + 1, string.format("Task  : %s", t.task or "NONE"), false, rw)
+    ui.text(rx, rowY + 2, string.format("Coords: X:%-4d Y:%-4d Z:%-4d", t.x or 0, t.y or 0, t.z or 0), false, rw)
+    ui.text(rx, rowY + 3, string.format("Power : %3d%%      Tool : %s", t.bat or 0, t.tool or "---"), false, rw)
+    ui.text(rx, rowY + 4, string.format("Cargo : %2d free   Dug  : %-6d Trips:%d", t.free or 0, t.dug or 0, t.trips or 0), false, rw)
 
     local barW = math.max(8, rw - 16)
-    ui.text(rx, 9,  string.format("Pass %2d:", pIdx), false, 8)
-    ui.progressBar(rx + 8, 9, barW, passRatio)
-    ui.text(rx, 10, "Total  :", false, 8)
-    ui.progressBar(rx + 8, 10, barW, totalRatio)
-    ui.dimText(rx, 11, string.format("Remaining: ~%d blk  |  Pass %d/%d", remBlocks, pIdx, pTot), rw)
+    local pRow = rowY + 6
+    ui.text(rx, pRow,     string.format("Pass %2d:", pIdx), false, 8)
+    ui.progressBar(rx + 8, pRow, barW, passRatio)
+    ui.text(rx, pRow + 1, "Total  :", false, 8)
+    ui.progressBar(rx + 8, pRow + 1, barW, totalRatio)
+    ui.dimText(rx, pRow + 2, string.format("Remaining: ~%d blk  |  Pass %d/%d", remBlocks, pIdx, pTot), rw)
 
-    -- Clickable action buttons row
-    ui.hline(rightX, 13, rightW, "CONTROLS")
-    local btnRow1 = 14
-    local btnRow2 = 15
+    local ctlH = pRow + 4
+    ui.hline(rightX, ctlH, rightW, "CONTROLS")
     local btns1 = {
-      { key = "space", lbl = (st == "HOLD" or st == "PAUSED") and "[Spc] RESUME" or "[Spc] HOLD" },
-      { key = "p",     lbl = "[P] DOCK" },
-      { key = "h",     lbl = "[H] ABORT" },
+      { key = "space", lbl = (st == "HOLD" or st == "PAUSED") and "[Spc] RESUME" or "[Spc] HOLD", fg = C_YELLOW },
+      { key = "p",     lbl = "[P] DOCK",   fg = C_YELLOW },
+      { key = "h",     lbl = "[H] ABORT",  fg = C_ERR },
     }
     local btns2 = {
-      { key = "n", lbl = "[N] TASK" },
-      { key = "d", lbl = "[D] DUMP" },
-      { key = "r", lbl = "[R] RENAME" },
+      { key = "n", lbl = "[N] TASK",   fg = C_FG },
+      { key = "d", lbl = "[D] DUMP",   fg = C_FG },
+      { key = "r", lbl = "[R] RENAME", fg = C_FG },
     }
     local hitBtns = {}
-    local function drawBtnRow(rowY, list)
+    local function drawBtnRow(yPos, list)
       local cx = rx
       for i = 1, #list do
         local b = list[i]
-        ui.colorText(cx, rowY, b.lbl, C_BRAND, C_PANEL_BG, rw - (cx - rx))
-        table.insert(hitBtns, { y = rowY, x1 = cx, x2 = cx + #b.lbl - 1, key = b.key })
+        ui.colorText(cx, yPos, b.lbl, b.fg, C_BAR_BG, rw - (cx - rx))
+        table.insert(hitBtns, { y = yPos, x1 = cx, x2 = cx + #b.lbl - 1, key = b.key })
         cx = cx + #b.lbl + 2
       end
     end
-    drawBtnRow(btnRow1, btns1)
-    drawBtnRow(btnRow2, btns2)
+    drawBtnRow(ctlH + 1, btns1)
+    drawBtnRow(ctlH + 2, btns2)
 
-    ui.hline(rightX, 17, rightW, "LOG")
+    local logH = ctlH + 4
+    ui.hline(rightX, logH, rightW, "LOG")
     local logs = t.logs or {}
-    local maxLogs = (2 + panelH - 2) - 18
+    local maxLogs = (2 + panelH - 2) - (logH + 1)
     local startIdx = math.max(1, #logs - maxLogs + 1)
-    local row = 18
+    local lRow = logH + 1
     if #logs == 0 then
-      ui.dimText(rx, row, "No entries.", rw)
+      ui.dimText(rx, lRow, "No entries.", rw)
     else
       for i = startIdx, #logs do
-        if row <= panelH then
-          ui.dimText(rx, row, "> " .. tostring(logs[i]), rw)
-          row = row + 1
+        if lRow <= panelH then
+          ui.dimText(rx, lRow, "> " .. tostring(logs[i]), rw)
+          lRow = lRow + 1
         end
       end
     end
@@ -405,9 +439,7 @@ function M.showUnitDetail(ctx, unit)
     if k == "touch" then
       for i = 1, #hitBtns do
         local hb = hitBtns[i]
-        if ty == hb.y and tx >= hb.x1 and tx <= hb.x2 then
-          k = hb.key; break
-        end
+        if ty == hb.y and tx >= hb.x1 and tx <= hb.x2 then k = hb.key; break end
       end
     end
 
@@ -420,7 +452,7 @@ function M.showUnitDetail(ctx, unit)
     elseif k == "p" then
       sound.confirm(); ctx.sendCmd(unit, { cmd = "PAUSE" })
     elseif k == "h" then
-      if ui.modal("ABORT TASK", { "Abort active operation on " .. (unit.name or "unit") .. "?" }, { "ABORT", "CANCEL" }) == 1 then
+      if ui.modal("ABORT OPERATION", { "Halt active task on " .. (unit.name or "unit") .. "?", "Unit will return to dock." }, { "ABORT", "CANCEL" }, nil, { danger = true }) == 1 then
         sound.alert(); ctx.sendCmd(unit, { cmd = "ABORT" })
       end
     elseif k == "d" then
@@ -435,8 +467,7 @@ function M.showUnitDetail(ctx, unit)
   end
 end
 
--- Clean corporate Connections list: shows ONLY connected units and their task!
--- Returns table of row hitboxes `{ rowY -> unitIdx }` for direct mouse/touch click.
+-- Clean corporate Connections list: shows ONLY connected units, status/alert badge, and active task.
 function M.drawConnectionsView(ctx, selIdx)
   local ui = ctx.ui
   local w, h = ui.size()
@@ -447,7 +478,7 @@ function M.drawConnectionsView(ctx, selIdx)
   ui.box(1, boxY, w, boxH, string.format("CONNECTIONS (%d)", #list))
 
   local colUnitW = math.max(22, math.floor((w - 6) * 0.34))
-  local colStatW = 14
+  local colStatW = 16
   local colTaskW = math.max(16, (w - 6) - colUnitW - colStatW)
 
   ui.dimText(3, boxY + 1,
@@ -470,22 +501,32 @@ function M.drawConnectionsView(ctx, selIdx)
     local t = u.telem or {}
     local online = (computer.uptime() - (u.lastSeen or -999)) <= ctx.cfg.offlineTimeoutSec
     local st = online and (t.st or "IDLE") or "OFFLINE"
+    local alertTag, _, hasAlert = getAlertInfo(u, online)
     local taskStr = t.active and string.format("%s  [P%d]", t.task or "ACTIVE", t.pIdx or 1) or (t.task or "IDLE")
     local ry = boxY + 2 + i
     rowMap[ry] = idx
 
+    local statText = hasAlert and ("[!]" .. " " .. st) or (" *  " .. st)
     local line = (idx == selIdx and "> " or "  ") ..
       padRight(u.name or "UNIT", colUnitW - 2) ..
-      padRight(st, colStatW) ..
+      padRight(statText, colStatW) ..
       padRight(taskStr, colTaskW)
 
     if idx == selIdx then
-      ui.colorText(3, ry, padRight(line, w - 4), C_SEL_FG, C_SEL_BG, w - 4)
+      ui.colorText(3, ry, padRight(line, w - 4), 0x000000, (hasAlert and alertTag ~= "WARN") and C_ERR or C_YELLOW, w - 4)
     else
       ui.text(3, ry, padRight(line, w - 4), false, w - 4)
       if ui.isColor() then
-        local stCol = (not online and C_ERR) or ((st == "DIGGING" or st == "MOVING") and C_AMBER) or C_OK
-        ui.colorText(3 + colUnitW, ry, padRight(st, colStatW - 1), stCol, C_BG)
+        local stX = 3 + colUnitW
+        if hasAlert then
+          local isCrit = (alertTag ~= "WARN")
+          ui.badge(stX, ry, "!", isCrit and 0xFFFFFF or 0x000000, isCrit and C_ERR or C_YELLOW)
+          ui.colorText(stX + 4, ry, padRight(st, colStatW - 5), isCrit and C_ERR or C_YELLOW, C_BG)
+        else
+          local stCol = (st == "DIGGING" or st == "MOVING") and C_YELLOW or C_OK
+          ui.colorText(stX + 1, ry, "*", stCol, C_BG)
+          ui.colorText(stX + 4, ry, padRight(st, colStatW - 5), stCol, C_BG)
+        end
       end
     end
   end

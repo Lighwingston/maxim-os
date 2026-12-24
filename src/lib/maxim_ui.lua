@@ -1,5 +1,6 @@
--- MAXIM-ELECTRONICS // Terminal UI Library
--- Lua 5.2 compatible | Tier 1 (50x16 mono) & Tier 2/3 (color + touch).
+-- MAXIM-ELECTRONICS // Industrial Terminal UI Library v2.1
+-- Pure black canvas + Industrial Amber/Yellow (#F5B800) & Critical Red (#EF4444) accents.
+-- Lua 5.2/5.3 compatible | Tier 1 (50x16 mono) & Tier 2/3 (color + touch).
 
 local component = require("component")
 local event = require("event")
@@ -20,14 +21,14 @@ local THEME_MONO = {
   bg = 0x000000, fg = 0xFFFFFF,
   invBg = 0xFFFFFF, invFg = 0x000000,
   dimFg = 0xFFFFFF, accentFg = 0xFFFFFF,
-  borderFg = 0xFFFFFF,
+  borderFg = 0xFFFFFF, dangerFg = 0xFFFFFF,
 }
 
 local THEME_COLOR = {
-  bg = 0x000000, fg = 0xE2E8F0,
-  invBg = 0xE2E8F0, invFg = 0x000000,
-  dimFg = 0x64748B, accentFg = 0xFFB000,
-  borderFg = 0x3B4A62,
+  bg = 0x000000, fg = 0xE6E6E6,
+  invBg = 0xF5B800, invFg = 0x000000,
+  dimFg = 0x7A7A7A, accentFg = 0xF5B800,
+  borderFg = 0x4A432C, dangerFg = 0xEF4444,
 }
 
 local theme = THEME_MONO
@@ -102,6 +103,17 @@ function M.dimText(x, y, str, maxW)
   gpu.set(x, y, str)
 end
 
+-- Stylish badge helper: `[!]` red alert, `[!]` amber warn, `[+]` green ok
+function M.badge(x, y, sym, fg, bg)
+  if not gpu then return end
+  if isColor then
+    setColors(bg or 0xEF4444, fg or 0xFFFFFF)
+  else
+    setColors(theme.invBg, theme.invFg)
+  end
+  gpu.set(x, y, "[" .. tostring(sym or "!") .. "]")
+end
+
 function M.header(title, rightText)
   if not gpu then return end
   local left = " " .. M.BRAND .. " // " .. tostring(title or "")
@@ -114,14 +126,13 @@ function M.header(title, rightText)
     line = left:sub(1, math.max(1, screenW - #right - 1)) .. " " .. right
   end
   if isColor then
-    setColors(0x102038, 0xFFFFFF)
+    setColors(0x16140D, 0xE6E6E6)
+    gpu.set(1, 1, padRight(line, screenW))
+    setColors(0xF5B800, 0x000000)
+    gpu.set(1, 1, " " .. M.BRAND .. " ")
   else
     setColors(theme.invBg, theme.invFg)
-  end
-  gpu.set(1, 1, padRight(line, screenW))
-  if isColor then
-    setColors(0x102038, 0x38BDF8)
-    gpu.set(2, 1, M.BRAND)
+    gpu.set(1, 1, padRight(line, screenW))
   end
 end
 
@@ -137,7 +148,7 @@ function M.footer(statusText, keysText)
   gpu.set(1, statusY, padRight(" " .. tostring(statusText or ""), screenW))
 
   local left = " " .. tostring(keysText or "")
-  local right = (M.BUILD_LABEL and #M.BUILD_LABEL > 0) and (M.BUILD_LABEL .. " ") or ""
+  local right = (M.BUILD_LABEL and #M.BUILD_LABEL > 0) and (" " .. M.BUILD_LABEL .. " ") or ""
   local line
   local gap = screenW - #left - #right
   if gap >= 1 then
@@ -148,20 +159,22 @@ function M.footer(statusText, keysText)
     line = padRight(left, screenW)
   end
   if isColor then
-    setColors(0x102038, 0xE2E8F0)
+    setColors(0x16140D, 0xE6E6E6)
+    gpu.set(1, keysY, padRight(line, screenW))
+    if #right > 0 then
+      setColors(0xF5B800, 0x000000)
+      gpu.set(screenW - #right + 1, keysY, right)
+    end
   else
     setColors(theme.invBg, theme.invFg)
-  end
-  gpu.set(1, keysY, padRight(line, screenW))
-  if isColor and #right > 0 then
-    setColors(0x102038, 0x38BDF8)
-    gpu.set(screenW - #right + 1, keysY, right)
+    gpu.set(1, keysY, padRight(line, screenW))
   end
 end
 
-function M.box(x, y, w, h, title)
+function M.box(x, y, w, h, title, borderOverride)
   if not gpu or w < 2 or h < 2 then return end
-  setColors(theme.bg, theme.borderFg)
+  local bCol = (isColor and borderOverride) or theme.borderFg
+  setColors(theme.bg, bCol)
   local innerW = w - 2
   local top
   if title and #title > 0 then
@@ -175,9 +188,9 @@ function M.box(x, y, w, h, title)
   gpu.set(x, y + h - 1, "+" .. string.rep("-", innerW) .. "+")
   if isColor and title and #title > 0 then
     local tDisp = title:sub(1, math.max(0, innerW - 6))
-    setColors(theme.bg, 0xE2E8F0)
+    setColors(theme.bg, borderOverride or 0xF5B800)
     gpu.set(x + 4, y, tDisp)
-    setColors(theme.bg, theme.borderFg)
+    setColors(theme.bg, bCol)
   end
   if h > 2 then
     gpu.fill(x, y + 1, 1, h - 2, "|")
@@ -196,7 +209,7 @@ function M.hline(x, y, w, title)
     if #tag > innerW then tag = tag:sub(1, innerW) end
     gpu.set(x, y, "+" .. tag .. string.rep("-", innerW - #tag) .. "+")
     if isColor then
-      setColors(theme.bg, 0x94A3B8)
+      setColors(theme.bg, 0xD4A017)
       gpu.set(x + 4, y, title:sub(1, math.max(0, innerW - 6)))
     end
   else
@@ -212,7 +225,7 @@ function M.menuRow(x, y, w, label, value, selected, labelW)
   local line = (val ~= "") and (prefix .. padRight(label, labelW) .. ": " .. val) or (prefix .. label)
   line = padRight(line, w)
   if selected then
-    setColors(isColor and 0x1D4ED8 or theme.invBg, isColor and 0xFFFFFF or theme.invFg)
+    setColors(theme.invBg, theme.invFg)
   else
     setColors(theme.bg, theme.fg)
   end
@@ -226,8 +239,8 @@ function M.progressBar(x, y, barW, ratio)
   local pct = string.format(" %3d%%", math.floor(ratio * 100 + 0.5))
   if isColor then
     setColors(theme.bg, theme.borderFg); gpu.set(x, y, "[")
-    setColors(0x1D4ED8, 0x93C5FD); gpu.set(x + 1, y, string.rep("=", filled))
-    setColors(0x0F172A, 0x334155); gpu.set(x + 1 + filled, y, string.rep("-", barW - filled))
+    setColors(0xF5B800, 0x000000); gpu.set(x + 1, y, string.rep("=", filled))
+    setColors(0x16140D, 0x4A432C); gpu.set(x + 1 + filled, y, string.rep("-", barW - filled))
     setColors(theme.bg, theme.borderFg); gpu.set(x + 1 + barW, y, "]")
     setColors(theme.bg, theme.fg); gpu.set(x + 2 + barW, y, pct)
   else
@@ -287,9 +300,12 @@ function M.waitKey(timeout)
   end
 end
 
-function M.modal(title, lines, buttons, countdownSec)
+-- Modal dialog with optional countdown and danger style (`opts.danger = true` renders red border + `[!]` icon)
+function M.modal(title, lines, buttons, countdownSec, opts)
   buttons = buttons or { "OK" }
-  local boxW = math.min(screenW - 4, 46)
+  opts = opts or {}
+  local isDanger = opts.danger == true
+  local boxW = math.min(screenW - 4, 48)
   local boxH = math.min(screenH - 2, #lines + 6)
   local bx = math.floor((screenW - boxW) / 2) + 1
   local by = math.floor((screenH - boxH) / 2) + 1
@@ -297,14 +313,19 @@ function M.modal(title, lines, buttons, countdownSec)
   local deadline = countdownSec and (computer.uptime() + countdownSec) or nil
 
   while true do
-    M.box(bx, by, boxW, boxH, title)
+    M.box(bx, by, boxW, boxH, title, isDanger and 0xEF4444 or 0xF5B800)
     local maxLines = boxH - 5
     for i = 1, math.min(#lines, maxLines) do
       local txt = lines[i]
       if deadline and i == #lines then
         txt = txt .. " (" .. math.max(0, math.ceil(deadline - computer.uptime())) .. "s)"
       end
-      M.text(bx + 2, by + i, txt, false, boxW - 4)
+      if isDanger and i == 1 and isColor then
+        M.badge(bx + 2, by + i, "!", 0xFFFFFF, 0xEF4444)
+        M.colorText(bx + 6, by + i, txt, 0xFCA5A5, 0x000000, boxW - 8)
+      else
+        M.text(bx + 2, by + i, txt, false, boxW - 4)
+      end
     end
 
     local totalBtnW = 0
@@ -319,7 +340,7 @@ function M.modal(title, lines, buttons, countdownSec)
       local lbl = "[ " .. buttons[i] .. " ]"
       btnRanges[i] = { x1 = curX, x2 = curX + #lbl - 1 }
       if isColor and i == sel then
-        M.colorText(curX, btnY, lbl, 0xFFFFFF, 0x1D4ED8, boxW - 4)
+        M.colorText(curX, btnY, lbl, 0x000000, isDanger and 0xEF4444 or 0xF5B800, boxW - 4)
       else
         M.text(curX, btnY, lbl, i == sel, boxW - 4)
       end
@@ -339,7 +360,7 @@ function M.modal(title, lines, buttons, countdownSec)
       return sel
     elseif key == "back" or key == "q" then
       return #buttons
-    elseif key ~= nil and key ~= "touch" then
+    elseif key ~= nil and key ~= "touch" and key ~= "pair_req" and key ~= "pair_done" then
       deadline = nil
     end
 

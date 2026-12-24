@@ -219,11 +219,12 @@ function M.runPairing()
     if onLog then onLog("Paired -> " .. pairCfg.baseName) end
     if getSnapshotFn then getSnapshotFn(true) end
     sound.complete()
-    ui.modal("PAIRED WITH BASE", {
-      "Base : " .. pairCfg.baseName,
+    ui.modal("LINK ESTABLISHED", {
+      "Host : " .. pairCfg.baseName,
       "Unit : " .. pairCfg.robotName,
-      "Mode : " .. (pairCfg.viaTunnel and "LINKED TUNNEL" or "WIRELESS 4810"),
-    }, { "OK" })
+      "Auto-closing...",
+    }, { "OK" }, 2)
+    if getSnapshotFn then getSnapshotFn(true) end
   end
 end
 

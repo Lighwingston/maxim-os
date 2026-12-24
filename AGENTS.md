@@ -104,4 +104,4 @@
 
 ## Latest change
 
-Shipped `BUILD 0.3.3`: fixed wireless pairing approval loop (`modem.send` now routes to the peer's wireless **modem UUID** `senderAddr` instead of `computer.address()`, unified `net.sign` across Data-Card and non-Data-Card machines so MACs always match, and silently re-sends `PAIR_ACCEPT` on duplicate in-flight beacons).
+Shipped `BUILD 0.3.4`: fixed pairing modal closing & post-pair OFFLINE status (2s auto-close on robot `LINK ESTABLISHED` modal + duplicate beacon purge + 4s heartbeat ping & 18s timeout), added dedicated `2: UPDATES` tab in `COMPLEX` with direct GitHub online update & floppy writer (`updater.lua`), switched UI accent to Industrial Yellow (`#F5B800`) with `[!]` red/amber danger badges and modals, and replaced `@^` map symbols with true square solid-color blocks (black unit square inside blue zone).

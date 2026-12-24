@@ -13,7 +13,7 @@ return {
   soundEnabled = true,
 
   -- Seconds without telemetry before a paired robot is marked OFFLINE
-  offlineTimeoutSec = 10,
+  offlineTimeoutSec = 18,
 
   -- Require confirmation before dropping to OpenOS shell from main screen
   confirmShellExit = true,
