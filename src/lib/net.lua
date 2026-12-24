@@ -16,6 +16,7 @@ local modems = {}
 local tunnels = {}
 local txSeq = 0
 local rxSeqMap = {}
+local strength = 400 -- current power of the wireless cards
 
 -- Fast, deterministic 64-bit keyed MAC (identical on all OpenComputers tiers, Lua 5.2 & 5.3,
 -- with or without a Data Card so Base PC and Robots never mismatch hashes).
@@ -45,6 +46,7 @@ end
 function M.init()
   modems = {}
   tunnels = {}
+  strength = 400
   for addr in component.list("modem") do
     local p = component.proxy(addr)
     if p then
@@ -63,8 +65,11 @@ function M.init()
   return (#modems + #tunnels) > 0
 end
 
-function M.setWirelessRange(dist)
-  local str = math.min(400, math.max(32, math.ceil((dist or 400) + 24)))
+-- Every packet costs 0.05 energy per block of strength: 20 at full power, more than a robot's move (15).
+function M.setStrength(str)
+  str = math.min(400, math.max(24, math.ceil(str)))
+  if math.abs(str - strength) < 5 and str < 400 or str == strength then return end
+  strength = str
   for i = 1, #modems do
     if modems[i].isWireless and modems[i].isWireless() and modems[i].setStrength then
       pcall(modems[i].setStrength, str)

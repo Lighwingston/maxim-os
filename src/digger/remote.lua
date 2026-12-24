@@ -12,6 +12,7 @@ local SESSION_ID = 0
 local pairCfg = {}
 local remoteCmdQueue = {}
 local lastTelemAt = 0
+local heard, factor = nil, 2.5 -- last packet from COMPLEX: { dist, x, y, z, at }; strength needed per block of distance
 local ui, sound, tools, nav = nil, nil, nil, nil
 local onLog = nil
 local getSnapshotFn = nil
@@ -47,13 +48,23 @@ function M.popCmd()
   return table.remove(remoteCmdQueue, 1)
 end
 
+-- As much radio power as the way to COMPLEX needs. Solid blocks weaken the signal by their hardness over the whole
+-- distance (stone: 1.5 per block). Nothing heard for a while (COMPLEX answers every 20 s): full power, and more
+-- reserve from then on.
+local function tuneRadio(now)
+  if heard and now - heard.at > 50 then heard, factor = nil, math.min(8, factor * 1.5) end
+  if not heard then net.setStrength(400) return end
+  local moved = math.abs(nav.pos.x - heard.x) + math.abs(nav.pos.y - heard.y) + math.abs(nav.pos.z - heard.z)
+  net.setStrength((heard.dist + moved) * factor + 20)
+end
+
 function M.sendTelemetry(job, curPlan, curPassInfo, logs, stateLabel, force)
   if not net.hasRadio() or not M.isPaired() then return end
   local now = computer.uptime()
-  -- Throttle to 3.0s while digging to cut wireless energy burn by ~3x!
-  local interval = (stateLabel == "DIGGING") and 3.0 or 1.5
+  local interval = job.active and stateLabel ~= "DIGGING" and stateLabel ~= "HOLD" and stateLabel ~= "PAUSED" and 3 or 5
   if (not force) and (now - lastTelemAt) < interval then return end
   lastTelemAt = now
+  tuneRadio(now)
 
   local activeTask = job.active and job.queue[job.activeIdx] or nil
   local plan = curPlan or (activeTask and tasks.buildScanPlan(activeTask, tools.getMaxAoe())) or nil
@@ -123,13 +134,13 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
     or ((not pkt.viaTunnel) and pkt.senderAddr and pairCfg.baseModem ~= pkt.senderAddr)
   pairCfg.viaTunnel = pkt.viaTunnel
   if not pkt.viaTunnel and pkt.senderAddr then pairCfg.baseModem = pkt.senderAddr end
-  if (not pkt.viaTunnel) and pkt.dist and pkt.dist > 0 then
-    net.setWirelessRange(pkt.dist)
+  if pkt.type == "HI" and pkt.dist and pkt.dist > 0 then -- the answer to our telemetry: it really arrived with this much power
+    heard = { dist = pkt.dist, x = nav.pos.x, y = nav.pos.y, z = nav.pos.z, at = computer.uptime() }
   end
   if changed then net.saveStore(pairCfg) end
 
   if pkt.type == "PING" then
-    if getSnapshotFn then getSnapshotFn(true) end
+    if getSnapshotFn then getSnapshotFn(false) end -- COMPLEX pings every 4 s: answer no more often than usual
     return nil
   elseif pkt.type == "UNPAIR" then
     pairCfg = {}

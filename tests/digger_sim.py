@@ -39,6 +39,7 @@ def run(sc):
     t = time.time()
     r = fn((HERE / "digger_sim.lua").read_text(encoding="utf-8"), totable(L, p))
     out = {k: v for k, v in r.items() if isinstance(v, (int, float, str, bool))}
+    out["geo"] = p["geo"]
     out["log"] = list(r["log"].values()); out["wall"] = time.time() - t
     return out
 
@@ -91,6 +92,8 @@ def stress():
     add("islands, half the area not loaded", w=70, l=30, depth=24, terrain="islands", mode="room", h=9, loadR=18, seed=7, slots=48)
     add("solid, half the area not loaded", w=60, l=12, depth=14, mode="room", h=6, loadR=18, seed=8, slots=48)
     add("islands remote charger", w=60, l=40, depth=24, terrain="islands", mode="room", h=9, energy=20000, nav=True, charger=[-20, 0, 2], seed=9, remote=True, slots=48)
+    for i, t in enumerate(["wild", "mods", "normal", "wild"]): add(f"slow swings (water) {t} #{i}", w=14, l=12, depth=26, terrain=t, wetAt=5 + i * 9, seed=600 + i, yaw=i, geo=i < 3, loose=i == 3)
+    for i, t in enumerate(["wild", "mods"]): add(f"excavator wears out {t}", w=16, l=16, depth=26, terrain=t, wear=60, seed=610 + i)
     add("ravine no geo", w=14, l=14, depth=34, ravine=20, geo=False, loose=True)
     add("wild surface fluxbore", w=12, l=12, depth=20, terrain="wild", tools=["fluxbore"], seed=5)
     add("wild surface no geo", w=12, l=12, depth=20, terrain="wild", geo=False, loose=True)
@@ -113,6 +116,8 @@ def stress():
     add("48x48 (beyond scan range)", w=48, l=48, depth=14, slots=48)
     return out
 
+def r_tools(o): return o.get("tools", ["hammer", "excavator"])
+
 def problems(o, r):
     bad = []
     if not r["poseOk"]: bad.append("POSE")
@@ -123,6 +128,8 @@ def problems(o, r):
     if r.get("thrownUseful"): bad.append(f"THREW AWAY {r['thrownUseful']} useful")
     if o.get("trash", True) and r.get("chestJunk", 0) > 8: bad.append(f"JUNK IN CHEST {r['chestJunk']}")
     if o.get("sealed"): return bad
+    if r.get("dirtWrong", 0) > 6 + r.get("dirt", 0) * 0.05 and len(r_tools(o)) > 1 and r["geo"]: bad.append(f"HAMMER ON DIRT {r['dirtWrong']} of {r['dirt']}")
+    if o.get("wear") and not r.get("newTools"): bad.append("NEVER ASKED FOR A NEW EXCAVATOR")
     if r.get("behind", 0) > 8 and not o.get("loose") and not o.get("ravine") and not o.get("crashAt"): bad.append(f"LEFT {r['behind']} BEHIND UNTIL THE CLEANUP")
     if o.get("remote") and not r.get("charged"): bad.append("NEVER CHARGED")
     if o.get("remote") and r.get("arrive", 99999) < 1000: bad.append(f"ARRIVED WITH {r['arrive']}")

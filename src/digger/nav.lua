@@ -192,7 +192,7 @@ end
 -- Returns "dug" | "air" | "entity" | "bedrock" | "hard" (not breakable with our tools, but not bedrock), and for
 -- "dug" also whether the tool suited the block (false = only the centre broke, nil = unknown).
 -- hardness = what the scanner saw there: while blocks of one hardness keep suiting the equipped tool, only every
--- 6th of them is identified (1 tick each); a slow swing ends that trust at once.
+-- 12th of them is identified (1 tick and 10 energy each); a slow swing ends that trust at once.
 local trust = {} -- hardness bucket -> { tool type, good swings in a row }
 function M.strike(side, wide, exact, hardness)
   local swing = SWING[side]
@@ -200,7 +200,7 @@ function M.strike(side, wide, exact, hardness)
   local minDur = cfg.minToolDurability
   local bucket = hardness and hardness > 0.35 and math.floor(hardness * 4 + 0.5) or nil
   local t = bucket and trust[bucket]
-  local known = t and t[1] == tools.getCurrentType() and t[2] >= 4 and t[2] % 6 ~= 0
+  local known = t and t[1] == tools.getCurrentType() and t[2] >= 4 and t[2] % 12 ~= 0
   local info = known and { name = "?", hardness = bucket / 4 } or M.analyze(side)
   if known then t[2] = t[2] + 1
   elseif info then
@@ -229,7 +229,9 @@ function M.strike(side, wide, exact, hardness)
         elseif suited == false then
           local kind = tools.learnMiss(info)
           if kind and M.onLearn then M.onLearn(info, kind) end
-        elseif suited and attempt == 2 then tools.learnHit(info) end
+        elseif suited then
+          if attempt == 2 then tools.learnHit(info) else tools.learnGood(info) end
+        end
       elseif before then
         local slot
         gained, slot = tools.gained(before)
@@ -473,11 +475,12 @@ function M.work(dir, wide, passInfo, last)
 end
 
 -- Lane step: the cell ahead was opened by the previous swing, so move first, then open the next slice.
-function M.advance(dir, wide, passInfo, last)
+-- look = nothing was dug in this direction yet: check first instead of bumping into the wall
+function M.advance(dir, wide, passInfo, last, look)
   -- Side blocks taken from one row lower may have been the last grip over a cave: never dig on at the wrong height
   if M.pos.y ~= passInfo.walkY and not M.moveToY(passInfo.walkY) then return false, "hover_limit" end
   M.face(dir)
-  local ok, err = step(sides.front, wide, true)
+  local ok, err = step(sides.front, wide, not look)
   if not ok then return false, err end
   return true, M.work(dir, wide, passInfo, last)
 end

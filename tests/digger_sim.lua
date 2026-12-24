@@ -256,7 +256,14 @@ function comp.swing(side, _, sneaky)
   local matches = effective(bl)
   if bl.h < 0 or not canHarvest(bl) then S.wrongTool = S.wrongTool + 1; tick(1); return false, "block" end
   if not matches then S.wrongTool = S.wrongTool + 1 end
-  local t = math.max(0.05, bl.h * 1.5 / digSpeed(bl))
+  -- P.wetAt: for a few swings everything takes 5x longer, like next to water; P.wear: the excavator wears out
+  local wet = P.wetAt and S.swings % 200 >= P.wetAt and S.swings % 200 < P.wetAt + 4
+  local t = math.max(0.05, bl.h * 1.5 / digSpeed(bl) * (wet and 5 or 1))
+  if bl.tool == "shovel" and bl.mat == "ground" then
+    S.dirt = (S.dirt or 0) + 1
+    if not matches then S.dirtWrong = (S.dirtWrong or 0) + 1 end
+  end
+  if P.wear and equipped == TOOLS.excavator then equipped.damage = math.min(3000, (equipped.damage or 100) + P.wear) end
   S.swings = S.swings + 1
   if side == 3 and matches and equipped.aoe and not sneaky and dy == 0 then -- would standing one block over have hit more of this wall?
     local function plane(oy, oc)
@@ -310,7 +317,7 @@ function comp.count(s) local st = slots[s or R.sel]; return st and st.n or 0 end
 function comp.space(s) return 64 - comp.count(s) end
 function comp.select(s) call(); if s then R.sel = s end; return R.sel end
 function comp.inventorySize() call(); return P.slots end
-function comp.durability() call(); if not equipped then return nil, "no tool equipped" end; return 0.9 end
+function comp.durability() call(); if not equipped then return nil, "no tool equipped" end; return equipped.damage and 1 - equipped.damage / 3000 or 0.9 end
 function comp.drop()
   local st = slots[R.sel]
   if st and not st.tool then
@@ -380,7 +387,7 @@ local ic = {
     call()
     local st = slots[s or R.sel]
     if not st then return nil end
-    if st.tool then return { name = st.tool.name, label = st.tool.label, size = 1, damage = 100, maxDamage = 3000 } end
+    if st.tool then return { name = st.tool.name, label = st.tool.label, size = 1, damage = st.tool.damage or 100, maxDamage = 3000 } end
     return { name = st.item, label = st.item, size = st.n, damage = 0, maxDamage = 0 }
   end,
   getInventorySize = function() call(); return 54 end,
@@ -445,6 +452,7 @@ local finished, resumed = false, false
 function ui.modal(title, lines)
   S.log[#S.log + 1] = "[modal] " .. title .. " " .. table.concat(lines or {}, " / ")
   if title == "JOB ABORTED" or title == "TASKS COMPLETE" then finished = true end
+  if title == "TOOL ALERT" and P.wear then TOOLS.excavator.damage = nil; S.newTools = (S.newTools or 0) + 1; return 1 end
   if title == "RETURN BLOCKED" or title == "CHEST MISSING" or title == "TOOL ALERT" or title == "NO ROUTE TO CHARGER" or title == "CHEST FULL" then return 2 end
   return 1
 end

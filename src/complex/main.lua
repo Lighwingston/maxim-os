@@ -249,6 +249,10 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
       unit.name = unit.telem.name
     end
     uiDirty = true
+    if not pkt.viaTunnel and unit.lastSeen - (unit.hiAt or -999) >= 20 then -- lets the robot measure the distance and save radio power
+      unit.hiAt = unit.lastSeen
+      net.sendPacket(pkt.senderAddr, false, "HI", {}, unit.secret, SESSION_ID)
+    end
     if not wasOnline then return "telem_wake" end
     return nil
   elseif pkt.type == "PAIR_DONE" then

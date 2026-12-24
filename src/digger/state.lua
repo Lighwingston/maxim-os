@@ -103,11 +103,8 @@ end
 
 function M.clear(path)
   closeJournal()
-  for _, ext in ipairs({ ".pose", ".tmp" }) do
+  for _, ext in ipairs({ ".tmp", "", ".pose" }) do -- the position goes last: a power cut in between must not bring back an old one
     if filesystem.exists(path .. ext) then filesystem.remove(path .. ext) end
-  end
-  if filesystem.exists(path) then
-    filesystem.remove(path)
   end
 end
 

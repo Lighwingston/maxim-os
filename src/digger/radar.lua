@@ -19,7 +19,7 @@ local SOFT_MAX, HARD_MIN, BEDROCK_MAX = 1.05, 12, -0.5
 local cfg, tools, nav, geo = nil, nil, nil, nil
 local worldYaw = nil
 local pass = nil              -- { b = bounds, yMin, yMax } of the current layer
-local win = nil               -- cube around the robot: { dir, x, y, z, v = {} }, slice 0 lies behind it
+local win = nil               -- 7 slices of 3x3 along the lane: { dir, x, y, z (of slice 0), i (robot's slice), v = {} }
 local rock = {}               -- bedrock and other unbreakable cells of this layer: key -> true
 local left, leftCount = {}, 0 -- blocks swings could not take: key -> true
 
@@ -212,29 +212,44 @@ local function scanBox(x0, x1, y0, y1, z0, z1, fn)
   return true
 end
 
--- Window cell index: slice k (0..2 along dir), row a (-1..1), column c (-1..1, right-hand side positive)
+-- Window cell index: slice k (0..6 along dir), row a (-1..1), column c (-1..1, right-hand side positive)
 local function cell(k, a, c) return k * 9 + (a + 1) * 3 + c + 2 end
 
--- fresh = false: one step after a scan the window is only shifted, so every slice is still really looked at once
--- after it was dug, for half the scans.
+-- A scan costs 10 energy whatever its size (a move costs 15), so one scan covers 7 slices: 3 behind the robot, its own
+-- and 3 ahead. It lasts for 3 steps, and the next one looks again at everything dug meanwhile. After a swing that did
+-- not go as expected (win.sure = false) the very next step scans again.
+local SLICES, MID = 7, 3
 local function loadWindow(dir, fresh)
   local dx, dz = DX[dir], DZ[dir]
-  if not fresh and win and not win.old and win.dir == dir and win.sure
-    and win.x + 2 * dx == nav.pos.x and win.z + 2 * dz == nav.pos.z and win.y == nav.pos.y then
-    local v = {}
-    for i = 1, 27 do v[i] = win.v[i + 9] end
-    win = { dir = dir, x = win.x + dx, y = win.y, z = win.z + dz, v = v, old = true }
-    return true
+  local walked = 0
+  if win and win.dir == dir and win.y == nav.pos.y then
+    local i = (nav.pos.x - win.x) * dx + (nav.pos.z - win.z) * dz
+    if (nav.pos.x - win.x) * dz == 0 and (nav.pos.z - win.z) * dx == 0 and (i == win.i or i == win.i + 1) then
+      walked = win.walked + i - win.i
+      if not fresh and win.sure and i < (win.mixed and MID + 1 or SLICES - 1) then
+        win.i, win.walked = i, walked
+        return true
+      end
+    end
   end
   local rx, rz = DX[(dir + 1) % 4], DZ[(dir + 1) % 4]
-  local ax, az, bx, bz = -dx - rx, -dz - rz, 2 * dx + rx, 2 * dz + rz
-  local w = { dir = dir, x = nav.pos.x - dx, y = nav.pos.y, z = nav.pos.z - dz, v = {}, sure = true }
+  local back, front = MID, SLICES - 1 - MID
+  local ax, az, bx, bz = -back * dx - rx, -back * dz - rz, front * dx + rx, front * dz + rz
+  local w = { dir = dir, i = MID, walked = walked, x = nav.pos.x - back * dx, y = nav.pos.y, z = nav.pos.z - back * dz, v = win and win.v or {}, sure = true }
+  local v, seen = w.v, nil
   local ok = scanBox(math.min(ax, bx), math.max(ax, bx), -1, 1, math.min(az, bz), math.max(az, bz), function(x, y, z, h)
     local ox, oz = x - w.x, z - w.z
+    local k = ox * dx + oz * dz
     if not inPass(x, y, z) then h = 0
     elseif h == 0 then unmark(keyOf(x, y, z))
-    elseif h <= BEDROCK_MAX then rock[keyOf(x, y, z)] = true end
-    w.v[cell(ox * dx + oz * dz, y - w.y, ox * rx + oz * rz)] = h
+    elseif h <= BEDROCK_MAX then rock[keyOf(x, y, z)] = true
+    elseif k < MID - 1 and k >= MID - walked then mark(keyOf(x, y, z)) end -- still standing behind the robot
+    if h > 0 and k >= MID and not w.mixed then -- far away the tool a block needs is only a guess: look more often in mixed ground
+      local kind = kindOf(h)
+      if seen and kind ~= seen then w.mixed = true end
+      seen = kind
+    end
+    v[cell(k, y - w.y, ox * rx + oz * rz)] = h
   end)
   win = ok and w or nil
   return ok
@@ -285,7 +300,7 @@ end
 -- as few extra swings as possible (an up/down/side 3x3 covers three slices, so it waits until the last useful moment).
 function M.work(dir, last)
   if not loadWindow(dir) then return nil end
-  local i = 1
+  local i = win.i
   local v, ahead = win.v, "clear"
   local fc = v[cell(i + 1, 0, 0)]
   if fc and fc <= BEDROCK_MAX then ahead = "bedrock"
@@ -296,7 +311,7 @@ function M.work(dir, last)
     if r == "bedrock" or r == "hard" then ahead = r end
     if last or r ~= "dug" or not win.sure then -- not a plain full 3x3: look at the result now
       if not loadWindow(dir, true) then return ahead end
-      v = win.v
+      v, i = win.v, win.i
     end
   end
   for a = 1, -1, -2 do
@@ -351,7 +366,7 @@ function M.newMap(plan, yMin, yMax)
   local b, ax = plan.bounds, plan.axis == "x"
   local lo, hi = ax and b.minX or b.minZ, ax and b.maxX or b.maxZ
   local L = math.min(16, math.floor(64 / ((plan.aoe == 3 and 3 or 1) * (yMax - yMin + 1))))
-  local map = { ax = ax, lo = lo, hi = hi, L = L, n = math.ceil((hi - lo + 1) / L), yMin = yMin, yMax = yMax, lanes = {}, count = 0, seen = 0 }
+  local map = { ax = ax, lo = lo, hi = hi, L = L, n = math.ceil((hi - lo + 1) / L), yMin = yMin, yMax = yMax, lanes = {}, had = {}, count = 0, seen = 0 }
   for i = 1, plan.segCount do
     local sg = plan.segments[i]
     local ln = { v = ax and sg.z1 or sg.x1, wide = sg.wide }
@@ -416,6 +431,7 @@ local function see(map, i, k)
   if ln[k] or not scanPiece(map, ln, k, function(c) bits[c] = true; map.count = map.count + 1 end) then return end
   for c = 0, map.L - 1 do if bits[c] then sum = sum + 2 ^ c end end
   ln[k] = sum
+  if sum > 0 then map.had[(i - 1) * map.n + k] = true end
   map.unseen, map.seen = map.unseen - 1, map.seen + math.min(map.L, map.hi - map.lo + 1 - (k - 1) * map.L) * (ln.wide and 3 or 1) * (map.yMax - map.yMin + 1)
 end
 
@@ -557,11 +573,12 @@ end
 
 -- before a run: drop what was dug meanwhile (true = the run changed, choose again)
 -- done = true: the run is finished, remember what it could not take
-function M.checkRun(map, run, done)
+-- clean = true: every slice of it was walked through and looked at on the way, no need to scan it again
+function M.checkRun(map, run, done, clean)
   local ln, changed = map.lanes[run.i], false
   for k = math.floor((run.a - map.lo) / map.L) + 1, math.floor((run.e - map.lo) / map.L) + 1 do
     local bits, first = {}, map.lo + (k - 1) * map.L
-    local ok = scanPiece(map, ln, k, function(c, x, y, z, near) -- further away bedrock cannot be told from stone
+    local ok = not clean and scanPiece(map, ln, k, function(c, x, y, z, near) -- further away bedrock cannot be told from stone
       bits[c] = true
       if done and near and first + c >= run.a and first + c <= run.e then mark(keyOf(x, y, z)) end
     end)
@@ -618,7 +635,7 @@ function M.checkLayer(map)
   local all = true
   for i = 1, #map.lanes do
     for k = 1, map.n do
-      local m = map.lanes[i][k]
+      local m = map.had[(i - 1) * map.n + k] and map.lanes[i][k] -- pieces that were air from the start stay air
       if m and not scanPiece(map, map.lanes[i], k, function(_, x, y, z) mark(keyOf(x, y, z)) end) and m > 0 then all = false end
     end
   end

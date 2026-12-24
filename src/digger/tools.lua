@@ -7,6 +7,7 @@
 -- does not (and only then breaks 3x3). What was learned per block is kept on disk.
 
 local component = require("component")
+local computer = require("computer")
 local robot = require("robot")
 
 local M = {}
@@ -22,7 +23,11 @@ local currentMaxDamage = 0
 local currentUniversal = false
 local lastMissing = {}      -- kind -> true: no such tool on board (avoids rescanning the inventory every swing)
 local LEARN_PATH = "/maxim/digger_blocks.txt"
-local learned, learnedCount = {}, 0 -- block key -> "stone" | "soft" | "none" (no tool of ours suits it)
+local LEARN_HEAD = "#2\n"    -- files without it come from versions that learned wrong things: start over
+local learned, learnedCount = {}, 0 -- block key -> "stone" | "soft": proven by a fast swing, kept on disk
+local trial = {}            -- block key -> { kind, until }: what the last slow swing suggests, only for a while
+local TRIAL_SEC = 300
+M.worn = nil                -- "soft" | "stone": this tool is on board but worn out (the digger goes home for a new one)
 local toolSlots = {}        -- slot -> { kind, aoe, name, label, damage, maxDamage }
 
 local STONE_PATTERNS = {
@@ -88,6 +93,11 @@ end
 -- Mod blocks whose harvestTool is wrong (read from the mods' code): what really digs them 3x3
 local PRESET = { ["legacyfuture:moss_block"] = "soft", ["legacyfuture:moss_block_item"] = "soft" }
 
+-- Vanilla blocks report the right tool: there is nothing to learn, a slow swing has another reason (water, weak tool)
+local function isCertain(info, name)
+  return name:sub(1, 10) == "minecraft:" and (info.harvestTool ~= nil or SOFT_DROPS[name] or hasWord(name, ROCK_WORDS))
+end
+
 -- Classify a Geolyzer analyze(side) result into the tool kind it needs: nil (air/liquid/passable),
 -- "bedrock" (unbreakable), "soft" (shovel/excavator), "wood" (axe), "stone" (hammer/pickaxe) or "none".
 -- Order: own experience, then what the block reports, then its name.
@@ -96,8 +106,12 @@ function M.toolKindForBlock(info)
   local name = string.lower(info.name)
   if PASSABLE_BLOCKS[name] then return nil end
   if name == "minecraft:bedrock" or (info.hardness and info.hardness < 0) then return "bedrock" end
-  local known = learned[M.blockKey(info)]
-  if known then return known end
+  if not isCertain(info, name) then
+    local key = M.blockKey(info)
+    local t = trial[key]
+    if t and computer.uptime() < t[2] then return t[1] end
+    if learned[key] then return learned[key] end
+  end
   if PRESET[name] then return PRESET[name] end
   if name:find("leaves", 1, true) then return "none" end -- Material.LEAVES suits neither hammer nor excavator
   local ht = info.harvestTool and string.lower(info.harvestTool) or ""
@@ -113,7 +127,9 @@ function M.blockKey(info) return string.lower(info.name) .. "@" .. math.floor(to
 local function loadLearned()
   local f = io.open(LEARN_PATH, "r")
   if not f then return end
-  for key, kind in (f:read("*a") or ""):gmatch("(%S+) (%a+)\n") do
+  local text = f:read("*a") or ""
+  if text:sub(1, #LEARN_HEAD) ~= LEARN_HEAD then text = "" end
+  for key, kind in text:gmatch("(%S+) (%a+)\n") do
     if not learned[key] then learnedCount = learnedCount + 1 end
     learned[key] = kind
   end
@@ -126,34 +142,48 @@ local function remember(key, kind)
   learned[key] = kind
   local f = io.open(LEARN_PATH, "w")
   if f then
+    f:write(LEARN_HEAD)
     for k, v in pairs(learned) do f:write(k .. " " .. v .. "\n") end
     f:close()
   end
 end
 
 -- Judge a finished swing: hardness and duration tell whether the tool suited the centre block.
--- Returns true / false, or nil when the block is too soft to tell.
+-- Returns true / false, or nil when it cannot be told: very soft block, weak tool, or slowed down by water.
 function M.judge(info, seconds)
   local h = info and info.hardness or 0
   local slow = h * 1.5 -- seconds with a tool that does not suit (speed 1)
   if slow < 0.25 then return nil end
-  return (seconds - 0.1) < slow * 0.3
+  if (seconds - 0.1) < slow * 0.3 then return true end
+  if (seconds - 0.05) >= slow * 0.85 and seconds < slow * 1.6 + 0.3 then return false end
+  return nil
+end
+
+-- A fast swing proves the tool: only this is worth keeping on disk.
+function M.learnGood(info)
+  local key = M.blockKey(info)
+  local t = trial[key]
+  if t and t[1] == currentType then trial[key] = nil; if learned[key] ~= currentType then remember(key, currentType) end end
 end
 
 -- The first choice could not break this block but the equipped tool did.
 function M.learnHit(info)
   if currentUniversal or (currentType ~= "stone" and currentType ~= "soft") then return end
-  if M.toolKindForBlock(info) ~= currentType then remember(M.blockKey(info), currentType) end
+  if not isCertain(info, string.lower(info.name)) and M.toolKindForBlock(info) ~= currentType then remember(M.blockKey(info), currentType) end
 end
 
--- The equipped tool did not suit this block: remember the other one (or that none does).
+-- The equipped tool did not suit this block: try the other one next (or none, when both were slow).
 function M.learnMiss(info)
-  if currentUniversal or currentType == "wood" then return nil end
+  if currentUniversal or currentType == "wood" or isCertain(info, string.lower(info.name)) then return nil end
   local key, prev = M.blockKey(info), M.toolKindForBlock(info)
   local other = currentType == "stone" and "soft" or "stone"
   if prev == "wood" or prev == "none" or prev ~= currentType then return nil end
-  local kind = (learned[key] == currentType) and "none" or other -- second miss: neither tool suits
-  remember(key, kind)
+  local t = trial[key]
+  local kind = t and t[1] == currentType and "none" or other -- second miss in a row: neither tool suits right now
+  if not t and next(trial) then -- keep the table small
+    for k, v in pairs(trial) do if computer.uptime() >= v[2] then trial[k] = nil end end
+  end
+  trial[key] = { kind, computer.uptime() + TRIAL_SEC }
   return kind
 end
 
@@ -190,6 +220,7 @@ function M.prepareForBlock(info, minDurability, preferAoe)
     return true, "wood"
   end
   if not M.equipKind(kind, minDurability, preferAoe) and kind == "soft" then
+    M.worn = M.wornOut("soft") and "soft" or M.worn
     -- Fallback to stone tool (e.g. Fluxbore/Drill/Hammer) if no shovel/excavator present
     M.equipKind("stone", minDurability, preferAoe)
   end
@@ -364,6 +395,12 @@ local function findToolSlot(targetKind, minDurability, preferAoe)
     end
   end
   return bestSlot, bestInfo
+end
+
+-- Is a tool of this kind on board, but only worn out ones? (call after equipKind failed)
+function M.wornOut(kind)
+  for slot, info in pairs(toolSlots) do if info.kind == kind and robot.count(slot) > 0 then return true end end
+  return false
 end
 
 function M.equipKind(targetKind, minDurability, preferAoe, forceSwap)

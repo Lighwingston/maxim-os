@@ -282,15 +282,18 @@ local function performHomeService(task, plan, passInfo, reason)
   end
 
   tools.scanInventory()
-  if not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then
-    addLog("Tool low/missing")
+  local worn = tools.worn
+  if worn and tools.hasKind(worn, cfg.minToolDurability) then worn = nil end
+  if worn or not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then
+    addLog(worn and "Excavator worn out" or "Tool low/missing")
     drawTelemetry(task, plan, passInfo, "TOOL LOW")
-    if alarmModal("TOOL ALERT", { "Tool critical or missing.", "Replace tool, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
+    if alarmModal("TOOL ALERT", { worn and "The excavator/shovel is worn out." or "Tool critical or missing.", "Replace tool, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
       return "abort"
     end
     tools.inspectEquipped(); tools.scanInventory(); tools.ensureHealthy(cfg.minToolDurability, plan.aoe)
   end
 
+  tools.worn = nil
   if nav.freeSlots() < cfg.minFreeSlots then
     drawTelemetry(task, plan, passInfo, "CHEST FULL")
     if alarmModal("CHEST FULL", { "Dump chest appears full.", "Empty chest, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
@@ -353,6 +356,7 @@ local function runTask(task)
     end
     if nav.needsLowEnergyReturn() then return service("Low battery") end
     if free <= math.max(3, cfg.minFreeSlots) then return service("Inventory full") end
+    if tools.worn then return service("Tool low") end
     if nav.blocksDug - lastDurDug >= 90 then
       lastDurDug = nav.blocksDug
       if not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then return service("Tool low") end
@@ -365,7 +369,7 @@ local function runTask(task)
     stepCnt = stepCnt + 1
     if stepCnt % 8 == 0 then saveCheckpoint() end
     local now = computer.uptime()
-    if now - lastDraw >= 3 then drawTelemetry(task, plan, passInfo, "DIGGING"); lastDraw = now end
+    if now - lastDraw >= 5 then drawTelemetry(task, plan, passInfo, "DIGGING"); lastDraw = now end
     if stepCnt % 3 == 0 then
       local key = ui.waitKey(0)
       local rc = popRemoteCmd()
@@ -481,7 +485,7 @@ local function runTask(task)
             local d = onX and (tx > nav.pos.x and 0 or 2) or not onX and (tz > nav.pos.z and 1 or 3)
             if not wide then nav.face(d); nav.work(d, false, passInfo, false) end
             local left = onX and math.abs(tx - nav.pos.x) or math.abs(tz - nav.pos.z)
-            ok, err = nav.advance(d, wide, passInfo, left == 1)
+            ok, err = nav.advance(d, wide, passInfo, left == 1, wide)
             if not ok and err == "bedrock" and raise() then ok = true end
             if not ok and err == "hard" then ok = nav.goTo(tx, passInfo.walkY, tz) end -- walk around it
           end
@@ -537,7 +541,7 @@ local function runTask(task)
           addLog("Blocked: " .. tostring(ahead)); partial = true; break
         end
       end
-      if run.map then eyes.checkRun(run.map, run, true) end
+      if run.map then eyes.checkRun(run.map, run, true, s == s1 and not partial) end
       -- Finish this run before turning into the next one: lane ends and the area's edges stay clean
       if not final and nav.leftCount() > 0 then
         local p = nav.getPose()
@@ -599,7 +603,7 @@ local function runTask(task)
             stop = housekeeping()
             if stop ~= "ok" then return STOP[stop] end
           end
-        elseif not eyes.checkRun(map, run) then
+        elseif run.cost < 40 + run.i * 3 and run.n > 6 or not eyes.checkRun(map, run) then -- a long run right here was just looked at
           run.map = map
           if depth == 0 then -- progress = the lanes that are really finished, plus the current one if it is next in line
             local seg = plan.segments[run.i]
