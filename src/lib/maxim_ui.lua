@@ -1,5 +1,5 @@
--- MAXIM-ELECTRONICS // 90s BIOS Terminal UI Library
--- Lua 5.2 compatible | Designed for OpenComputers Tier 1 (50x16) and up.
+-- MAXIM-ELECTRONICS // Terminal UI Library
+-- Lua 5.2 compatible | Tier 1 (50x16 mono) & Tier 2/3 (color + touch).
 
 local component = require("component")
 local event = require("event")
@@ -7,36 +7,6 @@ local keyboard = require("keyboard")
 local computer = require("computer")
 
 local M = {}
-
-local THEME_MONO = {
-  bg = 0x000000,
-  fg = 0xFFFFFF,
-  invBg = 0xFFFFFF,
-  invFg = 0x000000,
-  dimFg = 0xFFFFFF,
-  accentFg = 0xFFFFFF,
-}
-
-local THEME_COLOR = {
-  bg = 0x000000,
-  fg = 0xDCDCDC,
-  invBg = 0xE8E8E8,
-  invFg = 0x000000,
-  dimFg = 0x808080,
-  accentFg = 0xFFB000,
-}
-
-local theme = THEME_MONO
-
-local function setColors(bg, fg)
-  if not gpu then return end
-  if gpu.getBackground() ~= bg then
-    gpu.setBackground(bg)
-  end
-  if gpu.getForeground() ~= fg then
-    gpu.setForeground(fg)
-  end
-end
 
 M.BRAND = "MAXIM-ELECTRONICS"
 M.BUILD_LABEL = ""
@@ -46,9 +16,35 @@ local screenW, screenH = 50, 16
 local isColor = false
 local msgHandler = nil
 
+local THEME_MONO = {
+  bg = 0x000000, fg = 0xFFFFFF,
+  invBg = 0xFFFFFF, invFg = 0x000000,
+  dimFg = 0xFFFFFF, accentFg = 0xFFFFFF,
+  borderFg = 0xFFFFFF,
+}
+
+local THEME_COLOR = {
+  bg = 0x000000, fg = 0xE2E8F0,
+  invBg = 0xE2E8F0, invFg = 0x000000,
+  dimFg = 0x64748B, accentFg = 0xFFB000,
+  borderFg = 0x3B4A62,
+}
+
+local theme = THEME_MONO
+
+local function setColors(bg, fg)
+  if not gpu then return end
+  if gpu.getBackground() ~= bg then gpu.setBackground(bg) end
+  if gpu.getForeground() ~= fg then gpu.setForeground(fg) end
+end
+
 function M.getGpu() return gpu end
 function M.isColor() return isColor end
 function M.setMessageHandler(fn) msgHandler = fn end
+
+function M.setColor(bg, fg)
+  setColors(bg or theme.bg, fg or theme.fg)
+end
 
 function M.init(opts)
   if not component.isAvailable("gpu") then
@@ -57,11 +53,8 @@ function M.init(opts)
   opts = opts or {}
   gpu = component.gpu
   local maxW, maxH = gpu.maxResolution()
-  -- Robots/BIOS default to 50x16 / 80x25; COMPLEX on T3 GPU can request wider desktop (e.g. 120x38 or full max)
-  local capW = opts.maxW or 80
-  local capH = opts.maxH or 25
-  screenW = math.min(maxW, capW)
-  screenH = math.min(maxH, capH)
+  screenW = math.min(maxW, opts.maxW or 80)
+  screenH = math.min(maxH, opts.maxH or 25)
   gpu.setResolution(screenW, screenH)
   isColor = (gpu.maxDepth() >= 4)
   theme = isColor and THEME_COLOR or THEME_MONO
@@ -69,9 +62,7 @@ function M.init(opts)
   return true
 end
 
-function M.size()
-  return screenW, screenH
-end
+function M.size() return screenW, screenH end
 
 function M.clear()
   if not gpu then return end
@@ -81,32 +72,32 @@ end
 
 local function padRight(str, len)
   str = tostring(str or "")
-  if #str > len then
-    return str:sub(1, len)
-  end
+  if #str > len then return str:sub(1, len) end
   return str .. string.rep(" ", len - #str)
 end
 
 function M.text(x, y, str, inverted, maxW)
   if not gpu then return end
   str = tostring(str or "")
-  if maxW and #str > maxW then
-    str = str:sub(1, maxW)
-  end
-  if inverted then
-    setColors(theme.invBg, theme.invFg)
-  else
-    setColors(theme.bg, theme.fg)
-  end
+  if maxW and #str > maxW then str = str:sub(1, maxW) end
+  if inverted then setColors(theme.invBg, theme.invFg)
+  else setColors(theme.bg, theme.fg) end
+  gpu.set(x, y, str)
+end
+
+function M.colorText(x, y, str, fg, bg, maxW)
+  if not gpu then return end
+  str = tostring(str or "")
+  if maxW and #str > maxW then str = str:sub(1, maxW) end
+  if isColor then setColors(bg or theme.bg, fg or theme.fg)
+  else setColors(theme.bg, theme.fg) end
   gpu.set(x, y, str)
 end
 
 function M.dimText(x, y, str, maxW)
   if not gpu then return end
   str = tostring(str or "")
-  if maxW and #str > maxW then
-    str = str:sub(1, maxW)
-  end
+  if maxW and #str > maxW then str = str:sub(1, maxW) end
   setColors(theme.bg, theme.dimFg)
   gpu.set(x, y, str)
 end
@@ -120,11 +111,18 @@ function M.header(title, rightText)
   if gap >= 1 then
     line = left .. string.rep(" ", gap) .. right
   else
-    local avail = math.max(1, screenW - #right - 1)
-    line = left:sub(1, avail) .. " " .. right
+    line = left:sub(1, math.max(1, screenW - #right - 1)) .. " " .. right
   end
-  setColors(theme.invBg, theme.invFg)
+  if isColor then
+    setColors(0x102038, 0xFFFFFF)
+  else
+    setColors(theme.invBg, theme.invFg)
+  end
   gpu.set(1, 1, padRight(line, screenW))
+  if isColor then
+    setColors(0x102038, 0x38BDF8)
+    gpu.set(2, 1, M.BRAND)
+  end
 end
 
 function M.setBuildLabel(label)
@@ -145,47 +143,62 @@ function M.footer(statusText, keysText)
   if gap >= 1 then
     line = left .. string.rep(" ", gap) .. right
   elseif #right > 0 then
-    local avail = math.max(1, screenW - #right - 1)
-    line = left:sub(1, avail) .. " " .. right
+    line = left:sub(1, math.max(1, screenW - #right - 1)) .. " " .. right
   else
     line = padRight(left, screenW)
   end
-  setColors(theme.invBg, theme.invFg)
+  if isColor then
+    setColors(0x102038, 0xE2E8F0)
+  else
+    setColors(theme.invBg, theme.invFg)
+  end
   gpu.set(1, keysY, padRight(line, screenW))
+  if isColor and #right > 0 then
+    setColors(0x102038, 0x38BDF8)
+    gpu.set(screenW - #right + 1, keysY, right)
+  end
 end
 
 function M.box(x, y, w, h, title)
   if not gpu or w < 2 or h < 2 then return end
-  setColors(theme.bg, theme.fg)
+  setColors(theme.bg, theme.borderFg)
   local innerW = w - 2
   local top
   if title and #title > 0 then
     local tag = "-[ " .. title .. " ]-"
-    if #tag > innerW then
-      tag = tag:sub(1, innerW)
-    end
+    if #tag > innerW then tag = tag:sub(1, innerW) end
     top = "+" .. tag .. string.rep("-", innerW - #tag) .. "+"
   else
     top = "+" .. string.rep("-", innerW) .. "+"
   end
-  local bottom = "+" .. string.rep("-", innerW) .. "+"
   gpu.set(x, y, top)
-  gpu.set(x, y + h - 1, bottom)
+  gpu.set(x, y + h - 1, "+" .. string.rep("-", innerW) .. "+")
+  if isColor and title and #title > 0 then
+    local tDisp = title:sub(1, math.max(0, innerW - 6))
+    setColors(theme.bg, 0xE2E8F0)
+    gpu.set(x + 4, y, tDisp)
+    setColors(theme.bg, theme.borderFg)
+  end
   if h > 2 then
     gpu.fill(x, y + 1, 1, h - 2, "|")
     gpu.fill(x + w - 1, y + 1, 1, h - 2, "|")
+    setColors(theme.bg, theme.fg)
     gpu.fill(x + 1, y + 1, innerW, h - 2, " ")
   end
 end
 
 function M.hline(x, y, w, title)
   if not gpu or w < 2 then return end
-  setColors(theme.bg, theme.fg)
+  setColors(theme.bg, theme.borderFg)
   local innerW = w - 2
   if title and #title > 0 then
     local tag = "-[ " .. title .. " ]-"
     if #tag > innerW then tag = tag:sub(1, innerW) end
     gpu.set(x, y, "+" .. tag .. string.rep("-", innerW - #tag) .. "+")
+    if isColor then
+      setColors(theme.bg, 0x94A3B8)
+      gpu.set(x + 4, y, title:sub(1, math.max(0, innerW - 6)))
+    end
   else
     gpu.set(x, y, "+" .. string.rep("-", innerW) .. "+")
   end
@@ -195,17 +208,11 @@ function M.menuRow(x, y, w, label, value, selected, labelW)
   if not gpu then return end
   labelW = labelW or 13
   local prefix = selected and "> " or "  "
-  local lbl = padRight(label, labelW)
   local val = value and tostring(value) or ""
-  local line
-  if val ~= "" then
-    line = prefix .. lbl .. ": " .. val
-  else
-    line = prefix .. label
-  end
+  local line = (val ~= "") and (prefix .. padRight(label, labelW) .. ": " .. val) or (prefix .. label)
   line = padRight(line, w)
   if selected then
-    setColors(theme.invBg, theme.invFg)
+    setColors(isColor and 0x1D4ED8 or theme.invBg, isColor and 0xFFFFFF or theme.invFg)
   else
     setColors(theme.bg, theme.fg)
   end
@@ -216,10 +223,17 @@ function M.progressBar(x, y, barW, ratio)
   if not gpu then return end
   ratio = math.max(0, math.min(1, ratio or 0))
   local filled = math.floor(barW * ratio + 0.5)
-  local bar = "[" .. string.rep("#", filled) .. string.rep(".", barW - filled) .. "]"
   local pct = string.format(" %3d%%", math.floor(ratio * 100 + 0.5))
-  setColors(theme.bg, theme.fg)
-  gpu.set(x, y, bar .. pct)
+  if isColor then
+    setColors(theme.bg, theme.borderFg); gpu.set(x, y, "[")
+    setColors(0x1D4ED8, 0x93C5FD); gpu.set(x + 1, y, string.rep("=", filled))
+    setColors(0x0F172A, 0x334155); gpu.set(x + 1 + filled, y, string.rep("-", barW - filled))
+    setColors(theme.bg, theme.borderFg); gpu.set(x + 1 + barW, y, "]")
+    setColors(theme.bg, theme.fg); gpu.set(x + 2 + barW, y, pct)
+  else
+    setColors(theme.bg, theme.fg)
+    gpu.set(x, y, "[" .. string.rep("#", filled) .. string.rep(".", barW - filled) .. "]" .. pct)
+  end
 end
 
 function M.batteryPct()
@@ -228,9 +242,8 @@ function M.batteryPct()
   return math.floor((computer.energy() / maxE) * 100 + 0.5)
 end
 
--- Normalize OpenComputers key_down event (also handles floppy insert & optional background modem messages)
-local function keyOrMediaFilter(ev, _, arg1)
-  if ev == "key_down" then return true end
+local function inputFilter(ev, _, arg1)
+  if ev == "key_down" or ev == "touch" then return true end
   if ev == "component_added" and arg1 == "filesystem" then return true end
   if msgHandler and ev == "modem_message" then return true end
   return false
@@ -239,25 +252,22 @@ end
 function M.waitKey(timeout)
   local deadline = (timeout ~= nil) and (computer.uptime() + timeout) or nil
   while true do
-    local waitT = nil
-    if deadline ~= nil then
-      waitT = math.max(0, deadline - computer.uptime())
-    end
+    local waitT = deadline and math.max(0, deadline - computer.uptime()) or nil
     local ev, p1, p2, p3, p4, p5
     if waitT ~= nil then
-      ev, p1, p2, p3, p4, p5 = event.pullFiltered(waitT, keyOrMediaFilter)
+      ev, p1, p2, p3, p4, p5 = event.pullFiltered(waitT, inputFilter)
     else
-      ev, p1, p2, p3, p4, p5 = event.pullFiltered(keyOrMediaFilter)
+      ev, p1, p2, p3, p4, p5 = event.pullFiltered(inputFilter)
     end
-    if not ev then
-      return nil
-    end
+    if not ev then return nil end
     if ev == "modem_message" and msgHandler then
       local wake = msgHandler(ev, p1, p2, p3, p4, p5)
       if wake then return wake end
       if timeout == 0 then return nil end
     elseif ev == "component_added" then
       return "media_added"
+    elseif ev == "touch" then
+      return "touch", math.floor(p2 or 0), math.floor(p3 or 0)
     elseif ev == "key_down" then
       local char, code = p2, p3
       if code == keyboard.keys.up or code == keyboard.keys.w then return "up" end
@@ -277,10 +287,9 @@ function M.waitKey(timeout)
   end
 end
 
--- Blocking modal dialog with optional countdown auto-confirm
 function M.modal(title, lines, buttons, countdownSec)
   buttons = buttons or { "OK" }
-  local boxW = math.min(screenW - 4, 44)
+  local boxW = math.min(screenW - 4, 46)
   local boxH = math.min(screenH - 2, #lines + 6)
   local bx = math.floor((screenW - boxW) / 2) + 1
   local by = math.floor((screenH - boxH) / 2) + 1
@@ -293,13 +302,11 @@ function M.modal(title, lines, buttons, countdownSec)
     for i = 1, math.min(#lines, maxLines) do
       local txt = lines[i]
       if deadline and i == #lines then
-        local rem = math.max(0, math.ceil(deadline - computer.uptime()))
-        txt = txt .. " (" .. rem .. "s)"
+        txt = txt .. " (" .. math.max(0, math.ceil(deadline - computer.uptime())) .. "s)"
       end
       M.text(bx + 2, by + i, txt, false, boxW - 4)
     end
 
-    -- Render buttons centered on bottom inner row
     local totalBtnW = 0
     for i = 1, #buttons do
       totalBtnW = totalBtnW + #buttons[i] + 4
@@ -307,31 +314,36 @@ function M.modal(title, lines, buttons, countdownSec)
     end
     local curX = bx + math.max(2, math.floor((boxW - totalBtnW) / 2))
     local btnY = by + boxH - 2
+    local btnRanges = {}
     for i = 1, #buttons do
       local lbl = "[ " .. buttons[i] .. " ]"
-      M.text(curX, btnY, lbl, i == sel, boxW - 4)
+      btnRanges[i] = { x1 = curX, x2 = curX + #lbl - 1 }
+      if isColor and i == sel then
+        M.colorText(curX, btnY, lbl, 0xFFFFFF, 0x1D4ED8, boxW - 4)
+      else
+        M.text(curX, btnY, lbl, i == sel, boxW - 4)
+      end
       curX = curX + #lbl + 2
     end
 
-    local waitT = deadline and 0.25 or nil
-    local key = M.waitKey(waitT)
-    if key == "left" then
-      deadline = nil
-      sel = (sel - 2) % #buttons + 1
+    local key, tx, ty = M.waitKey(deadline and 0.25 or nil)
+    if key == "touch" and ty == btnY then
+      for i = 1, #btnRanges do
+        if tx >= btnRanges[i].x1 and tx <= btnRanges[i].x2 then return i end
+      end
+    elseif key == "left" then
+      deadline = nil; sel = (sel - 2) % #buttons + 1
     elseif key == "right" or key == "tab" then
-      deadline = nil
-      sel = sel % #buttons + 1
+      deadline = nil; sel = sel % #buttons + 1
     elseif key == "enter" or key == "space" then
       return sel
     elseif key == "back" or key == "q" then
       return #buttons
-    elseif key ~= nil then
+    elseif key ~= nil and key ~= "touch" then
       deadline = nil
     end
 
-    if deadline and computer.uptime() >= deadline then
-      return 1
-    end
+    if deadline and computer.uptime() >= deadline then return 1 end
   end
 end
 

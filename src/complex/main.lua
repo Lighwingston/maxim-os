@@ -1,6 +1,5 @@
--- MAXIM-ELECTRONICS // COMPLEX Base Control System v1.0
--- Modular facility & robot fleet controller for Tier 2/3 Base Computers.
--- Module 1: [1:ROBOTS] (Bluetooth pairing, Fleet overview, Live Block-Map HUD & Remote Control).
+-- MAXIM-ELECTRONICS // COMPLEX Base Control System v1.1
+-- Clean corporate Tier 3 terminal. Active module: CONNECTIONS.
 
 do
   local fs = require("filesystem")
@@ -19,33 +18,26 @@ local ui = require("ui")
 local sound = require("sound")
 local net = require("net")
 local cfg = require("complex_config")
-local robotsMod = require("complex_robots")
+local connMod = require("complex_robots")
 
 local SESSION_ID = math.floor((computer.uptime() * 1000) % 1000000)
-local fleetStore = { units = {} } -- addr -> { addr, name, secret, viaTunnel, lastSeen, telem }
-local pendingPairs = {}           -- queue of { addr, viaTunnel, name, unit, pin, nonce, aoe, geo, bat, rxAt }
-
-local MODULES = {
-  { id = "robots",   title = "1:ROBOTS" },
-  { id = "power",    title = "2:POWER [SOON]" },
-  { id = "reactors", title = "3:REACTORS [SOON]" },
-  { id = "security", title = "4:SECURITY [SOON]" },
-}
+local fleetStore = { units = {} }
+local pendingPairs = {}
 
 local function getLocalVersionLabel()
   local ok, v = pcall(dofile, "/maxim/version.lua")
   return (ok and type(v) == "table" and v.label) or "BUILD ?"
 end
 
-local function checkMediaUpdate(showNoUpdateModal)
+local function checkMediaUpdate(showModal)
   computer.freeMemory()
   local ok, upd = pcall(require, "updater")
   if not ok or not upd then return false end
   local updated = upd.promptIfAvailable(ui, sound)
-  if not updated and showNoUpdateModal then
+  if not updated and showModal then
     ui.modal("SYSTEM UPDATE", {
-      "Current : " .. upd.localVersion().label,
-      "No newer update found on media.",
+      "Installed : " .. upd.localVersion().label,
+      "No newer media detected.",
     }, { "OK" })
   end
   package.loaded["updater"] = nil
@@ -57,11 +49,8 @@ local function saveFleet()
   local diskTbl = { units = {} }
   for addr, u in pairs(fleetStore.units) do
     diskTbl.units[addr] = {
-      addr = addr,
-      name = u.name,
-      unit = u.unit or "DIGGER",
-      secret = u.secret,
-      viaTunnel = u.viaTunnel == true,
+      addr = addr, name = u.name, unit = u.unit or "DIGGER",
+      secret = u.secret, viaTunnel = u.viaTunnel == true,
     }
   end
   net.saveStore(diskTbl)
@@ -75,7 +64,7 @@ local function loadFleet()
       if type(u) == "table" and u.secret then
         fleetStore.units[addr] = {
           addr = addr,
-          name = u.name or ("DIGGER-" .. tostring(addr):sub(1, 4):upper()),
+          name = u.name or ("UNIT-" .. tostring(addr):sub(1, 4):upper()),
           unit = u.unit or "DIGGER",
           secret = u.secret,
           viaTunnel = u.viaTunnel == true,
@@ -89,12 +78,8 @@ end
 
 local function getUnitList()
   local list = {}
-  for _, u in pairs(fleetStore.units) do
-    table.insert(list, u)
-  end
-  table.sort(list, function(a, b)
-    return tostring(a.name or "") < tostring(b.name or "")
-  end)
+  for _, u in pairs(fleetStore.units) do table.insert(list, u) end
+  table.sort(list, function(a, b) return tostring(a.name or "") < tostring(b.name or "") end)
   return list
 end
 
@@ -109,9 +94,7 @@ local function pingUnit(unit)
 end
 
 local function pingAllUnits()
-  for _, u in pairs(fleetStore.units) do
-    pingUnit(u)
-  end
+  for _, u in pairs(fleetStore.units) do pingUnit(u) end
 end
 
 local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
@@ -121,12 +104,11 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
   if pkt.type == "PAIR_REQ" then
     local b = pkt.body or {}
     if not b.pin or not b.nonce then return nil end
-    -- Deduplicate active beacon from same robot
     for i = 1, #pendingPairs do
       if pendingPairs[i].addr == pkt.src then
         pendingPairs[i].pin = tostring(b.pin)
         pendingPairs[i].nonce = tostring(b.nonce)
-        pendingPairs[i].name = tostring(b.name or "DIGGER")
+        pendingPairs[i].name = tostring(b.name or "UNIT")
         pendingPairs[i].viaTunnel = pkt.viaTunnel
         pendingPairs[i].rxAt = computer.uptime()
         return "pair_req"
@@ -135,12 +117,10 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
     table.insert(pendingPairs, {
       addr = pkt.src,
       viaTunnel = pkt.viaTunnel,
-      name = tostring(b.name or ("DIGGER-" .. tostring(pkt.src):sub(1, 4):upper())),
+      name = tostring(b.name or ("UNIT-" .. tostring(pkt.src):sub(1, 4):upper())),
       unit = tostring(b.unit or "DIGGER"),
       pin = tostring(b.pin),
       nonce = tostring(b.nonce),
-      aoe = b.aoe or 1,
-      geo = b.geo == true,
       bat = b.bat or 0,
       rxAt = computer.uptime(),
     })
@@ -150,16 +130,11 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
 
   local unit = fleetStore.units[pkt.src]
   if not unit and pkt.viaTunnel then
-    -- Linked Card 1-to-1 fallback lookup by verifying MAC against paired tunnel units
     for _, cand in pairs(fleetStore.units) do
-      if pkt.verify(cand.secret, false) then
-        unit = cand
-        break
-      end
+      if pkt.verify(cand.secret, false) then unit = cand; break end
     end
   end
-  if not unit then return nil end
-  if not pkt.verify(unit.secret, false) then return nil end
+  if not unit or not pkt.verify(unit.secret, false) then return nil end
 
   unit.lastSeen = computer.uptime()
   unit.viaTunnel = pkt.viaTunnel
@@ -181,67 +156,38 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
 end
 
 local function checkIncomingPairModal()
-  -- Prune expired pair beacons (> 60s old)
   local now = computer.uptime()
   for i = #pendingPairs, 1, -1 do
-    if (now - pendingPairs[i].rxAt) > 60 then
-      table.remove(pendingPairs, i)
-    end
+    if (now - pendingPairs[i].rxAt) > 60 then table.remove(pendingPairs, i) end
   end
   if #pendingPairs == 0 then return false end
 
   local req = table.remove(pendingPairs, 1)
-  local choice = ui.modal("BLUETOOTH PAIR REQUEST", {
+  local choice = ui.modal("CONNECTION REQUEST", {
     "Unit : " .. req.name .. " (" .. req.unit .. ")",
-    "Addr : " .. tostring(req.addr):sub(1, 18) .. "...",
-    "Code : [ " .. req.pin .. " ]   Bat:" .. req.bat .. "%",
-    "Accept connection to " .. (cfg.baseName or "COMPLEX") .. "?",
-  }, { "ACCEPT", "IGNORE" })
+    "Code : [ " .. req.pin .. " ]",
+    "Authorize connection?",
+  }, { "ACCEPT", "DECLINE" })
 
   if choice == 1 then
     local secret = net.randomHex(16)
     local auth = net.sign(req.pin .. ":" .. req.nonce, secret)
     fleetStore.units[req.addr] = {
-      addr = req.addr,
-      name = req.name,
-      unit = req.unit,
-      secret = secret,
-      viaTunnel = req.viaTunnel == true,
+      addr = req.addr, name = req.name, unit = req.unit,
+      secret = secret, viaTunnel = req.viaTunnel == true,
       lastSeen = computer.uptime(),
-      telem = { name = req.name, unit = req.unit, st = "PAIRING...", bat = req.bat },
+      telem = { name = req.name, unit = req.unit, st = "LINKING", bat = req.bat },
     }
     saveFleet()
     net.sendPacket(req.addr, req.viaTunnel, "PAIR_ACCEPT", {
-      target = req.addr,
-      nonce = req.nonce,
-      secret = secret,
-      auth = auth,
-      baseName = cfg.baseName or "MAXIM-COMPLEX",
-      assignedName = req.name,
+      target = req.addr, nonce = req.nonce, secret = secret, auth = auth,
+      baseName = cfg.baseName or "COMPLEX", assignedName = req.name,
     })
     sound.complete()
     pingUnit(fleetStore.units[req.addr])
     return true
   end
   return false
-end
-
-local function drawModuleTabBar(activeTab)
-  local w = select(1, ui.size())
-  ui.dimText(1, 2, string.rep(" ", w), w)
-  local x = 2
-  for i = 1, #MODULES do
-    local lbl = " [" .. MODULES[i].title .. "] "
-    ui.text(x, 2, lbl, i == activeTab)
-    x = x + #lbl + 1
-  end
-end
-
-local function drawPlaceholderModule(modInfo)
-  local w, h = ui.size()
-  ui.box(1, 3, w, h - 4, modInfo.title)
-  ui.text(4, 6, "Module slot reserved in MAXIM-ELECTRONICS // COMPLEX architecture.", false, w - 8)
-  ui.dimText(4, 8, "Ready for upcoming base adapters (Power Grid, Reactors, AE2, OpenSecurity).", w - 8)
 end
 
 local function runComplex()
@@ -259,96 +205,71 @@ local function runComplex()
   checkMediaUpdate(false)
   pingAllUnits()
 
-  local activeTab = 1
-  local selRobot = 1
+  local selUnit = 1
   local lastPing = computer.uptime()
 
   local ctx = {
-    ui = ui,
-    sound = sound,
-    cfg = cfg,
+    ui = ui, sound = sound, cfg = cfg,
     getUnitList = getUnitList,
-    getPendingPairCount = function() return #pendingPairs end,
     checkIncomingPairModal = checkIncomingPairModal,
-    sendCmd = sendCmd,
-    pingUnit = pingUnit,
-    saveFleet = saveFleet,
+    sendCmd = sendCmd, pingUnit = pingUnit, saveFleet = saveFleet,
   }
 
   while true do
     checkIncomingPairModal()
-
     local now = computer.uptime()
-    if (now - lastPing) >= 8.0 then
-      lastPing = now
-      pingAllUnits()
-    end
+    if (now - lastPing) >= 8.0 then lastPing = now; pingAllUnits() end
 
     local list = getUnitList()
-    if selRobot > #list then selRobot = math.max(1, #list) end
+    if selUnit > #list then selUnit = math.max(1, #list) end
 
     ui.clear()
     ui.header(cfg.baseName or "COMPLEX", net.radioSummary())
-    drawModuleTabBar(activeTab)
 
-    if activeTab == 1 then
-      robotsMod.drawFleetView(ctx, selRobot)
-      ui.footer(
-        string.format("Units: %d | Radio: %s (Port %d)", #list, net.radioSummary(), net.PORT),
-        "[Ent]Open HUD [G]Ping [U]Update [X]Unpair [1-4]Tab [Q]Shell"
-      )
-    else
-      drawPlaceholderModule(MODULES[activeTab])
-      ui.footer("Press [1] to return to ROBOTS fleet controller", "[1-4]Switch Tab [U]Update [Q]Shell")
-    end
+    -- Active module tab bar (only completed modules shown)
+    ui.colorText(2, 2, " [ CONNECTIONS ] ", 0xFFFFFF, 0x1D4ED8)
+    local rowMap = connMod.drawConnectionsView(ctx, selUnit)
 
-    local k = ui.waitKey(1.0)
+    ui.footer(
+      string.format("UNITS: %d  |  RADIO: %s", #list, net.radioSummary()),
+      "[Ent/Click] Open  [G] Ping  [X] Disconnect  [U] Update  [Q] Shell"
+    )
+
+    local k, tx, ty = ui.waitKey(1.0)
     if k == "media_added" then
-      os.sleep(0.3)
-      checkMediaUpdate(false)
-    elseif k == "1" or k == "2" or k == "3" or k == "4" then
-      activeTab = tonumber(k)
+      os.sleep(0.3); checkMediaUpdate(false)
+    elseif k == "touch" and rowMap[ty] then
+      selUnit = rowMap[ty]
       sound.confirm()
-    elseif k == "tab" then
-      activeTab = (activeTab % #MODULES) + 1
+      connMod.showUnitDetail(ctx, list[selUnit])
+    elseif k == "up" and #list > 0 then
+      selUnit = (selUnit - 2) % #list + 1
+    elseif k == "down" and #list > 0 then
+      selUnit = selUnit % #list + 1
+    elseif (k == "enter" or k == "space") and #list > 0 then
       sound.confirm()
+      connMod.showUnitDetail(ctx, list[selUnit])
+    elseif k == "g" then
+      sound.confirm(); pingAllUnits()
     elseif k == "u" then
       checkMediaUpdate(true)
-    elseif k == "q" then
-      if cfg.confirmShellExit ~= false then
-        local c = ui.modal("EXIT TO OPENOS", { "Leave COMPLEX and drop to OpenOS shell?" }, { "YES", "NO" })
-        if c == 1 then break end
-      else
-        break
+    elseif (k == "x" or k == "delete") and #list > 0 then
+      local u = list[selUnit]
+      if ui.modal("DISCONNECT", { "Remove " .. (u.name or "unit") .. "?" }, { "REMOVE", "CANCEL" }) == 1 then
+        net.sendPacket(u.addr, u.viaTunnel, "UNPAIR", {}, u.secret, SESSION_ID)
+        fleetStore.units[u.addr] = nil
+        saveFleet()
       end
-    elseif activeTab == 1 then
-      if k == "up" and #list > 0 then
-        selRobot = (selRobot - 2) % #list + 1
-      elseif k == "down" and #list > 0 then
-        selRobot = selRobot % #list + 1
-      elseif (k == "enter" or k == "space") and #list > 0 then
-        sound.confirm()
-        robotsMod.showRobotDetail(ctx, list[selRobot])
-      elseif k == "g" then
-        sound.confirm()
-        pingAllUnits()
-      elseif (k == "x" or k == "delete") and #list > 0 then
-        local u = list[selRobot]
-        local c = ui.modal("UNPAIR ROBOT", {
-          "Remove " .. (u.name or "robot") .. " from COMPLEX?",
-        }, { "UNPAIR", "CANCEL" })
-        if c == 1 then
-          net.sendPacket(u.addr, u.viaTunnel, "UNPAIR", {}, u.secret, SESSION_ID)
-          fleetStore.units[u.addr] = nil
-          saveFleet()
-        end
+    elseif k == "q" then
+      if cfg.confirmShellExit == false or ui.modal("OPENOS SHELL", { "Exit COMPLEX to shell?" }, { "YES", "NO" }) == 1 then
+        break
       end
     end
   end
 
   ui.setMessageHandler(nil)
   ui.cleanup()
-  print("MAXIM-ELECTRONICS: Exited to OpenOS shell. Run 'complex' to restart.")
+  print("MAXIM-ELECTRONICS: Shell mode. Run 'complex' to restart.")
 end
 
 local ok, err = xpcall(runComplex, debug.traceback)

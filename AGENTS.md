@@ -104,4 +104,4 @@
 
 ## Latest change
 
-Shipped `BUILD 0.3.0`: upgraded Digger Engine v6 with native Shift+Dig `1x1` (`robot.swing(nil, true)`) surgical boundary swings, 27-voxel `3x3x3` omnidirectional corner radar (`clearLocal3x3Corners`, `0` missed corners & `0` over-dig), safe chest container check, lazy-loaded Bluetooth-like pairing (`remote.lua` + `net.lua` over Wireless Modem `4810` & Linked Cards), and `MAXIM-ELECTRONICS // COMPLEX` Base Control System (`src/complex/`) with Fleet overview, Tier 3 color block-by-block Blue task-area map + Red robot dot HUD, live logs, remote commands, and POST `[DEL/ESC]` OpenOS shell exit on both Robot & PC.
+Shipped `BUILD 0.3.1`: fixed `maxim_ui.lua` `gpu` upvalue ordering bug and 384KB robot startup OOM (lazy-loading `remote.lua` only when paired or opening `SYSTEM`, shrinking `digger/main.lua` by ~5.5 KB), added touch/click support + corporate color palette (`#102038` / `#38BDF8` / `#1D4ED8`), and redesigned `COMPLEX` into a clean single-tab `CONNECTIONS` list (unit + status + task only) with click/Enter opening the live blue zone map + red unit dot HUD.
