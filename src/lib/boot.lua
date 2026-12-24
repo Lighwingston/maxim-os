@@ -70,7 +70,15 @@ local function runPost()
   end
 
   if filesystem.exists(TARGET_APP) then
-    dofile(TARGET_APP)
+    -- Free bootloader memory before handing off (important on 512 KB T2 RAM robots)
+    collectgarbage("collect")
+    local chunk, err = loadfile(TARGET_APP)
+    if chunk then
+      return chunk()
+    else
+      ui.cleanup()
+      io.stderr:write("BOOT LOAD ERROR: " .. tostring(err) .. "\n")
+    end
   else
     ui.cleanup()
     io.stderr:write("BOOT ERROR: Missing " .. TARGET_APP .. "\n")
