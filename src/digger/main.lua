@@ -1,41 +1,40 @@
--- MAXIM-ELECTRONICS // DIGGER-OS v1.0
--- 90s BIOS-style excavation controller for OpenComputers 1.12.2 (Lua 5.2).
+-- MAXIM-ELECTRONICS // DIGGER
+-- 3x3 AoE & 1x1 excavation controller with 3D serpentine pathing.
 
 package.path = "/maxim/?.lua;" .. package.path
 
 local computer = require("computer")
-local event = require("event")
 local os = require("os")
 
 local ui = require("ui")
 local sound = require("sound")
+local updater = require("updater")
 local cfg = require("config")
 local stateStore = require("state")
 local tools = require("tools")
 local nav = require("nav")
 local tasks = require("tasks")
 
-local APP_VER = "DIGGER-OS v1.0"
+local APP_NAME = "DIGGER"
+local AOE_MODES = { "auto", "3x3", "1x1" }
 
 local logs = {}
 local function addLog(msg)
   local sec = math.floor(computer.uptime())
   local m = math.floor(sec / 60) % 60
   local s = sec % 60
-  local line = string.format("%02d:%02d %s", m, s, tostring(msg))
-  table.insert(logs, line)
+  table.insert(logs, string.format("%02d:%02d %s", m, s, tostring(msg)))
   if #logs > 6 then
     table.remove(logs, 1)
   end
 end
 
--- Runtime job state
 local job = {
   queue = {},
   activeIdx = 1,
   passIdx = 1,
-  rowIdx = 0,
-  colIdx = 0,
+  laneIdx = 0,
+  stepIdx = 0,
   trips = 0,
   blocksDug = 0,
   active = false,
@@ -52,17 +51,14 @@ local function clearCheckpoint()
   stateStore.clear(cfg.statePath)
 end
 
--- Draw live excavation telemetry (50x16 friendly)
-local function drawTelemetry(task, passInfo, stateLabel)
+local function drawTelemetry(task, plan, passInfo, stateLabel)
   local w, h = ui.size()
-  local title = string.format("RUN [%d/%d]", job.activeIdx, #job.queue)
-  ui.header(title, string.format("BAT:%3d%%", ui.batteryPct()))
-
+  ui.header(string.format("RUN [%d/%d]", job.activeIdx, #job.queue), string.format("BAT:%3d%%", ui.batteryPct()))
   ui.box(1, 2, w, h - 3, "EXCAVATION TELEMETRY")
-  local bounds = tasks.computeBounds(task)
-  local totalCells = bounds.width * bounds.length
-  local doneCells = job.rowIdx * bounds.width + job.colIdx
-  local ratio = (totalCells > 0) and (doneCells / totalCells) or 0
+
+  local totalSteps = (plan and (plan.laneCount * plan.stepCount)) or 1
+  local doneSteps = (plan and (job.laneIdx * plan.stepCount + job.stepIdx)) or 0
+  local ratio = (totalSteps > 0) and (doneSteps / totalSteps) or 0
 
   ui.text(3, 3, "Task : " .. tasks.formatSummary(task), false, w - 4)
   ui.text(3, 4, string.format("Pos  : X:%-3d Z:%-3d Y:%-3d Dir:%s",
@@ -78,7 +74,7 @@ local function drawTelemetry(task, passInfo, stateLabel)
   ui.text(3, 7, string.format("Tool : %-11s St:%s",
     tools.statusText(), stateLabel or "DIGGING"), false, w - 4)
 
-  ui.hline(1, 8, w, "EVENT LOG")
+  ui.hline(1, 8, w, "LOG")
   local maxLogRows = h - 11
   local startIdx = math.max(1, #logs - maxLogRows + 1)
   local row = 9
@@ -89,23 +85,17 @@ local function drawTelemetry(task, passInfo, stateLabel)
     end
   end
 
+  local aoeStr = (plan and plan.aoe == 3) and "3x3" or "1x1"
   ui.footer(
-    string.format("Y=%d | %s", passInfo and passInfo.walkY or nav.pos.y, stateLabel or "ACTIVE"),
-    "[P]Pause+Home [Space]Hold [H]Abort"
+    string.format("Y=%d | AoE:%s | Lanes:%d", passInfo and passInfo.walkY or nav.pos.y, aoeStr, plan and plan.laneCount or 0),
+    "[P]Pause [Spc]Hold [H]Abort"
   )
 end
 
--- Check keyboard non-blocking during excavation
-local function pollControlKey()
-  local k = ui.waitKey(0)
-  return k
-end
-
--- Service trip: return Home, dump items, recharge battery, check tools
-local function performHomeService(task, bounds, reason)
+local function performHomeService(task, plan, reason)
   local savedPose = nav.getPose()
   addLog("Home: " .. reason)
-  drawTelemetry(task, nil, "TO HOME")
+  drawTelemetry(task, plan, nil, "TO HOME")
   if reason == "Low battery" then
     sound.lowBattery()
   elseif reason == "Tool low" then
@@ -114,98 +104,119 @@ local function performHomeService(task, bounds, reason)
     sound.homeTrip()
   end
 
-  nav.returnHome(bounds)
+  nav.returnHome(plan.bounds)
   job.trips = job.trips + 1
 
-  drawTelemetry(task, nil, "DUMPING")
+  drawTelemetry(task, plan, nil, "DUMPING")
   local dumped = nav.dumpToChest()
   addLog("Dumped " .. dumped .. " stacks")
 
-  -- Recharge if below threshold
   if ui.batteryPct() < cfg.fullEnergyPct and reason == "Low battery" then
-    drawTelemetry(task, nil, "CHARGING")
-    addLog("Charging to " .. cfg.fullEnergyPct .. "%...")
+    drawTelemetry(task, plan, nil, "CHARGING")
+    addLog("Charging -> " .. cfg.fullEnergyPct .. "%")
     while ui.batteryPct() < cfg.fullEnergyPct do
-      drawTelemetry(task, nil, "CHARGING")
+      drawTelemetry(task, plan, nil, "CHARGING")
       local k = ui.waitKey(1.0)
-      if k == "h" then
-        return "abort"
-      elseif k == "p" then
-        return "pause"
-      end
+      if k == "h" then return "abort" end
+      if k == "p" then return "pause" end
     end
-    addLog("Battery charged")
+    addLog("Charged")
   end
 
-  -- Check tool health
   if not tools.ensureHealthy(cfg.minToolDurability) then
-    addLog("Tool low/missing! Waiting...")
+    addLog("Tool low/missing")
     sound.alert()
     local choice = ui.modal("TOOL ALERT", {
       "Tool durability critical or missing.",
-      "Replace tool in robot, then press OK.",
+      "Replace tool in robot, then press RETRY.",
     }, { "RETRY", "ABORT" })
-    if choice == 2 then
-      return "abort"
-    end
+    if choice == 2 then return "abort" end
+    tools.inspectEquipped()
     tools.scanInventory()
     tools.ensureHealthy(cfg.minToolDurability)
   end
 
-  -- Check if chest was full (still no free slots)
   if nav.freeSlots() < cfg.minFreeSlots then
     sound.alert()
     local choice = ui.modal("CHEST FULL", {
-      "Dump chest appears full!",
+      "Dump chest appears full.",
       "Empty chest, then press RETRY.",
     }, { "RETRY", "ABORT" })
-    if choice == 2 then
-      return "abort"
-    end
+    if choice == 2 then return "abort" end
     nav.dumpToChest()
   end
 
-  drawTelemetry(task, nil, "RESUMING")
-  nav.goToWork(savedPose, bounds)
+  drawTelemetry(task, plan, nil, "RESUMING")
+  nav.goToWork(savedPose, plan.bounds)
   return "ok"
 end
 
--- Execute a single task from current (passIdx, rowIdx, colIdx)
 local function runTask(task)
-  local bounds = tasks.computeBounds(task)
-  addLog("Start: " .. tasks.formatSummary(task))
+  local detectedAoe = tools.getMaxAoe()
+  local plan = tasks.buildScanPlan(task, detectedAoe)
+  addLog(string.format("Start %s (%dx%d lanes=%d)",
+    plan.aoe == 3 and "3x3" or "1x1", plan.bounds.width, plan.bounds.length, plan.laneCount))
+
+  local lastDraw = 0
 
   while true do
-    local passInfo = tasks.planPass(task, job.passIdx)
+    local passInfo = tasks.planPass(task, job.passIdx, plan.aoe)
     if not passInfo then
-      addLog("Task complete!")
+      addLog("Task complete")
       return "done"
     end
 
     local bedrockHits = 0
-    local passCells = bounds.width * bounds.length
+    local passSteps = plan.laneCount * plan.stepCount
 
-    -- Move to pass start (or resume point)
-    local startX, startZ = tasks.serpentineXZ(bounds, job.rowIdx, job.colIdx)
-    drawTelemetry(task, passInfo, "MOVING")
-    local okMove, errMove = nav.goToWork({ x = startX, y = passInfo.walkY, z = startZ }, bounds)
+    -- Move to exact start of current pass (with 3D serpentine, this is right below our current spot!)
+    local startX, startZ = tasks.cellXZ(plan, job.passIdx, job.laneIdx, job.stepIdx)
+    drawTelemetry(task, plan, passInfo, "MOVING")
+    local okMove, errMove = nav.goToWork({ x = startX, y = passInfo.walkY, z = startZ }, plan.bounds)
     if not okMove and errMove == "bedrock" then
-      addLog("Bedrock reached at Y=" .. passInfo.walkY)
+      addLog("Bedrock at Y=" .. passInfo.walkY)
       return "done"
     end
 
-    for r = job.rowIdx, bounds.length - 1 do
-      local cStart = (r == job.rowIdx) and job.colIdx or 0
-      for c = cStart, bounds.width - 1 do
-        job.rowIdx = r
-        job.colIdx = c
+    for l = job.laneIdx, plan.laneCount - 1 do
+      local sStart = (l == job.laneIdx) and job.stepIdx or 0
+      for s = sStart, plan.stepCount - 1 do
+        job.laneIdx = l
+        job.stepIdx = s
 
-        local tx, tz = tasks.serpentineXZ(bounds, r, c)
+        local tx, tz = tasks.cellXZ(plan, job.passIdx, l, s)
         local okXZ, errXZ = nav.moveToXZ(tx, tz, true)
         if not okXZ and errXZ == "bedrock" then
           bedrockHits = bedrockHits + 1
         end
 
+        -- In 3x3 mode, clear lane-start side blocks (if entered via shaft/perpendicular move)
+        -- and end-cap walls without stepping onto the outer border (zero over-dig).
+        if plan.aoe == 3 then
+          local posAxis = (plan.axis == "x") and 0 or 1
+          local negAxis = (plan.axis == "x") and 2 or 3
+          local posCross = (plan.axis == "x") and 1 or 0
+          local negCross = (plan.axis == "x") and 3 or 2
+          local coord = (plan.axis == "x") and tx or tz
+          if s == 0 or not nav.lastMoveDug then
+            nav.face(negCross)
+            nav.digForward()
+            nav.face(posCross)
+            nav.digForward()
+          end
+          if coord == plan.stepMin and plan.capNeg then
+            nav.face(negAxis)
+            local okC, errC = nav.digForward()
+            if not okC and errC == "bedrock" then bedrockHits = bedrockHits + 1 end
+          end
+          if coord == plan.stepMax and plan.capPos then
+            nav.face(posAxis)
+            local okC, errC = nav.digForward()
+            if not okC and errC == "bedrock" then bedrockHits = bedrockHits + 1 end
+          end
+        end
+
+        -- Vertical pass clearing: safe inside inner box (3x3 swingUp/Down never reaches outside bounds)
         if passInfo.digUp then
           nav.digUp()
         end
@@ -216,17 +227,17 @@ local function runTask(task)
           end
         end
 
-        -- Periodic telemetry & checkpoint (every 4 cells to keep TPS & disk light)
-        if (c % 4) == 0 then
-          drawTelemetry(task, passInfo, "DIGGING")
-          saveCheckpoint()
+        -- Throttled 1 Hz telemetry redraw (keeps digging at max speed)
+        local now = computer.uptime()
+        if (now - lastDraw) >= 1.0 then
+          drawTelemetry(task, plan, passInfo, "DIGGING")
+          lastDraw = now
         end
 
-        -- Check hotkeys
-        local key = pollControlKey()
+        local key = ui.waitKey(0)
         if key == "space" then
-          addLog("Held in place")
-          drawTelemetry(task, passInfo, "HOLD")
+          addLog("Hold")
+          drawTelemetry(task, plan, passInfo, "HOLD")
           while true do
             local hk = ui.waitKey(0.5)
             if hk == "space" or hk == "enter" then break end
@@ -235,22 +246,20 @@ local function runTask(task)
           end
         end
         if key == "p" then
-          addLog("Paused -> returning Home")
+          addLog("Paused -> Home")
           saveCheckpoint()
-          nav.returnHome(bounds)
+          nav.returnHome(plan.bounds)
           return "paused"
         elseif key == "h" then
-          addLog("Aborted -> returning Home")
-          nav.returnHome(bounds)
+          addLog("Aborted -> Home")
+          nav.returnHome(plan.bounds)
           return "aborted"
         end
 
-        -- Optional junk drop before checking inventory full
         if task.trashJunk and nav.freeSlots() <= cfg.minFreeSlots then
           nav.dropJunk()
         end
 
-        -- Resource checks (battery, inventory, tool)
         local needReason = nil
         if ui.batteryPct() <= cfg.lowEnergyPct then
           needReason = "Low battery"
@@ -262,31 +271,30 @@ local function runTask(task)
 
         if needReason then
           saveCheckpoint()
-          local res = performHomeService(task, bounds, needReason)
-          if res == "abort" then
-            return "aborted"
-          elseif res == "pause" then
-            return "paused"
-          end
+          local res = performHomeService(task, plan, needReason)
+          if res == "abort" then return "aborted" end
+          if res == "pause" then return "paused" end
+          lastDraw = 0
         end
       end
+
+      -- Save checkpoint once per lane (fast + crash-safe)
+      saveCheckpoint()
     end
 
-    -- End of pass: check if quarry hit bedrock across significant area
-    if task.mode == "quarry" and bedrockHits >= math.max(1, math.floor(passCells * 0.25)) then
-      addLog("Bedrock floor detected!")
+    if task.mode == "quarry" and bedrockHits >= math.max(1, math.floor(passSteps * 0.25)) then
+      addLog("Bedrock floor reached")
       return "done"
     end
 
     job.passIdx = job.passIdx + 1
-    job.rowIdx = 0
-    job.colIdx = 0
+    job.laneIdx = 0
+    job.stepIdx = 0
     saveCheckpoint()
     computer.freeMemory()
   end
 end
 
--- Execute all tasks in job.queue
 local function runQueue()
   if #job.queue == 0 then return end
   job.active = true
@@ -299,14 +307,13 @@ local function runQueue()
     if res == "done" then
       job.activeIdx = job.activeIdx + 1
       job.passIdx = 1
-      job.rowIdx = 0
-      job.colIdx = 0
+      job.laneIdx = 0
+      job.stepIdx = 0
       saveCheckpoint()
     elseif res == "paused" then
       ui.modal("JOB PAUSED", {
         "Robot parked at Home.",
-        "Progress saved to HDD.",
-        "Restart app to resume anytime.",
+        "Progress saved to disk.",
       }, { "OK" })
       return
     else
@@ -320,33 +327,30 @@ local function runQueue()
     end
   end
 
-  -- All tasks finished -> return Home & final dump
   local lastBounds = tasks.computeBounds(job.queue[#job.queue])
   nav.returnHome(lastBounds)
   nav.dumpToChest()
   clearCheckpoint()
   sound.complete()
-  ui.modal("ALL TASKS COMPLETE", {
-    "Dug: " .. nav.blocksDug .. " blocks",
+  ui.modal("TASKS COMPLETE", {
+    "Blocks cleared: " .. nav.blocksDug,
     "Home trips: " .. job.trips,
-    "Inventory dumped at Home.",
   }, { "OK" })
 end
 
--- Tools & Diagnostics Screen
 local function showToolsScreen()
   local sel = 1
-  local actions = { "RESCAN TOOLS", "SWAP HAMMER/SHOVEL", "DUMP TO CHEST", "BACK" }
+  local actions = { "RESCAN TOOLS", "SWAP HAMMER/SHOVEL", "DUMP TO CHEST", "CHECK FOR UPDATE", "BACK" }
   while true do
     local w, h = ui.size()
-    ui.header("TOOLS & DOCK", string.format("BAT:%3d%%", ui.batteryPct()))
+    ui.header("TOOLS & SYSTEM", string.format("BAT:%3d%%", ui.batteryPct()))
     ui.box(1, 2, w, h - 3, "HARDWARE STATUS")
 
-    local icStr = tools.hasController() and "ONLINE" or "MISSING!"
-    ui.text(3, 3, "Inv Controller : " .. icStr, false, w - 4)
-    ui.text(3, 4, "Equipped Tool  : " .. tools.statusText(), false, w - 4)
-    ui.text(3, 5, string.format("Slots Used     : %d / %d", nav.usedSlots(), nav.usedSlots() + nav.freeSlots()), false, w - 4)
-    ui.text(3, 6, string.format("Dock Chest     : %s | Hover: %s",
+    local icStr = tools.hasController() and "ONLINE" or "MISSING"
+    ui.text(3, 3, "Inv-Ctrl : " .. icStr .. " | Max AoE: " .. tools.getMaxAoe() .. "x" .. tools.getMaxAoe(), false, w - 4)
+    ui.text(3, 4, "Equipped : " .. tools.statusText(), false, w - 4)
+    ui.text(3, 5, string.format("Slots    : %d / %d used", nav.usedSlots(), nav.usedSlots() + nav.freeSlots()), false, w - 4)
+    ui.text(3, 6, string.format("Chest    : %s | Hover: %s",
       string.upper(cfg.chestSide), cfg.hasHoverUpgrade and "ON" or "OFF"), false, w - 4)
 
     ui.hline(1, 7, w, "ACTIONS")
@@ -354,21 +358,33 @@ local function showToolsScreen()
       ui.menuRow(3, 7 + i, w - 4, actions[i], "", sel == i, w - 8)
     end
 
-    ui.footer("Tools in inventory are auto-protected from dump", "[Up/Dn]Nav [Enter]Run [Q]Back")
+    ui.footer("Tool slots are protected from chest dump", "[Up/Dn]Nav [Ent]Run [Q]Back")
     local k = ui.waitKey()
-    if k == "up" then
+    if k == "media_added" then
+      os.sleep(0.3)
+      updater.promptIfAvailable(ui, sound)
+    elseif k == "up" then
       sel = (sel - 2) % #actions + 1
     elseif k == "down" then
       sel = sel % #actions + 1
     elseif k == "q" or k == "back" then
       return
     elseif k == "enter" or k == "space" then
+      sound.confirm()
       if sel == 1 then
+        tools.inspectEquipped()
         tools.scanInventory()
       elseif sel == 2 then
         tools.swapAlternate(cfg.minToolDurability)
       elseif sel == 3 then
         nav.dumpToChest()
+      elseif sel == 4 then
+        if not updater.promptIfAvailable(ui, sound) then
+          ui.modal("SYSTEM UPDATE", {
+            "Current : " .. updater.localVersion().label,
+            "No newer update found on media.",
+          }, { "OK" })
+        end
       else
         return
       end
@@ -376,16 +392,15 @@ local function showToolsScreen()
   end
 end
 
--- Queue Viewer Screen
 local function showQueueScreen()
   local sel = 1
   while true do
     local w, h = ui.size()
-    ui.header("TASK QUEUE", string.format("TASKS:%d", #job.queue))
+    ui.header("TASK QUEUE", string.format("COUNT:%d", #job.queue))
     ui.box(1, 2, w, h - 3, "QUEUED OPERATIONS")
 
     if #job.queue == 0 then
-      ui.text(4, 5, "(Queue is empty. Add tasks from Setup.)", false, w - 6)
+      ui.text(4, 5, "(Queue is empty.)", false, w - 6)
     else
       local maxShow = h - 7
       for i = 1, math.min(#job.queue, maxShow) do
@@ -394,7 +409,7 @@ local function showQueueScreen()
       end
     end
 
-    ui.footer("Tasks run sequentially from Home (0,0,0)", "[Enter]RunAll [Del/X]Remove [Q]Back")
+    ui.footer("Runs sequentially from Home (0,0,0)", "[Ent]Run [X]Del [Q]Back")
     local k = ui.waitKey()
     if k == "up" and #job.queue > 0 then
       sel = (sel - 2) % #job.queue + 1
@@ -406,8 +421,8 @@ local function showQueueScreen()
     elseif k == "enter" and #job.queue > 0 then
       job.activeIdx = 1
       job.passIdx = 1
-      job.rowIdx = 0
-      job.colIdx = 0
+      job.laneIdx = 0
+      job.stepIdx = 0
       job.trips = 0
       nav.blocksDug = 0
       runQueue()
@@ -418,7 +433,14 @@ local function showQueueScreen()
   end
 end
 
--- Main BIOS Task Setup Menu
+local function cycleAoe(cur, delta)
+  local idx = 1
+  for i = 1, #AOE_MODES do
+    if AOE_MODES[i] == cur then idx = i; break end
+  end
+  return AOE_MODES[(idx - 1 + delta) % #AOE_MODES + 1]
+end
+
 local function mainMenu()
   local draft = tasks.newTask({
     mode = "quarry",
@@ -427,6 +449,7 @@ local function mainMenu()
     height = 6,
     vertical = "down",
     origin = "center",
+    aoeMode = "auto",
     stepY = 3,
     trashJunk = false,
   })
@@ -436,34 +459,35 @@ local function mainMenu()
   local BUTTONS = { "START", "+QUEUE", "QUEUE", "TOOLS" }
 
   local function adjustVal(row, delta)
+    local isRoom = (draft.mode == "room")
     if row == 1 then
-      draft.mode = (draft.mode == "quarry") and "room" or "quarry"
+      draft.mode = isRoom and "quarry" or "room"
       if draft.mode == "quarry" then draft.vertical = "down" end
     elseif row == 2 then
       draft.width = math.max(1, math.min(64, draft.width + delta))
     elseif row == 3 then
       draft.length = math.max(1, math.min(64, draft.length + delta))
     elseif row == 4 then
-      if draft.mode == "room" then
+      if isRoom then
         draft.height = math.max(1, math.min(64, draft.height + delta))
+      else
+        draft.origin = (draft.origin == "center") and "corner" or "center"
       end
     elseif row == 5 then
-      if draft.mode == "room" then
+      if isRoom then
         draft.vertical = (draft.vertical == "down") and "up" or "down"
       else
-        draft.origin = (draft.origin == "center") and "corner" or "center"
+        draft.aoeMode = cycleAoe(draft.aoeMode, delta)
       end
     elseif row == 6 then
-      if draft.mode == "room" then
+      if isRoom then
         draft.origin = (draft.origin == "center") and "corner" or "center"
       else
-        draft.stepY = (draft.stepY == 3) and 1 or 3
+        draft.trashJunk = not draft.trashJunk
       end
     elseif row == 7 then
-      if draft.mode == "room" then
-        draft.stepY = (draft.stepY == 3) and 1 or 3
-      else
-        draft.trashJunk = not draft.trashJunk
+      if isRoom then
+        draft.aoeMode = cycleAoe(draft.aoeMode, delta)
       end
     elseif row == 8 then
       draft.trashJunk = not draft.trashJunk
@@ -473,32 +497,37 @@ local function mainMenu()
   while true do
     local w, h = ui.size()
     local isRoom = (draft.mode == "room")
-    local fieldCount = isRoom and 8 or 7
-    local actionRow = fieldCount + 1
-
-    ui.header(APP_VER, string.format("BAT:%3d%%", ui.batteryPct()))
-    ui.box(1, 2, w, h - 3, "TASK CONFIGURATOR")
+    local detected = tools.getMaxAoe()
+    local aoeLabel
+    if draft.aoeMode == "auto" then
+      aoeLabel = string.format("< AUTO (%dx%d) >", detected, detected)
+    else
+      aoeLabel = "< " .. string.upper(draft.aoeMode) .. " >"
+    end
 
     local rows = {
       { "Mode", isRoom and "< ROOM (FIXED) >" or "< QUARRY->BEDROCK >" },
-      { "Width  (X)", string.format("< %2d >  (blocks)", draft.width) },
-      { "Length (Z)", string.format("< %2d >  (blocks)", draft.length) },
+      { "Width  (X)", string.format("< %2d >", draft.width) },
+      { "Length (Z)", string.format("< %2d >", draft.length) },
     }
     if isRoom then
-      table.insert(rows, { "Height (Y)", string.format("< %2d >  (blocks)", draft.height) })
+      table.insert(rows, { "Height (Y)", string.format("< %2d >", draft.height) })
       table.insert(rows, { "Direction", draft.vertical == "down" and "< DOWN >" or "< UP >" })
-    else
-      table.insert(rows, { "Depth", "AUTO TO BEDROCK" })
     end
     table.insert(rows, { "Origin", draft.origin == "center" and "< CENTER >" or "< CORNER >" })
-    table.insert(rows, { "Dig Step", draft.stepY == 3 and "< 3-HIGH FAST >" or "< 1-HIGH >" })
+    table.insert(rows, { "Tool AoE", aoeLabel })
     table.insert(rows, { "Trash Junk", draft.trashJunk and "< ON >" or "< OFF >" })
+
+    local actionRow = #rows + 1
+    if sel > actionRow then sel = actionRow end
+
+    ui.header(APP_NAME, string.format("BAT:%3d%%", ui.batteryPct()))
+    ui.box(1, 2, w, h - 3, "TASK CONFIG")
 
     for i = 1, #rows do
       ui.menuRow(3, 2 + i, w - 4, rows[i][1], rows[i][2], sel == i, 11)
     end
 
-    -- Action buttons row near bottom of box
     local btnY = h - 3
     ui.hline(1, btnY - 1, w)
     local bx = 3
@@ -508,19 +537,25 @@ local function mainMenu()
         label = string.format("QUEUE(%d)", #job.queue)
       end
       local txt = "[" .. label .. "]"
-      local active = (sel == actionRow and btnSel == i)
-      ui.text(bx, btnY, txt, active)
+      ui.text(bx, btnY, txt, sel == actionRow and btnSel == i)
       bx = bx + #txt + 2
     end
 
-    local est = tasks.estimateBlocks(draft)
+    local plan = tasks.buildScanPlan(draft, detected)
+    local warn = ""
+    if detected == 3 and plan.aoe == 1 then
+      warn = " !3x3>DIM"
+    end
     ui.footer(
-      string.format("Est:~%d blks | Tool:%s | Free:%d", est, tools.statusText(), nav.freeSlots()),
-      "[Up/Dn]Nav [Lt/Rt]Edit [Enter]OK [Q]Quit"
+      string.format("Lanes:%d (%dx%d)%s | %s", plan.laneCount, plan.aoe, plan.aoe, warn, tools.statusText()),
+      "[Arrows]Edit [Ent]OK [Q]Quit"
     )
 
     local k = ui.waitKey()
-    if k == "up" then
+    if k == "media_added" then
+      os.sleep(0.3)
+      updater.promptIfAvailable(ui, sound)
+    elseif k == "up" then
       sel = (sel - 2) % actionRow + 1
     elseif k == "down" then
       sel = sel % actionRow + 1
@@ -547,17 +582,15 @@ local function mainMenu()
       else
         sound.confirm()
         if btnSel == 1 then
-          -- START immediately with current draft
           job.queue = { tasks.newTask(draft) }
           job.activeIdx = 1
           job.passIdx = 1
-          job.rowIdx = 0
-          job.colIdx = 0
+          job.laneIdx = 0
+          job.stepIdx = 0
           job.trips = 0
           nav.blocksDug = 0
           runQueue()
         elseif btnSel == 2 then
-          -- +QUEUE
           table.insert(job.queue, tasks.newTask(draft))
         elseif btnSel == 3 then
           showQueueScreen()
@@ -566,13 +599,12 @@ local function mainMenu()
         end
       end
     elseif k == "q" then
-      local c = ui.modal("EXIT DIGGER-OS", { "Return to OpenOS shell?" }, { "YES", "NO" })
+      local c = ui.modal("EXIT", { "Return to OpenOS shell?" }, { "YES", "NO" })
       if c == 1 then return end
     end
   end
 end
 
--- Entrypoint
 local function main()
   local ok, err = ui.init()
   if not ok then
@@ -581,17 +613,20 @@ local function main()
   end
 
   sound.enabled = (cfg.soundEnabled ~= false)
+  ui.setBuildLabel(updater.localVersion().label)
   tools.init()
   nav.init(cfg, tools)
   computer.freeMemory()
 
-  -- Check for interrupted job (chunk unload / server restart recovery)
+  -- Prompt if newer update floppy is inserted
+  updater.promptIfAvailable(ui, sound)
+
   local saved = stateStore.load(cfg.statePath)
   if saved and saved.active and saved.queue and #saved.queue > 0 then
     local choice = ui.modal("AUTO-RESUME", {
-      "Interrupted job detected!",
-      "Task: " .. tasks.formatSummary(saved.queue[saved.activeIdx or 1]),
-      "Resuming automatically...",
+      "Interrupted session detected.",
+      tasks.formatSummary(saved.queue[saved.activeIdx or 1]),
+      "Resuming...",
     }, { "RESUME", "DISCARD" }, cfg.autoResumeSec)
 
     if choice == 1 then
@@ -600,7 +635,7 @@ local function main()
         nav.setPose(job.pose.x, job.pose.y, job.pose.z, job.pose.dir)
       end
       nav.blocksDug = job.blocksDug or 0
-      addLog("Resumed from saved state")
+      addLog("Resumed session")
       runQueue()
     else
       clearCheckpoint()
@@ -614,5 +649,5 @@ end
 local ok, err = xpcall(main, debug.traceback)
 if not ok then
   ui.cleanup()
-  io.stderr:write("MAXIM DIGGER-OS CRASH:\n" .. tostring(err) .. "\n")
+  io.stderr:write("SYSTEM FAULT:\n" .. tostring(err) .. "\n")
 end

@@ -9,6 +9,7 @@ local computer = require("computer")
 local M = {}
 
 M.BRAND = "MAXIM-ELECTRONICS"
+M.BUILD_LABEL = ""
 
 local gpu = nil
 local screenW, screenH = 50, 16
@@ -118,14 +119,31 @@ function M.header(title, rightText)
   gpu.set(1, 1, padRight(line, screenW))
 end
 
+function M.setBuildLabel(label)
+  M.BUILD_LABEL = tostring(label or "")
+end
+
 function M.footer(statusText, keysText)
   if not gpu then return end
   local statusY = screenH - 1
   local keysY = screenH
   setColors(theme.bg, theme.dimFg)
   gpu.set(1, statusY, padRight(" " .. tostring(statusText or ""), screenW))
+
+  local left = " " .. tostring(keysText or "")
+  local right = (M.BUILD_LABEL and #M.BUILD_LABEL > 0) and (M.BUILD_LABEL .. " ") or ""
+  local line
+  local gap = screenW - #left - #right
+  if gap >= 1 then
+    line = left .. string.rep(" ", gap) .. right
+  elseif #right > 0 then
+    local avail = math.max(1, screenW - #right - 1)
+    line = left:sub(1, avail) .. " " .. right
+  else
+    line = padRight(left, screenW)
+  end
   setColors(theme.invBg, theme.invFg)
-  gpu.set(1, keysY, padRight(" " .. tostring(keysText or ""), screenW))
+  gpu.set(1, keysY, padRight(line, screenW))
 end
 
 function M.box(x, y, w, h, title)
@@ -202,12 +220,27 @@ function M.batteryPct()
   return math.floor((computer.energy() / maxE) * 100 + 0.5)
 end
 
--- Normalize OpenComputers key_down event into semantic key names
+-- Normalize OpenComputers key_down event (also returns "media_added" on floppy insert)
+local function keyOrMediaFilter(ev, _, arg1)
+  if ev == "key_down" then return true end
+  if ev == "component_added" and arg1 == "filesystem" then return true end
+  return false
+end
+
 function M.waitKey(timeout)
-  local ev, _, char, code = event.pull(timeout, "key_down")
+  local ev, _, arg1, arg2
+  if timeout ~= nil then
+    ev, _, arg1, arg2 = event.pullFiltered(timeout, keyOrMediaFilter)
+  else
+    ev, _, arg1, arg2 = event.pullFiltered(keyOrMediaFilter)
+  end
   if not ev then
     return nil
   end
+  if ev == "component_added" then
+    return "media_added"
+  end
+  local char, code = arg1, arg2
   if code == keyboard.keys.up or code == keyboard.keys.w then return "up" end
   if code == keyboard.keys.down or code == keyboard.keys.s then return "down" end
   if code == keyboard.keys.left or code == keyboard.keys.a then return "left" end

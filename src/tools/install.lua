@@ -57,8 +57,10 @@ if targetRoot ~= "" and targetRoot:sub(-1) == "/" then targetRoot = targetRoot:s
 
 -- Flat /maxim/ layout on target device
 local FILES = {
+  { src = "lib/version.lua",   dst = "/maxim/version.lua" },
   { src = "lib/maxim_ui.lua",  dst = "/maxim/ui.lua" },
   { src = "lib/sound.lua",     dst = "/maxim/sound.lua" },
+  { src = "lib/updater.lua",   dst = "/maxim/updater.lua" },
   { src = "lib/boot.lua",      dst = "/maxim/boot.lua" },
   { src = "digger/config.lua", dst = "/maxim/config.lua", keepExisting = true },
   { src = "digger/state.lua",  dst = "/maxim/state.lua" },
@@ -138,8 +140,10 @@ else
     '  return',
     'end',
     'local files = {',
+    '  "/maxim/version.lua",',
     '  "/maxim/ui.lua",',
     '  "/maxim/sound.lua",',
+    '  "/maxim/updater.lua",',
     '  "/maxim/boot.lua",',
     '  "/maxim/config.lua",',
     '  "/maxim/state.lua",',

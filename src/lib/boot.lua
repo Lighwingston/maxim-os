@@ -1,5 +1,5 @@
--- MAXIM-ELECTRONICS // System Bootloader v1.0
--- Launched via /home/.shrc. Waits 3s for shell interrupt, then boots DIGGER-OS.
+-- MAXIM-ELECTRONICS // System Bootloader
+-- Launched via /home/.shrc. Checks for media updates, waits 3s for shell interrupt, then boots DIGGER.
 
 package.path = "/maxim/?.lua;" .. package.path
 
@@ -8,9 +8,10 @@ local component = require("component")
 local filesystem = require("filesystem")
 local ui = require("ui")
 local sound = require("sound")
+local updater = require("updater")
 
 local TARGET_APP = "/maxim/digger.lua"
-local TARGET_NAME = "DIGGER-OS v1.0"
+local TARGET_NAME = "DIGGER"
 local STATE_PATH = "/maxim/digger_state.lua"
 local BOOT_DELAY_SEC = 3
 
@@ -19,6 +20,12 @@ local function runBoot()
     dofile(TARGET_APP)
     return
   end
+
+  local ver = updater.localVersion()
+  ui.setBuildLabel(ver.label)
+
+  -- Prompt immediately if a newer update floppy is inserted at boot
+  updater.promptIfAvailable(ui, sound)
 
   local w, h = ui.size()
   local totalMemKB = math.floor((computer.totalMemory() or 0) / 1024)
@@ -44,7 +51,7 @@ local function runBoot()
 
     ui.footer(
       string.format("Loading %s in %ds...", TARGET_NAME, rem),
-      "[DEL/ESC] Shell   [ENTER] Boot"
+      "[DEL/ESC] Shell  [ENT] Boot"
     )
 
     if rem <= 0 then

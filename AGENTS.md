@@ -90,16 +90,17 @@
 
 ## Brand Identity & UI Standard (`MAXIM-ELECTRONICS`)
 
-- **Brand Name:** `MAXIM-ELECTRONICS` (header format: `MAXIM-ELECTRONICS // <APP/UNIT> v<X.Y>`).
+- **Brand Name:** `MAXIM-ELECTRONICS` — shared corporate system across all machines/robots; individual programs use plain unit names without `-OS` suffixes (header format: `MAXIM-ELECTRONICS // <UNIT>`, e.g. `MAXIM-ELECTRONICS // DIGGER`).
+- **Build Stamp & Auto-Update:** Every screen displays the system build stamp (`BUILD <X.Y.Z>` from `src/lib/version.lua`) right-aligned in the bottom-right corner of the footer bar. All machines share `src/lib/updater.lua` to auto-detect newer builds on inserted media and prompt with a BIOS update dialog.
 - **Visual Style (90s Industrial BIOS / Black Terminal):**
   - Pure black `#000000` background with crisp white/light-gray text (`#FFFFFF` on Tier 1 monochrome; `#DCDCDC` + `#808080` dim + `#FFB000` accent on Tier 2/3 color).
   - Inverted high-contrast highlight bars (`bg=#FFFFFF / #E8E8E8`, `fg=#000000`) for headers, active menu selections, action buttons, and bottom hotkey bars.
-  - Clean ASCII box-drawing frames (`+-[ TITLE ]----+`, `|`) that render identically across Tier 1 (`50×16`) and Tier 2/3 (`80×25`) screens without font glitches.
+  - Clean corporate text without fluff; ASCII box-drawing frames (`+-[ TITLE ]----+`, `|`) that render identically across Tier 1 (`50×16`) and Tier 2/3 (`80×25`) screens.
 - **Interaction & Layout Standard:**
   - Always keyboard-first (`↑/↓` or `W/S` navigate, `←/→` or `A/D` edit values/buttons, `Enter/Space` confirm, `Q/Esc/Backspace` back).
-  - Consistent 4-zone layout: **Top inverted brand/status bar**, **Main framed panel**, **Status/telemetry hint line**, **Bottom inverted hotkey bar**.
-  - Reuse the shared UI library [maxim_ui.lua](file:///D:/mcskill%20lua%20hitech/1.12.2/src/lib/maxim_ui.lua) across all robots, terminals, and base controllers rather than reinventing UI drawing per script.
+  - Consistent 4-zone layout: **Top inverted brand/status bar**, **Main framed panel**, **Status/telemetry hint line**, **Bottom inverted hotkey + BUILD corner bar**.
+  - Reuse shared libraries (`maxim_ui.lua`, `sound.lua`, `updater.lua`, `boot.lua`) in flat `/maxim/` layout across all robots, terminals, and base controllers.
 
 ## Latest change
 
-Added `MAXIM-ELECTRONICS` brand/UI standard and built `DIGGER-OS v1.0` (`src/lib/maxim_ui.lua`, `src/digger/*`, `src/tools/install.lua`).
+Upgraded `MAXIM-ELECTRONICS // DIGGER` (`BUILD 0.2.104`): 3x3 AoE auto-detection & `{2,3}` lane planner, 3D serpentine pathing, air-aware side checking, bottom-right build stamp, and automatic media update dialog (`src/lib/updater.lua`, `src/lib/version.lua`).

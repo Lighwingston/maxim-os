@@ -1,10 +1,9 @@
--- MAXIM-ELECTRONICS // Navigation, Safe Digging & Home Dock Engine
+-- MAXIM-ELECTRONICS // Navigation, Fast Digging & Home Dock Engine v2.0
 -- Coordinate system: Home = (0, 0, 0), dir: 0=+X, 1=+Z, 2=-X, 3=-Z, y=vertical.
 
 local robot = require("robot")
 local computer = require("computer")
 local component = require("component")
-local sides = require("sides")
 
 local M = {}
 
@@ -14,15 +13,14 @@ local DZ = { [0] = 0, [1] = 1, [2] = 0, [3] = -1 }
 M.pos = { x = 0, y = 0, z = 0 }
 M.dir = 0
 M.blocksDug = 0
+M.lastMoveDug = false
 
 local cfg = nil
 local tools = nil
-local onStepCallback = nil
 
-function M.init(config, toolsMod, stepCb)
+function M.init(config, toolsMod)
   cfg = config
   tools = toolsMod
-  onStepCallback = stepCb
 end
 
 function M.setPose(x, y, z, dir)
@@ -67,7 +65,6 @@ function M.face(targetDir)
   end
 end
 
--- Check newly picked up item in currently selected slot to hint stone vs soft
 local function maybeAdaptToolFromSwing(dt)
   if not tools or not tools.hasController() then return end
   if dt >= (cfg.slowSwingSec or 0.65) then
@@ -75,41 +72,46 @@ local function maybeAdaptToolFromSwing(dt)
   end
 end
 
--- Core smart dig helper: handles gravel/sand, mobs, Hammer <-> Excavator auto-switch, bedrock
+-- Smart dig helper: skips air immediately, handles gravel/sand/mobs, auto-swaps Hammer <-> Excavator
 local function smartDig(detectFn, swingFn)
+  local blocked, what = detectFn()
+  if not blocked and what ~= "solid" and what ~= "entity" then
+    return true, "clear"
+  end
+
   local retries = 0
   local triedAlt = false
 
   while retries < 24 do
-    local blocked, what = detectFn()
-    if not blocked and what ~= "solid" and what ~= "entity" then
-      return true, "clear"
-    end
-
     local t0 = computer.uptime()
-    local ok, reason = swingFn()
+    local ok = swingFn()
     local dt = computer.uptime() - t0
 
     if ok then
-      M.blocksDug = M.blocksDug + 1
+      local aoe = (tools and tools.getCurrentAoe() == 3) and 9 or 1
+      M.blocksDug = M.blocksDug + aoe
       maybeAdaptToolFromSwing(dt)
       triedAlt = false
       retries = retries + 1
-      -- Re-check immediately in case of falling sand/gravel
-      os.sleep(0)
+      blocked, what = detectFn()
+      if not blocked and what ~= "solid" and what ~= "entity" then
+        return true, "dug"
+      end
     else
       if what == "entity" then
-        os.sleep(0.25)
+        os.sleep(0.2)
         retries = retries + 1
       elseif not triedAlt and tools and tools.hasController() then
-        -- Current tool failed (e.g. Excavator on stone) -> swap to alternate tool
         triedAlt = true
         if not tools.swapAlternate(cfg.minToolDurability) then
           return false, "bedrock"
         end
       else
-        -- Both tools failed on solid block -> bedrock / unbreakable / claim border
         return false, "bedrock"
+      end
+      blocked, what = detectFn()
+      if not blocked and what ~= "solid" and what ~= "entity" then
+        return true, "clear"
       end
     end
   end
@@ -129,7 +131,7 @@ function M.digDown()
   return smartDig(robot.detectDown, robot.swingDown)
 end
 
--- Place a temporary bridge block below if hover limit is hit over a deep cave
+-- Place 1 temporary block below if hover flight limit is reached over a deep cave
 local function tryBridgeDown()
   if not component.isAvailable("inventory_controller") then return false end
   local ic = component.inventory_controller
@@ -153,44 +155,45 @@ local function tryBridgeDown()
   return false
 end
 
+-- Fast forward: moves immediately if clear, digs only when blocked
 function M.forward(canDig)
-  for attempt = 1, 16 do
+  local didDig = false
+  for _ = 1, 16 do
     local ok, reason = robot.forward()
     if ok then
       M.pos.x = M.pos.x + DX[M.dir]
       M.pos.z = M.pos.z + DZ[M.dir]
-      if onStepCallback then onStepCallback() end
+      M.lastMoveDug = didDig
       return true
     end
-    if canDig then
+    if reason == "impossible move" and not cfg.hasHoverUpgrade then
+      tryBridgeDown()
+    elseif canDig then
       local dug, derr = M.digForward()
+      if derr == "dug" then didDig = true end
       if not dug and derr == "bedrock" then
+        M.lastMoveDug = didDig
         return false, "bedrock"
       end
     else
-      local blocked, what = robot.detect()
+      local _, what = robot.detect()
       if what == "entity" then
         robot.swing()
-        os.sleep(0.25)
-      elseif reason == "impossible move" and not cfg.hasHoverUpgrade then
-        -- Hit flight height limit over a deep cave -> place 1 temp block below
-        if not tryBridgeDown() then
-          os.sleep(0.2)
-        end
+        os.sleep(0.2)
       else
-        os.sleep(0.15)
+        os.sleep(0.1)
       end
     end
   end
+  M.lastMoveDug = didDig
   return false, "blocked"
 end
 
 function M.up(canDig)
-  for attempt = 1, 16 do
-    local ok, reason = robot.up()
+  for _ = 1, 16 do
+    local ok = robot.up()
     if ok then
       M.pos.y = M.pos.y + 1
-      if onStepCallback then onStepCallback() end
       return true
     end
     if canDig then
@@ -202,9 +205,9 @@ function M.up(canDig)
       local _, what = robot.detectUp()
       if what == "entity" then
         robot.swingUp()
-        os.sleep(0.25)
+        os.sleep(0.2)
       else
-        os.sleep(0.15)
+        os.sleep(0.1)
       end
     end
   end
@@ -212,11 +215,10 @@ function M.up(canDig)
 end
 
 function M.down(canDig)
-  for attempt = 1, 16 do
+  for _ = 1, 16 do
     local ok = robot.down()
     if ok then
       M.pos.y = M.pos.y - 1
-      if onStepCallback then onStepCallback() end
       return true
     end
     if canDig then
@@ -228,9 +230,9 @@ function M.down(canDig)
       local _, what = robot.detectDown()
       if what == "entity" then
         robot.swingDown()
-        os.sleep(0.25)
+        os.sleep(0.2)
       else
-        os.sleep(0.15)
+        os.sleep(0.1)
       end
     end
   end
@@ -238,17 +240,36 @@ function M.down(canDig)
 end
 
 function M.moveToXZ(tx, tz, canDig)
-  while M.pos.x ~= tx do
-    M.face((tx > M.pos.x) and 0 or 2)
-    local ok, err = M.forward(canDig)
-    if not ok then return false, err end
+  -- Move along currently-aligned axis first to minimize turns
+  local alignedX = (M.dir == 0 and tx > M.pos.x) or (M.dir == 2 and tx < M.pos.x)
+  local alignedZ = (M.dir == 1 and tz > M.pos.z) or (M.dir == 3 and tz < M.pos.z)
+
+  local function moveX()
+    while M.pos.x ~= tx do
+      M.face((tx > M.pos.x) and 0 or 2)
+      local ok, err = M.forward(canDig)
+      if not ok then return false, err end
+    end
+    return true
   end
-  while M.pos.z ~= tz do
-    M.face((tz > M.pos.z) and 1 or 3)
-    local ok, err = M.forward(canDig)
-    if not ok then return false, err end
+
+  local function moveZ()
+    while M.pos.z ~= tz do
+      M.face((tz > M.pos.z) and 1 or 3)
+      local ok, err = M.forward(canDig)
+      if not ok then return false, err end
+    end
+    return true
   end
-  return true
+
+  if alignedZ and not alignedX then
+    local ok, err = moveZ()
+    if not ok then return false, err end
+    return moveX()
+  end
+  local ok, err = moveX()
+  if not ok then return false, err end
+  return moveZ()
 end
 
 function M.moveToY(ty, canDig)
@@ -263,15 +284,36 @@ function M.moveToY(ty, canDig)
   return true
 end
 
--- Safe Return-to-Home respecting OC limitFlightHeight=8 when no Hover Upgrade
+-- Find nearest solid boundary wall for hoverless vertical climbing
+local function nearestWallXZ(x, z, bounds)
+  local dMinX = math.abs(x - bounds.minX)
+  local dMaxX = math.abs(x - bounds.maxX)
+  local dMinZ = math.abs(z - bounds.minZ)
+  local dMaxZ = math.abs(z - bounds.maxZ)
+  local best = math.min(dMinX, dMaxX, dMinZ, dMaxZ)
+  local cx = math.max(bounds.minX, math.min(bounds.maxX, x))
+  local cz = math.max(bounds.minZ, math.min(bounds.maxZ, z))
+  if best == dMinX then return bounds.minX, cz end
+  if best == dMaxX then return bounds.maxX, cz end
+  if best == dMinZ then return cx, bounds.minZ end
+  return cx, bounds.maxZ
+end
+
+-- Safe Return-to-Home: never moves horizontally at Y=0 when coming from below,
+-- protecting the Home Dump Chest and Charger from 3x3 tool swings.
 function M.returnHome(bounds)
-  if not cfg.hasHoverUpgrade and bounds and M.pos.y < -6 then
-    -- Walk to outer solid wall at current Y before climbing
-    local wallX = bounds.minX
-    local wallZ = math.max(bounds.minZ, math.min(bounds.maxZ, M.pos.z))
-    M.moveToXZ(wallX, wallZ, true)
-    M.moveToY(0, true)
-    M.moveToXZ(0, 0, true)
+  if M.pos.y < 0 then
+    if not cfg.hasHoverUpgrade and bounds and M.pos.y < -6 then
+      -- Climb along nearest outer wall up to Y=-1, then move to shaft (0,-1,0) -> (0,0,0)
+      local wx, wz = nearestWallXZ(M.pos.x, M.pos.z, bounds)
+      M.moveToXZ(wx, wz, true)
+      M.moveToY(-1, true)
+      M.moveToXZ(0, 0, true)
+      M.moveToY(0, true)
+    else
+      M.moveToXZ(0, 0, true)
+      M.moveToY(0, true)
+    end
   else
     M.moveToY(0, true)
     M.moveToXZ(0, 0, true)
@@ -280,13 +322,15 @@ function M.returnHome(bounds)
   return true
 end
 
--- Return from Home back to working coordinates
+-- Safe Go-to-Work: when descending from Home (Y=0) into a downward pit (target.y < 0),
+-- descend straight down the Home shaft (0,0,0) FIRST so Y=0 dock blocks are never touched.
 function M.goToWork(target, bounds)
-  if not cfg.hasHoverUpgrade and bounds and target.y < -6 then
-    -- Walk along top to outer wall, descend hugging wall, then walk to target
-    local wallX = bounds.minX
-    local wallZ = math.max(bounds.minZ, math.min(bounds.maxZ, target.z))
-    M.moveToXZ(wallX, wallZ, true)
+  if M.pos.y == 0 and M.pos.x == 0 and M.pos.z == 0 and target.y < 0 then
+    M.moveToY(target.y, true)
+    M.moveToXZ(target.x, target.z, true)
+  elseif not cfg.hasHoverUpgrade and bounds and target.y < -6 and M.pos.y > target.y + 6 then
+    local wx, wz = nearestWallXZ(target.x, target.z, bounds)
+    M.moveToXZ(wx, wz, true)
     M.moveToY(target.y, true)
     M.moveToXZ(target.x, target.z, true)
   else
@@ -336,7 +380,6 @@ function M.dropJunk()
   return dropped
 end
 
--- Dump all non-tool items into the Home Station chest
 function M.dumpToChest()
   local side = cfg.chestSide or "back"
   local dropFn = robot.drop
