@@ -14,26 +14,13 @@ M.PAIR_PATH = "/maxim/paired.lua"
 
 local modems = {}
 local tunnels = {}
-local dataCard = nil
 local txSeq = 0
 local rxSeqMap = {}
 
-local function toHex(s)
-  return (tostring(s or ""):gsub(".", function(c)
-    return string.format("%02x", string.byte(c))
-  end))
-end
-
--- Fast, zero-dependency 64-bit keyed MAC (uses hardware Data Card SHA-256 when installed,
--- or pure Lua 5.2/5.3-portable dual-mix hash so it works on both Lua 5.2 & 5.3 CPUs!)
+-- Fast, deterministic 64-bit keyed MAC (identical on all OpenComputers tiers, Lua 5.2 & 5.3,
+-- with or without a Data Card so Base PC and Robots never mismatch hashes).
 function M.sign(secret, payloadStr)
   local raw = tostring(secret or "") .. "|" .. tostring(payloadStr or "")
-  if dataCard and dataCard.sha256 then
-    local ok, digest = pcall(dataCard.sha256, raw)
-    if ok and digest then
-      return toHex(digest):sub(1, 16)
-    end
-  end
   local h1, h2 = 2166136261, 5381
   for i = 1, #raw do
     local b = string.byte(raw, i)
@@ -72,7 +59,6 @@ function M.init()
     local p = component.proxy(addr)
     if p then table.insert(tunnels, p) end
   end
-  dataCard = component.isAvailable("data") and component.data or nil
   txSeq = math.floor((computer.uptime() * 10) % 100000)
   return (#modems + #tunnels) > 0
 end

@@ -49,7 +49,7 @@ local function saveFleet()
   local diskTbl = { units = {} }
   for addr, u in pairs(fleetStore.units) do
     diskTbl.units[addr] = {
-      addr = addr, name = u.name, unit = u.unit or "DIGGER",
+      addr = addr, modemAddr = u.modemAddr, name = u.name, unit = u.unit or "DIGGER",
       secret = u.secret, viaTunnel = u.viaTunnel == true,
     }
   end
@@ -64,6 +64,7 @@ local function loadFleet()
       if type(u) == "table" and u.secret then
         fleetStore.units[addr] = {
           addr = addr,
+          modemAddr = u.modemAddr,
           name = u.name or ("UNIT-" .. tostring(addr):sub(1, 4):upper()),
           unit = u.unit or "DIGGER",
           secret = u.secret,
@@ -85,12 +86,12 @@ end
 
 local function sendCmd(unit, cmdBody)
   if not unit or not unit.secret then return false end
-  return net.sendPacket(unit.addr, unit.viaTunnel, "CMD", cmdBody, unit.secret, SESSION_ID)
+  return net.sendPacket(unit.modemAddr or unit.addr, unit.viaTunnel, "CMD", cmdBody, unit.secret, SESSION_ID)
 end
 
 local function pingUnit(unit)
   if not unit or not unit.secret then return false end
-  return net.sendPacket(unit.addr, unit.viaTunnel, "PING", {}, unit.secret, SESSION_ID)
+  return net.sendPacket(unit.modemAddr or unit.addr, unit.viaTunnel, "PING", {}, unit.secret, SESSION_ID)
 end
 
 local function pingAllUnits()
@@ -104,8 +105,21 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
   if pkt.type == "PAIR_REQ" then
     local b = pkt.body or {}
     if not b.pin or not b.nonce then return nil end
+    -- If we already accepted this exact pairing session (in-flight duplicate beacon), re-send PAIR_ACCEPT silently!
+    local existing = fleetStore.units[pkt.src]
+    if existing and existing.lastNonce == tostring(b.nonce) then
+      existing.modemAddr = pkt.senderAddr
+      existing.viaTunnel = pkt.viaTunnel == true
+      local auth = net.sign(tostring(b.pin) .. ":" .. tostring(b.nonce), existing.secret)
+      net.sendPacket(pkt.senderAddr, pkt.viaTunnel, "PAIR_ACCEPT", {
+        target = pkt.src, nonce = b.nonce, secret = existing.secret, auth = auth,
+        baseName = cfg.baseName or "COMPLEX", assignedName = existing.name,
+      })
+      return nil
+    end
     for i = 1, #pendingPairs do
       if pendingPairs[i].addr == pkt.src then
+        pendingPairs[i].modemAddr = pkt.senderAddr
         pendingPairs[i].pin = tostring(b.pin)
         pendingPairs[i].nonce = tostring(b.nonce)
         pendingPairs[i].name = tostring(b.name or "UNIT")
@@ -116,6 +130,7 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
     end
     table.insert(pendingPairs, {
       addr = pkt.src,
+      modemAddr = pkt.senderAddr,
       viaTunnel = pkt.viaTunnel,
       name = tostring(b.name or ("UNIT-" .. tostring(pkt.src):sub(1, 4):upper())),
       unit = tostring(b.unit or "DIGGER"),
@@ -138,6 +153,7 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
 
   unit.lastSeen = computer.uptime()
   unit.viaTunnel = pkt.viaTunnel
+  if not pkt.viaTunnel and pkt.senderAddr then unit.modemAddr = pkt.senderAddr end
 
   if pkt.type == "TELEM" then
     unit.telem = pkt.body or {}
@@ -173,13 +189,13 @@ local function checkIncomingPairModal()
     local secret = net.randomHex(16)
     local auth = net.sign(req.pin .. ":" .. req.nonce, secret)
     fleetStore.units[req.addr] = {
-      addr = req.addr, name = req.name, unit = req.unit,
-      secret = secret, viaTunnel = req.viaTunnel == true,
+      addr = req.addr, modemAddr = req.modemAddr, name = req.name, unit = req.unit,
+      secret = secret, viaTunnel = req.viaTunnel == true, lastNonce = req.nonce,
       lastSeen = computer.uptime(),
       telem = { name = req.name, unit = req.unit, st = "LINKING", bat = req.bat },
     }
     saveFleet()
-    net.sendPacket(req.addr, req.viaTunnel, "PAIR_ACCEPT", {
+    net.sendPacket(req.modemAddr, req.viaTunnel, "PAIR_ACCEPT", {
       target = req.addr, nonce = req.nonce, secret = secret, auth = auth,
       baseName = cfg.baseName or "COMPLEX", assignedName = req.name,
     })
@@ -256,7 +272,7 @@ local function runComplex()
     elseif (k == "x" or k == "delete") and #list > 0 then
       local u = list[selUnit]
       if ui.modal("DISCONNECT", { "Remove " .. (u.name or "unit") .. "?" }, { "REMOVE", "CANCEL" }) == 1 then
-        net.sendPacket(u.addr, u.viaTunnel, "UNPAIR", {}, u.secret, SESSION_ID)
+        net.sendPacket(u.modemAddr or u.addr, u.viaTunnel, "UNPAIR", {}, u.secret, SESSION_ID)
         fleetStore.units[u.addr] = nil
         saveFleet()
       end

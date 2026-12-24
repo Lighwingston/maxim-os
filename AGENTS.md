@@ -104,4 +104,4 @@
 
 ## Latest change
 
-Shipped `BUILD 0.3.2`: removed `require("bit32")` from `src/lib/net.lua` so Wireless/Linked Card pairing works on both Lua 5.2 and Lua 5.3 OpenComputers CPUs (previously `pcall(require, "remote")` failed silently on Lua 5.3 CPUs and falsely showed `NO RADIO`), and added explicit error reporting in `digger/main.lua` if `remote.lua` ever fails to load.
+Shipped `BUILD 0.3.3`: fixed wireless pairing approval loop (`modem.send` now routes to the peer's wireless **modem UUID** `senderAddr` instead of `computer.address()`, unified `net.sign` across Data-Card and non-Data-Card machines so MACs always match, and silently re-sends `PAIR_ACCEPT` on duplicate in-flight beacons).

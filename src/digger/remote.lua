@@ -74,7 +74,7 @@ function M.sendTelemetry(job, curPlan, curPassInfo, logs, stateLabel, force)
     table.insert(logTail, logs[i])
   end
 
-  net.sendPacket(pairCfg.baseAddr, pairCfg.viaTunnel, "TELEM", {
+  net.sendPacket(pairCfg.baseModem or pairCfg.baseAddr, pairCfg.viaTunnel, "TELEM", {
     name = getRobotName(),
     unit = "DIGGER",
     st = stateLabel or "IDLE",
@@ -114,6 +114,7 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
   if not pkt.verify(pairCfg.secret, pkt.type == "CMD") then return nil end
 
   pairCfg.viaTunnel = pkt.viaTunnel
+  if not pkt.viaTunnel and pkt.senderAddr then pairCfg.baseModem = pkt.senderAddr end
   if pkt.type == "PING" then
     if getSnapshotFn then getSnapshotFn(true) end
     return nil
@@ -132,7 +133,7 @@ local function onModemMessage(ev, localAddr, senderAddr, port, dist, payload)
       return nil
     end
     table.insert(remoteCmdQueue, pkt.body or {})
-    net.sendPacket(pairCfg.baseAddr, pairCfg.viaTunnel, "ACK", { cmd = cmd, ok = true }, pairCfg.secret, SESSION_ID)
+    net.sendPacket(pairCfg.baseModem or pairCfg.baseAddr, pairCfg.viaTunnel, "ACK", { cmd = cmd, ok = true }, pairCfg.secret, SESSION_ID)
     return "remote_cmd"
   end
   return nil
@@ -148,7 +149,7 @@ end
 
 function M.unpair()
   if M.isPaired() then
-    net.sendPacket(pairCfg.baseAddr, pairCfg.viaTunnel, "UNPAIR", {}, pairCfg.secret, SESSION_ID)
+    net.sendPacket(pairCfg.baseModem or pairCfg.baseAddr, pairCfg.viaTunnel, "UNPAIR", {}, pairCfg.secret, SESSION_ID)
   end
   pairCfg = {}
   net.saveStore(pairCfg)
@@ -179,6 +180,7 @@ function M.runPairing()
     if b.auth ~= net.sign(pin .. ":" .. nonce, tostring(b.secret or "")) then return nil end
     accepted = {
       baseAddr = pkt.src,
+      baseModem = pkt.senderAddr,
       baseName = b.baseName or "COMPLEX",
       secret = b.secret,
       robotName = b.assignedName or rName,
@@ -213,7 +215,7 @@ function M.runPairing()
   if accepted then
     pairCfg = accepted
     net.saveStore(pairCfg)
-    net.sendPacket(pairCfg.baseAddr, pairCfg.viaTunnel, "PAIR_DONE", { name = pairCfg.robotName }, pairCfg.secret, SESSION_ID)
+    net.sendPacket(pairCfg.baseModem or pairCfg.baseAddr, pairCfg.viaTunnel, "PAIR_DONE", { name = pairCfg.robotName }, pairCfg.secret, SESSION_ID)
     if onLog then onLog("Paired -> " .. pairCfg.baseName) end
     if getSnapshotFn then getSnapshotFn(true) end
     sound.complete()
