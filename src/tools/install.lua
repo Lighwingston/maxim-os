@@ -50,7 +50,10 @@ local FILES = {
 }
 
 local function download(url)
-  local handle = internet.request(url)
+  -- Cache-buster query param so GitHub CDN never serves stale raw files
+  local sep = url:find("?", 1, true) and "&" or "?"
+  local fullUrl = url .. sep .. "cb=" .. tostring(os.time())
+  local handle = internet.request(fullUrl)
   local chunks = {}
   for chunk in handle do
     table.insert(chunks, chunk)
@@ -106,7 +109,28 @@ local shrcPath = targetRoot .. "/home/.shrc"
 writeFile(shrcPath, "/home/maxim/boot.lua\n")
 print("[OK  ] Configured auto-boot: /home/.shrc")
 
+-- If installing onto a floppy/external mount, create a 1-command robot deploy script
+if targetRoot ~= "" then
+  local deployScript = table.concat({
+    '-- MAXIM-ELECTRONICS // Floppy-to-Robot Installer',
+    'local shell = require("shell")',
+    'local fs = require("filesystem")',
+    'local srcRoot = fs.path(debug.getinfo(1, "S").source:sub(2))',
+    'if srcRoot:sub(-1) == "/" then srcRoot = srcRoot:sub(1, -2) end',
+    'print("Installing MAXIM-ELECTRONICS from " .. srcRoot .. " -> /home ...")',
+    'shell.execute("cp -r " .. srcRoot .. "/home/* /home/")',
+    'local f = io.open("/home/.shrc", "w")',
+    'if f then f:write("/home/maxim/boot.lua\\n"); f:close() end',
+    'print("Done! Remove floppy and run: reboot")',
+  }, "\n") .. "\n"
+  writeFile(targetRoot .. "/deploy.lua", deployScript)
+  print("[OK  ] Created 1-step robot installer: " .. targetRoot .. "/deploy.lua")
+end
+
 print("")
 print("Installation complete!")
-print("Reboot the robot to enter MAXIM-ELECTRONICS BIOS automatically.")
-print("Press DEL/ESC during the 3s POST screen to enter OpenOS shell.")
+if targetRoot ~= "" then
+  print("Put this floppy in the Robot and run:  /mnt/<id>/deploy.lua")
+else
+  print("Reboot to enter MAXIM-ELECTRONICS BIOS automatically.")
+end
