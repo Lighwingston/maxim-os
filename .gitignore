@@ -1,0 +1,6 @@
+# MAXIM-ELECTRONICS // Git Ignore
+dist/
+secrets.lua
+.env
+*.tmp
+*.log
