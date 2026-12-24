@@ -39,6 +39,7 @@ end
 
 local FILES = {
   { src = "lib/maxim_ui.lua",  dst = "/home/maxim/lib/maxim_ui.lua" },
+  { src = "lib/sound.lua",     dst = "/home/maxim/lib/sound.lua" },
   { src = "lib/boot.lua",      dst = "/home/maxim/boot.lua" },
   { src = "digger/config.lua", dst = "/home/maxim/digger/config.lua", keepExisting = true },
   { src = "digger/state.lua",  dst = "/home/maxim/digger/state.lua" },

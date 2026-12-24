@@ -8,6 +8,7 @@ local event = require("event")
 local os = require("os")
 
 local ui = require("maxim_ui")
+local sound = require("sound")
 local cfg = require("config")
 local stateStore = require("state")
 local tools = require("tools")
@@ -105,6 +106,13 @@ local function performHomeService(task, bounds, reason)
   local savedPose = nav.getPose()
   addLog("Home: " .. reason)
   drawTelemetry(task, nil, "TO HOME")
+  if reason == "Low battery" then
+    sound.lowBattery()
+  elseif reason == "Tool low" then
+    sound.alert()
+  else
+    sound.homeTrip()
+  end
 
   nav.returnHome(bounds)
   job.trips = job.trips + 1
@@ -132,6 +140,7 @@ local function performHomeService(task, bounds, reason)
   -- Check tool health
   if not tools.ensureHealthy(cfg.minToolDurability) then
     addLog("Tool low/missing! Waiting...")
+    sound.alert()
     local choice = ui.modal("TOOL ALERT", {
       "Tool durability critical or missing.",
       "Replace tool in robot, then press OK.",
@@ -145,6 +154,7 @@ local function performHomeService(task, bounds, reason)
 
   -- Check if chest was full (still no free slots)
   if nav.freeSlots() < cfg.minFreeSlots then
+    sound.alert()
     local choice = ui.modal("CHEST FULL", {
       "Dump chest appears full!",
       "Empty chest, then press RETRY.",
@@ -280,6 +290,7 @@ local function runQueue()
   if #job.queue == 0 then return end
   job.active = true
   saveCheckpoint()
+  sound.taskStart()
 
   while job.activeIdx <= #job.queue do
     local task = job.queue[job.activeIdx]
@@ -299,6 +310,7 @@ local function runQueue()
       return
     else
       clearCheckpoint()
+      sound.alert()
       ui.modal("JOB ABORTED", {
         "Excavation aborted.",
         "Robot returned to Home.",
@@ -312,6 +324,7 @@ local function runQueue()
   nav.returnHome(lastBounds)
   nav.dumpToChest()
   clearCheckpoint()
+  sound.complete()
   ui.modal("ALL TASKS COMPLETE", {
     "Dug: " .. nav.blocksDug .. " blocks",
     "Home trips: " .. job.trips,
@@ -531,6 +544,7 @@ local function mainMenu()
         sel = actionRow
         btnSel = 1
       else
+        sound.confirm()
         if btnSel == 1 then
           -- START immediately with current draft
           job.queue = { tasks.newTask(draft) }
@@ -565,6 +579,7 @@ local function main()
     return
   end
 
+  sound.enabled = (cfg.soundEnabled ~= false)
   tools.init()
   nav.init(cfg, tools)
 

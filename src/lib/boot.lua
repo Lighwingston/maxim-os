@@ -9,6 +9,7 @@ local computer = require("computer")
 local component = require("component")
 local filesystem = require("filesystem")
 local ui = require("maxim_ui")
+local sound = require("sound")
 
 local TARGET_APP = "/home/maxim/digger/main.lua"
 local TARGET_NAME = "DIGGER-OS v1.0"
@@ -31,6 +32,7 @@ local function runPost()
   local hasState = filesystem.exists(STATE_PATH)
 
   local deadline = computer.uptime() + BOOT_DELAY_SEC
+  sound.bootPost()
 
   while true do
     local rem = math.max(0, math.ceil(deadline - computer.uptime()))
@@ -57,6 +59,7 @@ local function runPost()
 
     local k = ui.waitKey(0.2)
     if k == "delete" or k == "back" or k == "q" then
+      sound.bootShell()
       ui.cleanup()
       print("MAXIM-ELECTRONICS BIOS: Dropped to OpenOS shell.")
       print("Run 'digger' anytime to launch " .. TARGET_NAME .. ".")

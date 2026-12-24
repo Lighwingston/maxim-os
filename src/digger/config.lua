@@ -20,6 +20,9 @@ return {
   -- Set to true if you install a Hover Upgrade (Tier 1 or 2)
   hasHoverUpgrade = false,
 
+  -- Built-in PC speaker beeps (boot, start, low battery, alerts, complete)
+  soundEnabled = true,
+
   -- Auto-resume countdown (seconds) after chunk unload / server restart
   autoResumeSec = 5,
 
