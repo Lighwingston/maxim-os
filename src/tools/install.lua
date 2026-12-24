@@ -92,7 +92,7 @@ local function writeFile(fullPath, content)
   return filesystem.exists(fullPath)
 end
 
-print("MAXIM-ELECTRONICS // INSTALLER v1.2")
+print("MAXIM-ELECTRONICS // INSTALLER v1.3")
 print("TARGET: " .. (targetRoot == "" and "/ (local)" or targetRoot))
 
 for i = 1, #FILES do
@@ -125,18 +125,23 @@ if targetRoot == "" then
   print("[OK  ] Installed locally. Reboot to start.")
 else
   -- Floppy install: generate self-contained robot deploy script
+  -- Explicitly skips the root HDD proxy so deploy can NEVER overwrite files with themselves!
   local deployLines = {
-    '-- MAXIM-ELECTRONICS // Robot Deploy Utility',
+    '-- MAXIM-ELECTRONICS // Robot Deploy Utility v1.3',
     'local fs = require("filesystem")',
+    'local rootFs = fs.get("/")',
+    'local rootAddr = rootFs and rootFs.address or nil',
     'local srcRoot = nil',
     'for proxy, path in fs.mounts() do',
-    '  if path and path:sub(1, 5) == "/mnt/" and fs.exists(path .. "/maxim/boot.lua") then',
-    '    srcRoot = path',
-    '    break',
+    '  if path and path:sub(1, 5) == "/mnt/" and (not rootAddr or proxy.address ~= rootAddr) then',
+    '    if fs.exists(path .. "/maxim/boot.lua") and fs.size(path .. "/maxim/boot.lua") > 0 then',
+    '      srcRoot = path',
+    '      break',
+    '    end',
     '  end',
     'end',
     'if not srcRoot then',
-    '  io.stderr:write("ERROR: MAXIM-OS media not found in /mnt/.\\n")',
+    '  io.stderr:write("ERROR: MAXIM-OS floppy not found in /mnt/.\\n")',
     '  return',
     'end',
     'local files = {',

@@ -47,8 +47,10 @@ end
 -- Scan mounted removable media (/mnt/*) for a newer MAXIM-ELECTRONICS build
 function M.checkMedia()
   local cur = M.localVersion()
-  for _, path in filesystem.mounts() do
-    if path and path:sub(1, 5) == "/mnt/" then
+  local rootFs = filesystem.get("/")
+  local rootAddr = rootFs and rootFs.address or nil
+  for proxy, path in filesystem.mounts() do
+    if path and path:sub(1, 5) == "/mnt/" and (not rootAddr or proxy.address ~= rootAddr) then
       local ver = loadVersionFile(path .. "/maxim/version.lua")
       if ver and ver.build > cur.build then
         return {
