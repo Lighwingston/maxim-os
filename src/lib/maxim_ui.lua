@@ -32,6 +32,17 @@ local THEME_COLOR = {
 }
 
 M.BRAND_YELLOW = 0xF5B800 -- one corporate yellow for screens and robot lights
+M.ALERT_RED = 0xFF0000    -- robot light: low charge or an error
+
+-- Robot light: yellow = normal, red = alert. Costs 0.1 s, so only real changes are sent.
+local lightNow = nil
+function M.light(alert)
+  if lightNow == (alert and true or false) or not component.isAvailable("robot") then return end
+  lightNow = alert and true or false
+  pcall(component.robot.setLightColor, alert and M.ALERT_RED or M.BRAND_YELLOW)
+end
+
+M.keySound = nil -- function(): soft blip when moving through a menu
 
 local theme = THEME_MONO
 
@@ -50,7 +61,8 @@ function M.setColor(bg, fg)
 end
 
 function M.init(opts)
-  if component.isAvailable("robot") then pcall(component.robot.setLightColor, M.BRAND_YELLOW) end
+  lightNow = nil
+  M.light(false)
   if not component.isAvailable("gpu") then
     return false, "No GPU available"
   end
@@ -265,6 +277,9 @@ local function inputFilter(ev, _, arg1)
   return false
 end
 
+local MENU_KEYS = {}
+for _, n in ipairs({ "up", "down", "left", "right", "w", "a", "s", "d" }) do MENU_KEYS[keyboard.keys[n]] = true end
+
 function M.waitKey(timeout, textMode)
   local deadline = (timeout ~= nil) and (computer.uptime() + timeout) or nil
   while true do
@@ -292,6 +307,7 @@ function M.waitKey(timeout, textMode)
       if code == keyboard.keys.delete then return "delete" end
       if code == keyboard.keys.tab then return "tab" end
       if not textMode then
+        if M.keySound and MENU_KEYS[code] then M.keySound() end
         if code == keyboard.keys.up or code == keyboard.keys.w then return "up" end
         if code == keyboard.keys.down or code == keyboard.keys.s then return "down" end
         if code == keyboard.keys.left or code == keyboard.keys.a then return "left" end
@@ -311,12 +327,31 @@ function M.waitKey(timeout, textMode)
   end
 end
 
+-- Break long lines at spaces so nothing is cut off
+local function wrap(lines, width)
+  local out = {}
+  for i = 1, #lines do
+    local line, long = "", #tostring(lines[i]) > width
+    if not long then line = tostring(lines[i]) end
+    for word in (long and tostring(lines[i]) or ""):gmatch("%S+") do
+      if #line > 0 and #line + 1 + #word > width then out[#out + 1] = line; line = word
+      else line = (#line > 0) and (line .. " " .. word) or word end
+    end
+    out[#out + 1] = line
+  end
+  return out
+end
+
+-- `opts.every` = function called about every 3 s while the dialog waits (repeating alarm).
 -- Modal dialog with optional countdown and danger style (`opts.danger = true` renders red border + `[!]` icon)
 function M.modal(title, lines, buttons, countdownSec, opts)
   buttons = buttons or { "OK" }
   opts = opts or {}
   local isDanger = opts.danger == true
   local boxW = math.min(screenW - 4, 48)
+  lines = wrap(lines, boxW - (isDanger and 8 or 4))
+  if countdownSec and #lines > 0 and #lines[#lines] > boxW - 10 then lines[#lines + 1] = "" end -- room for "(10s)"
+  local nextCall = computer.uptime() + 3
   local boxH = math.min(screenH - 2, #lines + 6)
   local bx = math.floor((screenW - boxW) / 2) + 1
   local by = math.floor((screenH - boxH) / 2) + 1
@@ -358,7 +393,8 @@ function M.modal(title, lines, buttons, countdownSec, opts)
       curX = curX + #lbl + 2
     end
 
-    local key, tx, ty = M.waitKey(deadline and 0.25 or nil)
+    local key, tx, ty = M.waitKey(deadline and 0.25 or opts.every and 1 or nil)
+    if opts.every and computer.uptime() >= nextCall then opts.every(); nextCall = computer.uptime() + 3 end
     if key == "touch" and ty == btnY then
       for i = 1, #btnRanges do
         if tx >= btnRanges[i].x1 and tx <= btnRanges[i].x2 then return i end

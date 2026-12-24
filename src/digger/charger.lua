@@ -1,8 +1,9 @@
--- MAXIM-ELECTRONICS // Remote Charger v1.0
--- One saved charger place in world coordinates. On low battery the digger goes home, dumps, flies to the charger with
+-- MAXIM-ELECTRONICS // Remote Charger v1.1
+-- One saved charger place. On low battery the digger goes home, dumps, flies to the charger with
 -- the shared autopilot (never breaks a block), charges, and flies back. The energy for that trip is always kept in reserve.
 
 local computer = require("computer")
+local os = require("os")
 local autopilot = require("autopilot")
 
 local M = {}
@@ -20,7 +21,15 @@ end
 
 function M.place() return autopilot.place(PLACE) end
 
--- job.world = world position and facing of the dock (0,0,0); local axes are turned by job.world.dir
+-- Coordinates of the charger { x, y, z } in the frame of this job
+local function target(job)
+  local p, w = M.place(), job.world
+  if not p or not w then return nil end
+  w.frame = w.frame or (p.map and "map" or "typed") -- jobs saved by BUILD 0.5.0
+  return p[w.frame]
+end
+
+-- job.world = position, facing and frame of the dock (0,0,0); local axes are turned by job.world.dir
 local function toWorld(w, x, y, z)
   local d = w.dir
   if d == 1 then x, z = -z, x elseif d == 2 then x, z = -x, -z elseif d == 3 then x, z = z, -x end
@@ -33,14 +42,15 @@ local function toLocal(w, x, y, z)
   return x, y, z
 end
 
-function M.ready(job) return job.world ~= nil and M.place() ~= nil end
+function M.ready(job) return target(job) ~= nil end
 
 -- Energy that must be left when the robot stands at the dock: enough to fly to the charger AND back again,
 -- in case somebody walled it off. job.chargeCost = what the last trip really took.
 function M.reserve(job)
   if not M.ready(job) then return 0 end
   if job.chargeCost then return math.ceil(job.chargeCost * 2.1 + 1000) end
-  return math.ceil(autopilot.estimate(job.world, M.place()) * 2.5 + 500)
+  local t = target(job)
+  return math.ceil(autopilot.estimate(job.world, { x = t[1], y = t[2], z = t[3] }) * 2.5 + 500)
 end
 
 -------------------------------------------------------------------------------
@@ -67,21 +77,45 @@ local function askCoords(title, lines, withDir)
   end
 end
 
--- Robot stands at the dock of a new job: find out where that is. interactive = somebody is at the keyboard.
-function M.prepare(job, interactive)
+-- World direction of the robot: from the Navigation Upgrade, else from the geolyzer compass (moves one block)
+local function worldDir()
+  local d = autopilot.facing()
+  if d then return d end
+  if nav.hasGeolyzer() and (nav.isCompassCalibrated() or nav.calibrateCompassByMove()) then return (nav.dir + nav.compassYaw()) % 4 end
+  return nil
+end
+
+-- Find out where the robot (standing at 0,0,0) is. interactive = somebody is at the keyboard and may type it in.
+-- Returns true, or false and the reason.
+local function locateDock(job, interactive)
   job.world, job.chargeCost, job.trip = nil, nil, nil
   local p = M.place()
-  if not p then return end
-  if p.typed then
-    local d = interactive and askCoords("DOCK POSITION", {
-      "The charger was saved with F3 coordinates.", "Look at the robot: 'Looking at' = X Y Z,",
-      "plus the side it faces: N, E, S or W.", "Esc = work without the charger." }, true)
-    if not d then hooks.log("Charger off: dock unknown"); return end
-    job.world = d
-  else
-    local at, why = autopilot.locate()
-    if not at then hooks.log("Charger off: " .. why); return end
-    job.world = at
+  if not p then return false, "No charger is saved" end
+  local at, why = autopilot.locate(PLACE)
+  if at then job.world = at; return true end
+  if not p.typed then return false, why end
+  if not interactive then return false, "The position must be typed at the robot" end
+  local dir = worldDir()
+  local d = askCoords("WHERE IS THE ROBOT NOW?", {
+    "The charger was typed in, so the robot has to", "know its own block too: F3, 'Looking at'.",
+    dir and "It knows its direction by itself." or "Add the side its face points to: N, E, S, W.", "Esc = cancel" }, not dir)
+  if not d then return false, "No position was given" end
+  d.dir, d.frame = d.dir or dir, "typed"
+  job.world = d
+  return true
+end
+
+-- Robot stands at the dock of a new job
+function M.prepare(job, interactive)
+  if not M.place() then job.world, job.chargeCost, job.trip = nil, nil, nil; return end
+  local ok, why = locateDock(job, interactive)
+  if not ok then
+    hooks.log("Charger off: " .. why)
+    if interactive then
+      sound.alert()
+      ui.modal("WORKING WITHOUT CHARGER", { why .. "." }, { "OK" }, 15)
+    end
+    return
   end
   local need = M.reserve(job)
   local pct = math.ceil(need / math.max(1, computer.maxEnergy()) * 100)
@@ -96,18 +130,19 @@ end
 -- After a reboot: the Navigation Upgrade knows better than any file where the robot is.
 -- atDock = the robot was left at the dock, so the dock is wherever it stands now.
 function M.verifyPose(job, atDock)
-  local p = M.place()
-  if not p or p.typed then return end
-  local at = autopilot.locate()
+  if not M.place() then return end
+  local at = autopilot.locate(PLACE)
   if not at then return end
   local w = job.world
+  if w and not w.frame then target(job) end
   if atDock or not w then -- job started without a charger: work out the dock from the saved position
-    w = { dir = (at.dir - nav.dir) % 4, x = 0, y = 0, z = 0 }
+    w = { dir = (at.dir - nav.dir) % 4, x = 0, y = 0, z = 0, frame = at.frame }
     local x, y, z = toWorld(w, nav.pos.x, nav.pos.y, nav.pos.z)
     w.x, w.y, w.z = at.x - x, at.y - y, at.z - z
     job.world = w
     return
   end
+  if w.frame ~= at.frame then return end
   local x, y, z = toLocal(w, at.x, at.y, at.z)
   local dir = (at.dir - w.dir) % 4
   if x ~= nav.pos.x or y ~= nav.pos.y or z ~= nav.pos.z or dir ~= nav.dir then
@@ -127,6 +162,7 @@ local function drive(job, state, outbound)
     return e < back + 600
   end
   return {
+    frame = job.world.frame,
     where = function()
       local x, y, z = toWorld(job.world, nav.pos.x, nav.pos.y, nav.pos.z)
       return x, y, z, (nav.dir + job.world.dir) % 4
@@ -140,7 +176,7 @@ local function drive(job, state, outbound)
     onStep = function(stepsLeft)
       n = n + 1
       if n % 4 ~= 0 then return nil end
-      hooks.draw(state)
+      if job.test then M.drawTest(job, state, stepsLeft) else hooks.draw(state) end
       local k, rc = ui.waitKey(0), hooks.popCmd()
       if not outbound then return nil end
       if k == "h" or (rc and rc.cmd == "ABORT") then return "abort" end
@@ -169,27 +205,41 @@ local function chargeUp()
     if k == "p" or (rc and rc.cmd == "PAUSE") then return "pause" end
     if computer.energy() > best then best, since, warned = computer.energy(), computer.uptime(), false
     elseif computer.uptime() - since > 15 then -- no power or no redstone signal: keep waiting, but say so
-      if not warned then hooks.log("Charger gives no power") end
+      if not warned then hooks.log("Charger gives no power"); hooks.draw("NO POWER") end
       warned, since = true, computer.uptime() + 45
       sound.alert()
     end
   end
+  sound.charged()
   return "ok"
+end
+
+-- Fly to the charger. Returns true, stats | false, reason
+local function flyOut(job)
+  local t, fromDock = target(job), nav.atHome()
+  job.trip = "out"; job.atHome = false; hooks.save()
+  hooks.log("To charger")
+  local ok, a = autopilot.go(drive(job, "TO CHARGER", true), t[1], t[2], t[3], true)
+  if not ok then return false, a end
+  if fromDock and a.energy > 0 then job.chargeCost = a.energy end
+  if a.beside then -- the saved spot is a block (the charger itself?): from now on the free cell next to it is the place
+    local x, y, z = toWorld(job.world, nav.pos.x, nav.pos.y, nav.pos.z)
+    local dx, dy, dz, new = x - t[1], y - t[2], z - t[3], {}
+    for f, c in pairs(M.place()) do new[f] = { c[1] + dx, c[2] + dy, c[3] + dz } end
+    autopilot.savePlace(PLACE, new)
+  end
+  hooks.log("At charger, " .. a.steps .. " steps"); sound.arrived()
+  return true, a
 end
 
 -- Fly out, charge, fly back. Starts anywhere (also in the middle of an interrupted trip).
 -- Returns "ok" | "abort" | "pause" (all at the dock) | "noroute" (at the dock, not charged) | "stuck"
 function M.trip(job)
   local res, charged = "ok", false
-  local p = M.place()
-  if p and job.trip ~= "back" then
-    job.trip = "out"; job.atHome = false; hooks.save()
-    hooks.log("To charger"); hooks.draw("TO CHARGER")
-    local fromDock = nav.atHome()
-    local ok, a, b = autopilot.go(drive(job, "TO CHARGER", true), p.x, p.y, p.z)
+  if target(job) and job.trip ~= "back" then
+    hooks.draw("TO CHARGER")
+    local ok, a = flyOut(job)
     if ok then
-      if fromDock and a.energy > 0 then job.chargeCost = a.energy end
-      hooks.log("At charger, " .. a.steps .. " steps")
       res, charged = chargeUp(), true
     else
       hooks.log("Charger: " .. a)
@@ -202,23 +252,82 @@ function M.trip(job)
 end
 
 -------------------------------------------------------------------------------
+-- Test flight: from where the robot stands to the charger, check the power, then back or stay
+function M.drawTest(job, state, stepsLeft)
+  local w, h = ui.size()
+  local t = target(job)
+  local x, y, z = toWorld(job.world, nav.pos.x, nav.pos.y, nav.pos.z)
+  ui.header("TEST FLIGHT", string.format("BAT:%3d%%", ui.batteryPct()))
+  ui.box(1, 2, w, h - 3, state)
+  ui.text(3, 4, string.format("Robot  : %d %d %d", x, y, z), false, w - 4)
+  ui.text(3, 5, string.format("Charger: %d %d %d", t[1], t[2], t[3]), false, w - 4)
+  ui.text(3, 6, string.format("To go  : %d blocks", stepsLeft or 0), false, w - 4)
+  ui.footer("Never breaks blocks", "[H]Stop")
+end
+
+-- "Here" becomes 0,0,0 looking to +X; the compass is turned along
+local function resetPose()
+  local yaw, dir = nav.compassYaw(), nav.dir
+  nav.setPose(0, 0, 0, 0)
+  if yaw then nav.setCompassYaw((yaw + dir) % 4) end
+end
+
+local function testFlight()
+  local job = { test = true }
+  resetPose()
+  local ok, why = locateDock(job, true)
+  if not ok then
+    sound.alert(); ui.modal("NO TEST FLIGHT", { why .. "." }, { "OK" })
+    return
+  end
+  M.drawTest(job, "TO CHARGER", 0)
+  local lines
+  ok, why = flyOut(job)
+  if ok then
+    local e0 = computer.energy()
+    M.drawTest(job, "CHECKING POWER", 0)
+    os.sleep(2)
+    local power = computer.energy() > e0
+    if not power then sound.alert(); ui.light(true) end
+    lines = { "Arrived in " .. why.steps .. " steps.", power and "The charger works." or "It gives NO power. It needs a redstone signal and must touch the robot." }
+  else
+    sound.alert(); ui.light(true)
+    lines = { why == "abort" and "Stopped." or ("Charger not reached: " .. why .. ".") }
+  end
+  if ui.modal("TEST FLIGHT", lines, { "FLY BACK", "STAY HERE" }) == 1 then
+    ok, why = flyHome(job, false)
+    if not ok then sound.alert(); ui.modal("NO WAY BACK", { "Reason: " .. tostring(why) .. "." }, { "OK" }) end
+  end
+  resetPose()
+  ui.light(false)
+end
+
+-------------------------------------------------------------------------------
 -- Settings screen
 function M.screen()
   local sel = 1
-  local actions = { "SAVE THIS SPOT AS CHARGER", "TYPE COORDINATES (F3)", "TEST: FLY THERE AND BACK", "FORGET CHARGER", "BACK" }
+  local actions = { "SAVE THIS SPOT AS CHARGER", "TYPE COORDINATES (F3)", "TEST FLIGHT FROM HERE", "FORGET CHARGER", "BACK" }
+  local seen, why, p, how, cost
+  local function look() -- takes 0.5 s, so only when something changed
+    seen, why = autopilot.frames()
+    p = M.place()
+    local at = p and autopilot.locate(PLACE)
+    how = seen and (seen.map and "KNOWN (MAP)" or "KNOWN (WAYPOINT)") or "UNKNOWN"
+    cost = "-"
+    if at then
+      local c = p[at.frame]
+      local d = math.abs(c[1] - at.x) + math.abs(c[2] - at.y) + math.abs(c[3] - at.z)
+      cost = d .. " blocks, ~" .. math.ceil(autopilot.estimate(at, { x = c[1], y = c[2], z = c[3] }) / math.max(1, computer.maxEnergy()) * 100) .. "% battery"
+    elseif p and p.typed then cost = "asks where the robot is" end
+  end
+  look()
   while true do
     local w, h = ui.size()
-    local at, why = autopilot.locate()
-    local p = M.place()
     ui.header("CHARGER", string.format("BAT:%3d%%", ui.batteryPct()))
     ui.box(1, 2, w, h - 3, "AUTOPILOT")
-    ui.text(3, 3, "Robot  : " .. (at and string.format("%d %d %d %s", at.x, at.y, at.z, DIR_NAMES[at.dir]) or why), false, w - 4)
-    ui.text(3, 4, "Charger: " .. (p and string.format("%d %d %d%s", p.x, p.y, p.z, p.typed and " (F3)" or "") or "NOT SET"), false, w - 4)
-    local cost = "-"
-    if p and at and not p.typed then
-      cost = "~" .. math.ceil(autopilot.estimate(at, p) / math.max(1, computer.maxEnergy()) * 100) .. "% battery from here"
-    end
-    ui.text(3, 5, "Trip   : " .. cost, false, w - 4)
+    ui.text(3, 3, "Position: " .. how, false, w - 4)
+    ui.text(3, 4, "Charger : " .. (p and (p.typed and string.format("%d %d %d (F3)", p.typed[1], p.typed[2], p.typed[3]) or "SAVED") or "NOT SET"), false, w - 4)
+    ui.text(3, 5, "Trip    : " .. cost, false, w - 4)
     ui.hline(1, 6, w, "ACTIONS")
     for i = 1, #actions do ui.menuRow(3, 6 + i, w - 4, actions[i], "", sel == i, w - 8) end
     ui.footer("Never breaks blocks", "[Up/Dn]Nav [Ent]Run [Q]Back")
@@ -230,29 +339,22 @@ function M.screen()
     elseif k == "enter" or k == "space" then
       sound.confirm()
       if sel == 1 then
-        if at then
-          autopilot.savePlace(PLACE, at.x, at.y, at.z, false)
-          ui.modal("CHARGER SAVED", { string.format("X:%d Y:%d Z:%d", at.x, at.y, at.z), "Now place the robot at its work spot." }, { "OK" }, 10)
+        look()
+        if seen then
+          autopilot.savePlace(PLACE, seen)
+          ui.modal("CHARGER SAVED", { seen.map and "Position taken from the upgrade's map." or "Position taken from a Waypoint block.", "Now place the robot at its work spot." }, { "OK" }, 10)
         else
           sound.alert()
-          ui.modal("POSITION UNKNOWN", { why .. ".", "Install one, or type the coordinates." }, { "OK" })
+          ui.modal("POSITION UNKNOWN", { why .. ".", "Place a Waypoint block near the charger (up to 400 blocks from the work spot), or type the coordinates." }, { "OK" })
         end
       elseif sel == 2 then
-        local c = askCoords("CHARGER POSITION", { "Block where the robot stands while charging", "(next to the charger):  X Y Z" }, false)
-        if c then autopilot.savePlace(PLACE, c.x, c.y, c.z, true) end
+        local c = askCoords("CHARGER POSITION", { "The block where the robot stands while charging", "(or the charger itself):  X Y Z" }, false)
+        if c then autopilot.savePlace(PLACE, { typed = { c.x, c.y, c.z } }) end
       elseif sel == 3 then
-        if not p then sound.alert()
-        else
-          local job = {}
-          nav.setPose(0, 0, 0, 0)
-          M.prepare(job, true)
-          if job.world then
-            local res = M.trip(job)
-            ui.modal("TEST RESULT", { res == "ok" and "Route works, robot is back." or ("Result: " .. res) }, { "OK" })
-          end
-        end
+        if p then testFlight() else sound.alert(); ui.modal("NO CHARGER", { "Save or type the charger's place first." }, { "OK" }) end
       elseif sel == 4 then autopilot.forgetPlace(PLACE)
       else return end
+      look()
     end
   end
 end

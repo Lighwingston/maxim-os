@@ -1,10 +1,13 @@
--- MAXIM-ELECTRONICS // Autopilot v1.0 (shared by every robot)
+-- MAXIM-ELECTRONICS // Autopilot v1.1 (shared by every robot)
 -- Flies a robot to a world position by the shortest route it knows, WITHOUT ever breaking a block (it never swings).
 --   * Unknown space counts as free: A* plans straight, obstacles are learned on the way (geolyzer look-ahead if
 --     installed, otherwise by touch) and the route is planned again. Learned obstacles are kept for the next trip.
 --   * Knows the flight limit: without a Hover Upgrade a robot >8 blocks above ground can only sink or touch a wall.
--- World coordinates come from a Navigation Upgrade (relative to its map centre) or are typed in from F3.
+-- Coordinates belong to a "frame": "map" (Navigation Upgrade inside the area of its map), a Waypoint block's address
+-- (position relative to that block, needs no map, 400 blocks range) or "typed" (from F3). All use world axes, but
+-- numbers of different frames must never be mixed.
 -- The program supplies a small `drive`:
+--   frame                       name of the frame all coordinates of this flight belong to
 --   where() -> x, y, z, dir     dir: 0 = +X (east), 1 = +Z (south), 2 = -X (west), 3 = -Z (north)
 --   face(dir); move(side) -> ok, reason     side: "front" | "up" | "down" (must not dig)
 --   extra(x, y, z) -> cost      optional: ticks of penalty for cells to keep away from
@@ -30,17 +33,36 @@ local FACING = { [5] = 0, [3] = 1, [4] = 2, [2] = 3 } -- Minecraft side number -
 -------------------------------------------------------------------------------
 -- Position and saved places
 
--- Real position of the robot: { x, y, z, dir } or nil, reason
-function M.locate()
-  if not component.isAvailable("navigation") then return nil, "no Navigation Upgrade" end
-  local nav = component.navigation
-  local ok, x, y, z = pcall(nav.getPosition)
-  if not ok or not x then return nil, "outside the upgrade's map" end
-  local okF, f = pcall(nav.getFacing)
-  return { x = math.floor(x), y = math.floor(y), z = math.floor(z), dir = okF and FACING[f] or 0 }
+-- World direction the robot looks to (works without a map), or nil
+function M.facing()
+  if not component.isAvailable("navigation") then return nil end
+  local ok, f = pcall(component.navigation.getFacing)
+  return ok and FACING[f] or nil
 end
 
-local places -- name -> { x, y, z, typed }
+-- Position in every frame the robot can see: { frame = { x, y, z } }, or nil and the reason
+function M.frames()
+  if not component.isAvailable("navigation") then return nil, "There is no Navigation Upgrade in this robot" end
+  local nav = component.navigation
+  local out, n = {}, 0
+  local ok, x, y, z = pcall(nav.getPosition)
+  if ok and x then out.map = { math.floor(x), math.floor(y), math.floor(z) }; n = 1 end
+  local why = ok and "This spot is outside the map inside the Navigation Upgrade" or "The Navigation Upgrade has no usable map"
+  local okW, list = pcall(nav.findWaypoints, 400)
+  if okW and type(list) == "table" then
+    for i = 1, #list do
+      local p = list[i].position
+      if n < 6 and p and list[i].address then
+        out[list[i].address] = { -math.floor(p[1] + 0.5), -math.floor(p[2] + 0.5), -math.floor(p[3] + 0.5) }
+        n = n + 1
+      end
+    end
+  end
+  if n == 0 then return nil, why .. ", and no Waypoint block is near" end
+  return out
+end
+
+local places -- name -> { frame = { x, y, z } }
 
 local function readAll(path)
   local f = io.open(path, "r")
@@ -53,8 +75,10 @@ end
 local function loadPlaces()
   if places then return end
   places = {}
-  for name, x, y, z, t in readAll(STORE):gmatch("P (%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%d)") do
-    places[name] = { x = tonumber(x), y = tonumber(y), z = tonumber(z), typed = t == "1" }
+  for name, x, y, z, frame in readAll(STORE):gmatch("P (%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%S+)") do
+    frame = frame == "0" and "map" or frame == "1" and "typed" or frame -- 0/1: files of BUILD 0.5.0
+    places[name] = places[name] or {}
+    places[name][frame] = { tonumber(x), tonumber(y), tonumber(z) }
   end
 end
 
@@ -63,19 +87,31 @@ local function storePlaces()
   if f then f:close() end
   f = io.open(STORE, "w")
   if not f then return false end
-  for name, p in pairs(places) do f:write(string.format("P %s %d %d %d %d\n", name, p.x, p.y, p.z, p.typed and 1 or 0)) end
+  for name, p in pairs(places) do
+    for frame, c in pairs(p) do f:write(string.format("P %s %d %d %d %s\n", name, c[1], c[2], c[3], frame)) end
+  end
   f:close()
   return true
 end
 
+-- A saved place: { frame = { x, y, z } } or nil
 function M.place(name) loadPlaces(); return places[name] end
--- typed = coordinates come from F3, not from the Navigation Upgrade (the two must never be mixed)
-function M.savePlace(name, x, y, z, typed)
-  loadPlaces()
-  places[name] = { x = x, y = y, z = z, typed = typed and true or false }
-  return storePlaces()
-end
+function M.savePlace(name, frames) loadPlaces(); places[name] = frames; return storePlaces() end
 function M.forgetPlace(name) loadPlaces(); places[name] = nil; return storePlaces() end
+
+-- Where is the robot, seen from a saved place? Returns { x, y, z, dir, frame } in a frame both know, or nil, reason
+function M.locate(name)
+  local p = M.place(name)
+  local seen, why = M.frames()
+  if not seen then return nil, why end
+  local dir = M.facing()
+  if not dir then return nil, "The Navigation Upgrade gives no direction" end
+  local frame = p and p.map and seen.map and "map" or nil
+  if not frame then for f in pairs(seen) do if p and p[f] then frame = f; break end end end
+  if not frame then return nil, "The place was saved with another map or Waypoint" end
+  local c = seen[frame]
+  return { x = c[1], y = c[2], z = c[3], dir = dir, frame = frame }
+end
 
 -- Energy to get from a to b before the way is known (detours included)
 function M.estimate(a, b)
@@ -151,10 +187,10 @@ local function plan(trip, sx, sy, sz, sdir)
       if nodes % 200 == 0 then os.sleep(0) end
       for d = 0, 5 do
         local ny = y + DY[d]
-        if (d == 5 or not noLift[k]) and ny >= 1 and ny <= 255 then
+        if (d == 5 or not noLift[k]) and (trip.relative or (ny >= 1 and ny <= 255)) then
           local nx, nz = x + DX[d], z + DZ[d]
           local nk = keyOf(nx, ny, nz)
-          if not solid[nk] then
+          if not solid[nk] or nk == goal then
             local ng = g + 10 + ((d < 4 and from < 4 and d ~= from) and ((d - from) % 4 == 2 and 20 or 10) or 0)
               + (visits[nk] or 0) + (extra and extra(nx, ny, nz) or 0)
             local old = info[nk]
@@ -221,10 +257,12 @@ local function unkey(k)
   return r - z * 65536 - 32768, y, z - 32768
 end
 
--- MAP file: line "R <from> <to> <steps>" = best route flown so far (a digit per step), then one obstacle per line
+-- MAP file: "F <frame>", then "R <from> <to> <steps>" = best route flown so far (a digit per step), then one obstacle per line
 local function loadMap(trip, from)
   local text = readAll(MAP)
-  local a, b, steps = text:match("^R (%d+) (%d+) (%d+)\n")
+  if text:match("^F (%S+)\n") ~= trip.frame then return end -- other coordinates
+  text = text:gsub("^[^\n]*\n", "")
+  local a, b, steps = text:match("^R (%-?%d+) (%-?%d+) (%d+)\n")
   a, b = tonumber(a), tonumber(b)
   if a then trip.best = { a, b, steps } end
   if a == from and b == keyOf(trip.x, trip.y, trip.z) then
@@ -244,6 +282,7 @@ end
 local function saveMap(trip)
   local f = io.open(MAP, "w")
   if not f then return end
+  f:write("F " .. trip.frame .. "\n")
   if trip.best then f:write(string.format("R %.0f %.0f %s\n", trip.best[1], trip.best[2], trip.best[3])) end
   for k in pairs(trip.solid) do
     if trip.solid[k] ~= "entity" then f:write(string.format("%d %d %d\n", unkey(k))) end
@@ -267,8 +306,10 @@ end
 
 -- Fly to world position (x, y, z). Returns true, stats | false, reason, stats   (stats = { steps, energy })
 -- Reasons: "no route" | "energy" | whatever drive.onStep returned
-function M.go(drive, x, y, z)
-  local trip = { x = x, y = y, z = z, solid = {}, count = 0, noLift = {}, visits = {}, extra = drive.extra }
+-- beside = true: if a block stands on the destination, any cell next to it will do (stats.beside is set then).
+function M.go(drive, x, y, z, beside)
+  local frame = drive.frame or "typed"
+  local trip = { frame = frame, relative = frame ~= "map" and frame ~= "typed", x = x, y = y, z = z, solid = {}, count = 0, noLift = {}, visits = {}, extra = drive.extra }
   local sx, sy, sz = drive.where()
   loadMap(trip, keyOf(sx, sy, sz))
   local flown, at = {}, { [keyOf(sx, sy, sz)] = 0 } -- steps so far without loops; cell -> number of steps to it
@@ -321,6 +362,10 @@ function M.go(drive, x, y, z)
         if reason == "not enough energy" then return finish(false, "energy") end
         trip.lost = trip.lost or trip.proven
         if reason == "impossible move" then trip.noLift[keyOf(px, py, pz)] = true -- too high: only down from here
+        elseif nx == x and ny == y and nz == z and reason ~= "entity" then -- a block stands on the destination
+          if not beside then return finish(false, "no route") end
+          stats.beside = true
+          return finish(true)
         else -- "entity": somebody stands there, no reason to avoid the place forever
           trip.solid[keyOf(nx, ny, nz)] = (reason == "entity") and "entity" or true
           trip.count = trip.count + 1
@@ -345,7 +390,6 @@ function M.go(drive, x, y, z)
       local stop = drive.onStep and drive.onStep(#path - i)
       if stop then return finish(false, stop) end
     end
-    if trip.solid[keyOf(x, y, z)] then return finish(false, "no route") end -- something stands on the destination
   end
   return finish(false, "no route")
 end

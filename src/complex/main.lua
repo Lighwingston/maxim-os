@@ -473,6 +473,7 @@ local function runComplex()
   if not ok then io.stderr:write("UI init failed: " .. tostring(err) .. "\n"); return end
 
   sound.enabled = (cfg.soundEnabled ~= false)
+  ui.keySound = sound.key
   ui.setBuildLabel(getLocalVersionLabel())
   net.init()
   loadFleet()

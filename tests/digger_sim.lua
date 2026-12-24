@@ -129,7 +129,8 @@ local function tick(n)
   S.ticks = S.ticks + n
   if S.crashed or (P.crashAt and not S.rebooted and S.ticks >= P.crashAt) then S.crashed = true; error("SIM: power cut", 0) end
   energy = energy - 0.5 * n
-  if R.x == (CH and CH[1] or 0) and R.y == (CH and CH[2] or 0) and R.z == (CH and CH[3] or 0) and not P.chargerDead then
+  local off = math.abs(R.x - (CH and CH[1] or 0)) + math.abs(R.y - (CH and CH[2] or 0)) + math.abs(R.z - (CH and CH[3] or 0))
+  if off == (P.onBlock and 1 or 0) and not P.chargerDead then
     if CH and energy < maxE * 0.9 then S.charged = true end
     energy = math.min(maxE, energy + 100 * n) end
   if energy <= 0 then error("SIM: robot ran out of energy at " .. R.x .. "," .. R.y .. "," .. R.z, 0) end
@@ -325,8 +326,15 @@ local function l2w(x, z)
   if yaw == 0 then return x, z elseif yaw == 1 then return -z, x elseif yaw == 2 then return -x, -z end
   return z, -x
 end
+local WP = { 5, 3, -9 } -- P.nav = "waypoint": outside the map, a Waypoint block stands here (local coordinates)
 local navUp = {
-  getPosition = function() call(); local x, z = l2w(R.x, R.z); return 1000.5 + x, 64.5 + R.y, -199.5 + z end,
+  findWaypoints = function()
+    tick(10)
+    if P.nav ~= "waypoint" then return {} end
+    local wx, wz = l2w(WP[1] - R.x, WP[3] - R.z)
+    return { { position = { wx, WP[2] - R.y, wz }, redstone = 0, label = "", address = "aaaa-bbbb" } }
+  end,
+  getPosition = function() call(); if P.nav == "waypoint" then return nil, "out of range" end; local x, z = l2w(R.x, R.z); return 1000.5 + x, 64.5 + R.y, -199.5 + z end,
   getFacing = function() call(); return ({ [0] = 5, [1] = 3, [2] = 4, [3] = 2 })[(R.d + yaw) % 4] end,
 }
 
@@ -338,17 +346,19 @@ if P.nav then comps.navigation = navUp end
 local component = setmetatable({ isAvailable = function(n) return comps[n] ~= nil end }, { __index = comps })
 local computer = {
   uptime = function() return S.ticks / 20 end, energy = function() return energy end, maxEnergy = function() return maxE end,
-  freeMemory = function() return 200000 end, address = function() return "sim" end, beep = function() end,
+  freeMemory = function() return 200000 end, address = function() return "sim" end, beep = function(f, d) assert(f >= 20 and f <= 2000, "beep frequency"); S.beeps = (S.beeps or 0) + 1; tick(1 + math.ceil(d * 20)) end,
 }
 local ui = { size = function() return 50, 16 end, header = function() tick(2) end, batteryPct = function() return math.floor(energy / maxE * 100) end }
 for _, n in ipairs({ "init", "text", "dimText", "box", "hline", "menuRow", "progressBar", "footer", "setBuildLabel", "setMessageHandler", "cleanup", "clear", "badge" }) do
   ui[n] = function() return true end
 end
+function ui.light(red) red = red and true or false; if S.red ~= red then S.red = red; tick(3); S.log[#S.log + 1] = red and "[RED]" or "[YELLOW]" end end
 local phase, phaseAt = "INIT", 0
 S.phases = {}
 function ui.text(_, _, str) -- telemetry line "Tool : ... St:<STATE>" tells which phase the time belongs to
   local st = tostring(str):match("St:(.+)$")
   if st and st ~= phase then
+    if S.red == false and energy < maxE * 0.17 then S.err = "LOW CHARGE WITHOUT RED LIGHT in " .. st end
     if st == "TO CHARGER" then S.trips = (S.trips or 0) + 1; tripAt = tripAt or S.ticks; S.lowest = math.min(S.lowest or maxE, energy)
     elseif phase == "TO CHARGER" then S.arrive = math.min(S.arrive or maxE, math.floor(energy)) end
     S.phases[phase] = (S.phases[phase] or 0) + S.ticks - phaseAt
@@ -399,13 +409,17 @@ end
 if CH then
   local x, z = l2w(CH[1], CH[3])
   disk["/maxim/places.txt"] = string.format("P charger %d %d %d %d\n", 1000 + x, 64 + CH[2], -200 + z, P.nav and 0 or 1)
+  if P.nav == "waypoint" then
+    x, z = l2w(CH[1] - WP[1], CH[3] - WP[3])
+    disk["/maxim/places.txt"] = string.format("P charger %d %d %d aaaa-bbbb\n", x, CH[2] - WP[2], z)
+  end
+  if P.onBlock then set(CH[1], CH[2], CH[3], "stone") end -- the saved spot is the charger block itself
   if not P.nav then P.job.world = { x = 1000, y = 64, z = -200, dir = yaw } end
 end
 if P.job then disk["/maxim/digger_state.lua"] = "return " .. ser(P.job) end
 local loaded = {
   robot = robot, component = component, computer = computer, sides = { down = 0, up = 1, back = 2, front = 3, right = 4, left = 5 }, os = env.os,
   filesystem = fsys, serialization = { serialize = ser }, ui = ui,
-  sound = setmetatable({}, { __index = function() return function() end end }),
   updater = { promptIfAvailable = function() return false end, localVersion = function() return { label = "SIM" } end },
 }
 env.package = { path = "", loaded = loaded }

@@ -86,8 +86,26 @@ local function addLog(msg)
   if #logs > 6 then table.remove(logs, 1) end
 end
 
+-- Light and alarm follow the state: yellow = normal, red = low charge or an error.
+-- Low charge also beeps like an alarm clock: every 3 s on a job, every 20 s in the menu, silent while charging.
+local RED = { STUCK = true, ["NO CHEST"] = true, ["CHEST FULL"] = true, ["TOOL LOW"] = true, ["NO POWER"] = true, ["NO ROUTE"] = true }
+local lowUntil, lastAlarm = nil, 0 -- lowUntil = battery % that ends the low charge alarm
+local function alarm()
+  if not lowUntil or curStateLabel == "CHARGING" then return end
+  local now = computer.uptime()
+  if now - lastAlarm >= (job.active and 3 or 20) then lastAlarm = now; sound.lowBattery() end
+end
+local function mood()
+  local pct = ui.batteryPct()
+  if pct <= (cfg.lowEnergyPct or 18) then lowUntil = lowUntil or pct + 15
+  elseif lowUntil and pct >= lowUntil then lowUntil = nil end
+  ui.light(lowUntil ~= nil or RED[curStateLabel])
+  alarm()
+end
+
 local function sendTelem(st, force)
   if st then curStateLabel = st end
+  mood()
   if remote then remote.sendTelemetry(job, curPlan, curPassInfo, logs, curStateLabel, force) end
 end
 
@@ -131,7 +149,10 @@ local function saveCheckpoint()
 end
 
 nav.onPose = function(x, y, z, dir)
-  if job.active then stateStore.logPose(cfg.statePath, x, y, z, dir) end
+  if job.active then
+    alarm() -- before the position is written: the robot must not wait between the two
+    stateStore.logPose(cfg.statePath, x, y, z, dir)
+  end
 end
 
 local function clearCheckpoint()
@@ -179,13 +200,19 @@ local function navCtx(task)
   return { passIdx = job.passIdx, startY = task.startY or 0, vertical = task.vertical or "down" }
 end
 
+-- Error dialog: red light, alarm until somebody answers
+local function alarmModal(title, lines, buttons, countdown)
+  sound.alert(); ui.light(true)
+  return ui.modal(title, lines, buttons, countdown, { danger = true, every = sound.alert })
+end
+
 -- Walk to the dock; never pretend to be there. Blocked paths are retried and reported instead of dumping in the pit.
 local function goHome(task, plan)
   while not nav.returnHome(plan, navCtx(task)) do
     addLog(string.format("Way home blocked %d,%d,%d", nav.pos.x, nav.pos.y, nav.pos.z))
     drawTelemetry(task, plan, nil, "STUCK")
-    saveCheckpoint(); sound.alert()
-    if ui.modal("RETURN BLOCKED", { string.format("At X:%d Y:%d Z:%d", nav.pos.x, nav.pos.y, nav.pos.z), "Clear the way, or install a Hover Upgrade." }, { "RETRY", "STOP HERE" }, 20) == 2 then
+    saveCheckpoint()
+    if alarmModal("RETURN BLOCKED", { string.format("At X:%d Y:%d Z:%d", nav.pos.x, nav.pos.y, nav.pos.z), "Clear the way, or install a Hover Upgrade." }, { "RETRY", "STOP HERE" }, 20) == 2 then
       return false
     end
   end
@@ -201,8 +228,8 @@ local function chargeTrip()
   nav.setCompassYaw(yaw)
   nav.reserve = charger.reserve(job)
   if res ~= "noroute" then return res end
-  sound.alert()
-  if ui.modal("NO ROUTE TO CHARGER", { "The robot is back at the dock.", "Clear a way, or charge it here." }, { "RETRY", "ABORT" }, 60) == 2 then return "abort" end
+  curStateLabel = "NO ROUTE"
+  if alarmModal("NO ROUTE TO CHARGER", { "The robot is back at the dock.", "Clear a way, or charge it here." }, { "RETRY", "ABORT" }, 60) == 2 then return "abort" end
   return ui.batteryPct() < cfg.fullEnergyPct and chargeTrip() or "ok"
 end
 
@@ -211,7 +238,7 @@ local function performHomeService(task, plan, passInfo, reason)
   if task.trashJunk then loot.dropJunk(true) end -- the chest gets useful items only
   addLog("Home: " .. reason)
   drawTelemetry(task, plan, passInfo, "TO HOME")
-  if reason == "Low battery" then sound.lowBattery()
+  if reason == "Low battery" then lowUntil = ui.batteryPct() + 15; alarm()
   elseif reason == "Tool low" then sound.alert()
   else sound.homeTrip() end
 
@@ -223,14 +250,13 @@ local function performHomeService(task, plan, passInfo, reason)
   while dumpSt == "no_chest" and nav.usedSlots() > tools.slotCount() + (loot.fillerSlot and 1 or 0) do
     addLog("Chest missing!")
     drawTelemetry(task, plan, passInfo, "NO CHEST")
-    sound.alert()
-    if ui.modal("CHEST MISSING", { "No container on " .. string.upper(cfg.chestSide) .. " side.", "Place chest at Home, then RETRY." }, { "RETRY", "ABORT" }) == 2 then
+    if alarmModal("CHEST MISSING", { "No container on " .. string.upper(cfg.chestSide) .. " side.", "Place chest at Home, then RETRY." }, { "RETRY", "ABORT" }) == 2 then
       return "abort"
     end
     dumped, dumpSt = nav.dumpToChest(task.trashJunk and loot.fillerSlot or nil)
   end
   loot.reset()
-  addLog("Dumped " .. dumped .. " stacks")
+  addLog("Dumped " .. dumped .. " stacks"); sound.arrived()
 
   -- Top up on every visit (saves whole trips). Only a low battery waits for a charger that is not working.
   local lastE, topUp = computer.energy(), true
@@ -259,8 +285,7 @@ local function performHomeService(task, plan, passInfo, reason)
   if not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then
     addLog("Tool low/missing")
     drawTelemetry(task, plan, passInfo, "TOOL LOW")
-    sound.alert()
-    if ui.modal("TOOL ALERT", { "Tool critical or missing.", "Replace tool, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
+    if alarmModal("TOOL ALERT", { "Tool critical or missing.", "Replace tool, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
       return "abort"
     end
     tools.inspectEquipped(); tools.scanInventory(); tools.ensureHealthy(cfg.minToolDurability, plan.aoe)
@@ -268,13 +293,14 @@ local function performHomeService(task, plan, passInfo, reason)
 
   if nav.freeSlots() < cfg.minFreeSlots then
     drawTelemetry(task, plan, passInfo, "CHEST FULL")
-    sound.alert()
-    if ui.modal("CHEST FULL", { "Dump chest appears full.", "Empty chest, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
+    if alarmModal("CHEST FULL", { "Dump chest appears full.", "Empty chest, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
       return "abort"
     end
     nav.dumpToChest()
   end
 
+  if lowUntil then sound.charged() else sound.back() end
+  lowUntil = nil
   drawTelemetry(task, plan, passInfo, "RESUMING")
   job.atHome = false
   local ok, err = nav.goToWork(savedPose, plan, passInfo, navCtx(task), false, false)
@@ -285,7 +311,7 @@ local function performHomeService(task, plan, passInfo, reason)
 end
 
 local function enterHoldLoop(task, plan, passInfo)
-  addLog("Hold"); saveCheckpoint(); drawTelemetry(task, plan, passInfo, "HOLD")
+  addLog("Hold"); sound.homeTrip(); saveCheckpoint(); drawTelemetry(task, plan, passInfo, "HOLD")
   while true do
     local hk = ui.waitKey(0.5)
     local rc = popRemoteCmd()
@@ -362,6 +388,7 @@ local function runTask(task)
   end
 
   nav.onLearn = function(info, kind)
+    sound.learned()
     addLog((info.name:match(":(.+)$") or info.name) .. " -> " .. (kind == "soft" and "SHOVEL" or kind == "stone" and "HAMMER" or "1x1"))
   end
 
@@ -375,6 +402,7 @@ local function runTask(task)
     if not passInfo then addLog("Task complete"); return "done" end
     if fresh then
       addLog(string.format("P%d Y%d %d lanes%s", job.passIdx, passInfo.walkY, plan.laneCount, nav.isCompassCalibrated() and " GEO" or ""))
+      sound.note()
     end
     passInfo.deep = isQuarry -- a quarry may dig below the current layer while travelling
     ctx.passIdx = job.passIdx
@@ -538,7 +566,7 @@ local function runQueue(isFresh)
     local res = chargeTrip()
     if res == "stuck" or res == "abort" then
       if res == "abort" then clearCheckpoint() end
-      sendTelem("IDLE", true); sound.alert()
+      sendTelem("IDLE", true); sound.alert(); ui.light(res == "stuck")
       ui.modal("JOB ABORTED", { res == "abort" and "Returned to Home." or "Autopilot found no way to the dock." }, { "OK" }, 10)
       return
     end
@@ -567,8 +595,9 @@ local function runQueue(isFresh)
     elseif res ~= "done" then
       nav.releaseRadar()
       if res ~= "stuck" then clearCheckpoint() end
-      curPlan, curPassInfo = nil, nil; sendTelem("IDLE", true); sound.alert()
-      ui.modal("JOB ABORTED", { res == "stuck" and "Stopped on the way. Position is saved." or "Returned to Home." }, { "OK" }, 4)
+      curPlan, curPassInfo = nil, nil; sendTelem("IDLE", true)
+      if res == "stuck" then alarmModal("JOB ABORTED", { "Stopped on the way. Position is saved." }, { "OK" })
+      else sound.alert(); ui.modal("JOB ABORTED", { "Returned to Home." }, { "OK" }, 4) end
       return
     end
   end
@@ -757,9 +786,10 @@ local function main()
   local ok, err = ui.init()
   if not ok then io.stderr:write("UI init failed: " .. tostring(err) .. "\n"); return end
   sound.enabled = (cfg.soundEnabled ~= false)
+  ui.keySound = sound.key
   ui.setBuildLabel(getLocalVersionLabel())
   tools.init(); nav.init(cfg, tools)
-  loot.init(cfg, tools, function(name) addLog("Kept unknown: " .. name) end)
+  loot.init(cfg, tools, function(name) addLog("Kept unknown: " .. name); sound.note() end)
   chargerHooks = {
     log = addLog, save = saveCheckpoint, popCmd = popRemoteCmd,
     draw = function(st)
@@ -799,6 +829,7 @@ end
 
 local ok, err = xpcall(main, debug.traceback)
 if not ok then
+  pcall(ui.light, true); pcall(sound.alert)
   ui.setMessageHandler(nil); ui.cleanup()
   io.stderr:write("SYSTEM FAULT:\n" .. tostring(err) .. "\n")
 end

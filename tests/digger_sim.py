@@ -28,6 +28,7 @@ def run(sc):
     job = dict(queue=[task], activeIdx=1, passIdx=1, laneIdx=0, stepIdx=0, trips=0, blocksDug=0, active=True, atHome=True)
     files = {n: (src / "digger" / f"{n}.lua").read_text(encoding="utf-8") for n in ("config", "tools", "tasks", "nav", "radar", "state", "main", "loot", "charger") if (src / "digger" / f"{n}.lua").exists()}
     if (src / "lib/autopilot.lua").exists(): files["autopilot"] = (src / "lib/autopilot.lua").read_text(encoding="utf-8")
+    files["sound"] = (src / "lib/sound.lua").read_text(encoding="utf-8")
     p = dict(seed=1, terrain="normal", geo=True, tools=["hammer", "excavator"], slots=32, bedrock=mode == "quarry", yaw=1)
     p.update(sc)
     sy = task["startY"]
@@ -91,10 +92,11 @@ def stress():
     house = [[-14, 0, -6, -14, 4, 6], [-24, 0, -6, -24, 4, 6], [-24, 0, -6, -14, 4, -6], [-23, 0, 6, -16, 4, 6], [-15, 2, 6, -15, 4, 6], [-24, 4, -6, -14, 4, 6]]
     box = house + [[-15, 0, 6, -15, 1, 6]]
     for i, (n, o) in enumerate([("open field", {}), ("wall", dict(walls=wall)), ("house with a door", dict(walls=house)), ("wall no geo", dict(walls=wall, geo=False, loose=True)),
-        ("house no geo", dict(walls=house, geo=False, sealed=True)), ("F3 coordinates", dict(walls=wall, nav=False)), ("across the pit", dict(charger=[30, 0, 6])), ("on a roof", dict(charger=[-20, 5, 0], walls=house)),
+        ("house no geo", dict(walls=house, geo=False, sealed=True)), ("F3 coordinates", dict(walls=wall, nav=False)), ("waypoint instead of map", dict(walls=wall, nav="waypoint")), ("waypoint across the pit", dict(charger=[30, -0, 6], nav="waypoint")),
+        ("spot is the charger block", dict(walls=wall, onBlock=True)), ("spot is the block, F3", dict(nav=False, onBlock=True, walls=house)), ("across the pit", dict(charger=[30, 0, 6])), ("on a roof", dict(charger=[-20, 5, 0], walls=house)),
         ("hover", dict(walls=wall, hover=True)), ("walled in", dict(walls=box, sealed=True)), ("walled in no geo", dict(walls=box, sealed=True, geo=False)), ("far", dict(charger=[-70, 3, 25], walls=wall, energy=30000))]):
         add(f"charger {n}", **{**dict(w=14, l=12, depth=30, energy=20000, nav=True, charger=[-20, 0, 2], yaw=i % 4, seed=400 + i, remote=True), **o})
-    for i in range(12): add(f"charger power cut #{i}", w=14, l=12, depth=30, energy=26000, nav=i % 3 != 0, charger=[-20, 0, 2], walls=house, yaw=i % 4, seed=420 + i, crashTrip=5 + i * 113, remote=True)
+    for i in range(12): add(f"charger power cut #{i}", w=14, l=12, depth=30, energy=26000, nav=(True, False, "waypoint")[i % 3], charger=[-20, 0, 2], walls=house, yaw=i % 4, seed=420 + i, crashTrip=5 + i * 113, remote=True)
     add("lua 5.2", lua="52", w=10, l=10, depth=30, terrain="caves", seed=5)
     add("48x48 (beyond scan range)", w=48, l=48, depth=14, slots=48)
     return out
