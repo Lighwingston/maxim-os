@@ -326,6 +326,7 @@ local function enterHoldLoop(task, plan, passInfo)
   end
 end
 
+local warnedBlind = false
 local STOP = { abort = "aborted", pause = "paused", stuck = "stuck" }
 
 local function runTask(task)
@@ -345,12 +346,12 @@ local function runTask(task)
   -- Inventory / battery / tool check: "ok" or a stop code
   local function checkService()
     local free = nav.freeSlots()
-    if task.trashJunk and free <= cfg.minFreeSlots then
+    if task.trashJunk and free <= math.max(3, cfg.minFreeSlots) then
       if loot.dropJunk(false) < 4 then loot.dropJunk(true) end -- full stacks first: most room per throw
       free = nav.freeSlots()
     end
     if nav.needsLowEnergyReturn() then return service("Low battery") end
-    if free <= cfg.minFreeSlots then return service("Inventory full") end
+    if free <= math.max(3, cfg.minFreeSlots) then return service("Inventory full") end
     if nav.blocksDug - lastDurDug >= 90 then
       lastDurDug = nav.blocksDug
       if not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then return service("Tool low") end
@@ -387,9 +388,16 @@ local function runTask(task)
     tools.equipKind("soft", cfg.minToolDurability, 3)
   end
 
+  if not nav.hasGeolyzer() and not warnedBlind then
+    warnedBlind = true
+    addLog("NO GEOLYZER: digging blind")
+    sound.alert()
+    ui.modal("NO GEOLYZER", { nav.radarError and "Not enough memory to use the Geolyzer. Add a memory stick." or "Without a Geolyzer the robot cannot see blocks. It digs slower and leaves some mixed blocks." }, { "DIG ANYWAY" }, 10)
+  end
+
   nav.onLearn = function(info, kind)
     sound.learned()
-    addLog((info.name:match(":(.+)$") or info.name) .. " -> " .. (kind == "soft" and "SHOVEL" or kind == "stone" and "HAMMER" or "1x1"))
+    addLog((info.name:match(":(.+)$") or info.name) .. " -> " .. (kind == "soft" and "SHOVEL" or kind == "stone" and "HAMMER" or "one by one"))
   end
 
   while true do
@@ -445,6 +453,17 @@ local function runTask(task)
             job.atHome = false
             ok, err = nav.goToWork({ x = tx, y = passInfo.walkY, z = tz }, plan, passInfo, ctx, fresh, seg.wide)
             fresh = false
+            if not ok and err == "hard" and not up then -- an unbreakable block under the entry: go down a bit further along the lane
+              for s = s0 + 2, math.min(s1, s0 + 8), 2 do
+                local ex, ez = tasks.segCellXZ(plan, sg, s)
+                if nav.moveToY(math.min((task.startY or 0) - 1, passInfo.walkY + 3))
+                  and nav.goToWork({ x = ex, y = passInfo.walkY, z = ez }, plan, passInfo, ctx, true, seg.wide) then
+                  ok = nav.goTo(tx, passInfo.walkY, tz)
+                  if not ok and nav.goTo(ex, passInfo.walkY, ez) then ok, s0, partial = true, s, true end
+                  if ok then job.stepIdx = s0; break end
+                end
+              end
+            end
             if not ok and err == "bedrock" and isQuarry then
               -- Hit bedrock while going down: whatever is above it is the last layer
               if not walkAt(math.max(nav.pos.y, passInfo.walkY)) then addLog("Bedrock reached"); return "done" end
@@ -464,6 +483,13 @@ local function runTask(task)
               ok, err = nav.advance(d, seg.wide, passInfo, left == 1)
               if not ok and err == "bedrock" and raise() then ok = true end
               if not ok and err == "hard" then ok = nav.goTo(tx, passInfo.walkY, tz) end -- walk around it
+            end
+          end
+          if not ok and err == "hover_limit" then -- a deep cave: cross it low, climb behind it
+            if nav.moveToXZ(tx, tz) or nav.moveToXZ(tx, tz, "z") then ok = nav.moveToY(passInfo.walkY) end
+            if not ok and nav.pos.x == tx and nav.pos.z == tz then -- even the start of the lane hangs over the cave
+              local n, there = nav.cross(dir, s1 - s0, passInfo.walkY)
+              if there then ok, s0 = true, s0 + n; job.stepIdx = s0 end
             end
           end
           if not ok then
@@ -486,6 +512,10 @@ local function runTask(task)
                 ok, ahead = true, nav.work(dir, seg.wide, passInfo, s + 2 == s1)
               else
                 ok, ahead = nav.advance(dir, seg.wide, passInfo, s + 1 == s1)
+                if not ok and ahead == "hover_limit" then
+                  n, ok = nav.cross(dir, s1 - s, passInfo.walkY)
+                  if ok then ahead = nav.work(dir, seg.wide, passInfo, s + n == s1) end
+                end
               end
               if ok then
                 s = s + n
@@ -499,6 +529,13 @@ local function runTask(task)
               elseif ahead ~= "bedrock" and ahead ~= "hard" then
                 addLog("Blocked: " .. tostring(ahead)); partial = true; break
               end
+            end
+            -- Finish this lane before turning into the next one: lane ends and the area's edges stay clean
+            if not final and nav.leftCount() > 0 then
+              local p = nav.getPose()
+              local _, st = nav.cleanLeftovers(seg.wide, nil, housekeeping, 1)
+              if st ~= "ok" then return STOP[st] end
+              nav.goTo(p.x, p.y, p.z)
             end
           end
         end

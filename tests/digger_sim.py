@@ -51,6 +51,8 @@ SUITE = [
     ("16x16 mod blocks", dict(terrain="mods")),
     ("16x16 mod blocks, keep all", dict(terrain="mods", trash=False)),
     ("15x15 pure stone", dict(w=15, l=15, terrain="pure")),
+    ("16x16 wild surface", dict(terrain="wild", depth=20)),
+    ("16x16 wild, NO geo", dict(terrain="wild", depth=20, geo=False)),
     ("32x32x20 geo", dict(w=32, l=32, depth=20, slots=48)),
 ]
 
@@ -83,6 +85,12 @@ def stress():
         for at in (20, 77, 150): add(f"{n} @{at}", w=12, l=12, depth=24, key=k, keyAt=at, loose=(k == "h"))
     for i in range(12): add(f"power cut #{i}", w=12, l=11, depth=26, terrain="caves" if i % 2 else "normal", crashAt=700 + 1171 * i, yaw=i % 4, seed=200 + i, slots=16)
     for sd in range(12): add(f"mod blocks seed{sd}", w=9 + sd, l=20 - sd, depth=30, terrain="mods", seed=300 + sd, yaw=sd % 4, slots=16 if sd % 2 else 32, locked=sd % 3 == 0, crashAt=9000 if sd % 4 == 3 else None)
+    for sd in range(1, 9): add(f"wild surface seed{sd}", w=9 + sd, l=19 - sd, depth=20, terrain="wild", seed=500 + sd, yaw=sd % 4, crashAt=5000 if sd % 4 == 3 else None, slots=16 if sd % 2 else 32)
+    for i in range(8): add(f"ravine #{i}", w=10 + i, l=18 - i, depth=34, terrain="wild" if i % 2 else "normal", ravine=(12, 16, 22, 27)[i % 4], mode="room" if i > 4 else "quarry", h=8, seed=520 + i, yaw=i % 4, crashAt=6000 if i % 3 == 2 else None)
+    add("ravine no geo", w=14, l=14, depth=34, ravine=20, geo=False, loose=True)
+    add("wild surface fluxbore", w=12, l=12, depth=20, terrain="wild", tools=["fluxbore"], seed=5)
+    add("wild surface no geo", w=12, l=12, depth=20, terrain="wild", geo=False, loose=True)
+    add("wild room", w=11, l=10, depth=20, mode="room", h=8, terrain="wild", seed=6)
     add("mod blocks fluxbore", w=12, l=12, depth=30, terrain="mods", tools=["fluxbore"], seed=5)
     add("mod blocks no geo", w=12, l=12, depth=30, terrain="mods", geo=False, loose=True, locked=True)
     add("mod blocks room", w=12, l=9, depth=30, mode="room", h=7, terrain="mods", locked=True, seed=8)
@@ -111,6 +119,7 @@ def problems(o, r):
     if r.get("thrownUseful"): bad.append(f"THREW AWAY {r['thrownUseful']} useful")
     if o.get("trash", True) and r.get("chestJunk", 0) > 8: bad.append(f"JUNK IN CHEST {r['chestJunk']}")
     if o.get("sealed"): return bad
+    if r.get("behind", 0) > 8 and not o.get("loose") and not o.get("ravine"): bad.append(f"LEFT {r['behind']} BEHIND UNTIL THE CLEANUP")
     if o.get("remote") and not r.get("charged"): bad.append("NEVER CHARGED")
     if o.get("remote") and r.get("arrive", 99999) < 1000: bad.append(f"ARRIVED WITH {r['arrive']}")
     floor = r.get("floor", 0) if r.get("floor", 0) <= 6 else 0 # a few blocks between the bedrock bumps are not worth a trip
@@ -124,15 +133,18 @@ def fmt(name, r):
     if r["lost"]: flags.append(f"LOST={r['lost']}")
     if r.get("err"): flags.append("ERR " + str(r["err"])[:400])
     return (f"{name:<28}{s/60:6.1f} min {r['dug']/s:5.1f} blk/s  mv {r['moves']:5} blkd {r['blockedMoves']:4} turn {r['turns']:4} "
-            f"sw {r['swings']:5} calls {r['calls']:5} trips {r['homeTrips']:2} left {r['left']:4} (ore {r['leftOre']}) {' '.join(flags)}")
+            f"sw {r['swings']:5} b/sw {r['dug']/max(1,r['swings']):3.1f} behind {r.get('behind',0):4} trips {r['homeTrips']:2} left {r['left']:4} (ore {r['leftOre']}) {' '.join(flags)}")
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("--src", default=str(ROOT / "src")); ap.add_argument("--lua", default="53")
-    ap.add_argument("--stress", action="store_true"); a = ap.parse_args()
+    ap.add_argument("--stress", action="store_true"); ap.add_argument("--jobs", type=int, default=8); a = ap.parse_args()
     if a.stress:
         cases, fails = stress(), 0
-        with cf.ProcessPoolExecutor(8) as ex:
-            futs = [(n, o, ex.submit(run, {**BASE, "src": a.src, "lua": a.lua, **{k: v for k, v in o.items() if k not in ("loose", "remote", "sealed")}})) for n, o in cases]
+        size = lambda o: -o.get("w", 16) * o.get("l", 16) * o.get("depth", 40) # big ones first: no core waits for them at the end
+        with cf.ProcessPoolExecutor(a.jobs) as ex:
+            sub = {n: ex.submit(run, {**BASE, "src": a.src, "lua": a.lua, **{k: v for k, v in o.items() if k not in ("loose", "remote", "sealed")}}) for n, o in sorted(cases, key=lambda c: size(c[1]))}
+            assert len(sub) == len(cases), "scenario names must be unique"
+            futs = [(n, o, sub[n]) for n, o in cases]
             for n, o, f in futs:
                 r = f.result(); bad = problems(o, r)
                 if bad: fails += 1; print(fmt(n, r)[:150] + "\n    -> " + "; ".join(bad) + "\n       " + str(r["log"][1:4]))

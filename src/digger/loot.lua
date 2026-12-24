@@ -20,6 +20,7 @@ local JUNK_PARTS = {
   "stone", "cobble", "dirt", "gravel", "sand", "clay", "grass", "mycelium", "podzol", "snow", "ice", "mud", "soil", "peat",
   "granite", "diorite", "andesite", "marble", "limestone", "basalt", "slate", "shale", "gneiss", "schist", "chalk", "rock",
   "netherrack", "terracotta", "flint", "sapling", "leaves", "seeds", "flower", "mushroom", "planks", "fence", "torch", "rail",
+  "moss", "tuff", "calcite", "azalea", "vine", "roots",
 }
 local JUNK_WORDS = { log = true, logs = true, wood = true }
 local USEFUL_ORES = { "^ore", "^gem", "^dust", "^crystal", "^ingot", "^nugget" }

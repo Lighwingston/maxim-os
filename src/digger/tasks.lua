@@ -119,9 +119,7 @@ function M.planLanes(minV, maxV, aoe)
   return lanes
 end
 
--- Lane list { c = centre, wide = bool } covering [minV..maxV].
--- wide = 3-block lane dug with full 3x3 swings, narrow = 1-block lane dug with Shift (sneaky) swings.
-local function laneList(minV, maxV, aoe)
+local function laneListUp(minV, maxV, aoe)
   local out = {}
   if aoe == 3 and maxV - minV + 1 == 4 then
     -- A second wide lane would have an already-dug centre (nothing to hit): finish the 4th column 1x1.
@@ -132,15 +130,28 @@ local function laneList(minV, maxV, aoe)
   return out
 end
 
+-- Lane list { c = centre, wide = bool } covering [minV..maxV].
+-- wide = 3-block lane dug with full 3x3 swings, narrow = 1-block lane dug with Shift (sneaky) swings.
+-- Sizes that 3 does not divide need lanes that overlap finished ones: those must come LAST, otherwise the robot stands
+-- at the edge of a full 3x3 wall and takes 2x3 of it. rev = the lanes are dug from maxV to minV.
+local function laneList(minV, maxV, aoe, rev)
+  if rev then
+    local up = laneListUp(minV, maxV, aoe)
+    for i = 1, #up do up[i].c = minV + maxV - up[i].c end
+    return up
+  end
+  return laneListUp(minV, maxV, aoe)
+end
+
 -- Serpentine for variant `key` (1..8): bit0 = axis z, bit1 = reversed lane order, bit2 = reversed start end.
 local function buildSerpentine(b, aoe, key)
   local k = key - 1
   local axisZ, revLane, rev = k % 2 == 1, math.floor(k / 2) % 2 == 1, math.floor(k / 4) % 2 == 1
-  local lanes = axisZ and laneList(b.minX, b.maxX, aoe) or laneList(b.minZ, b.maxZ, aoe)
+  local lanes = axisZ and laneList(b.minX, b.maxX, aoe, revLane) or laneList(b.minZ, b.maxZ, aoe, revLane) -- in digging order
   local lo, hi = axisZ and b.minZ or b.minX, axisZ and b.maxZ or b.maxX
   local segs, total = {}, 0
   for i = 1, #lanes do
-    local ln = lanes[revLane and (#lanes + 1 - i) or i]
+    local ln = lanes[i]
     local inset = ln.wide and 1 or 0
     local s, e = lo + inset, hi - inset
     if rev then s, e = e, s end
@@ -259,9 +270,8 @@ function M.planPass(task, passIdx, detectedAoe)
   if task.vertical == "up" then
     yCenters = M.planLanes(baseY, baseY + h - 1, 3)
   else
-    local asc = M.planLanes(baseY - h, baseY - 1, 3)
-    yCenters = {}
-    for i = #asc, 1, -1 do yCenters[#yCenters + 1] = asc[i] end
+    yCenters = M.planLanes(baseY - h, baseY - 1, 3)
+    for i = 1, #yCenters do yCenters[i] = 2 * baseY - h - 1 - yCenters[i] end -- mirrored: full layers from the top, overlap last
   end
 
   local wy = yCenters[passIdx]

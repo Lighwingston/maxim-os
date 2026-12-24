@@ -33,6 +33,8 @@ local BLOCKS = {
   chalk   = { name = "modgeo:chalk", h = 0.4, mat = "rock" },
   log     = { name = "minecraft:log", h = 2, mat = "wood", tool = "axe" },
   ruby    = { name = "modgeo:gem_ore", h = 3, mat = "rock", tool = "pickaxe", drop = "modgeo:ruby" },
+  moss    = { name = "legacyfuture:moss_block", h = 1, tool = "pickaxe", mat = "ground", lvl = 1 }, -- real block: says pickaxe, is Material.GRASS
+  leaves  = { name = "minecraft:leaves", h = 0.2, mat = "leaves", drop = false },   -- suits neither hammer nor excavator, drops nothing
   locked  = { name = "modgeo:ward_stone", h = 5, mat = "rock", tool = "pickaxe", lvl = 9 }, -- no tool can break it
 }
 BLOCKS.filler = { name = "minecraft:cobblestone", h = 2, tool = "pickaxe" } -- placed by the robot itself for bridging
@@ -97,6 +99,40 @@ end
   for _, k in ipairs({ "shale", "peat", "oilrock", "hardclay", "chalk" }) do blob(k, 2.4, math.floor(vol / 2500)) end
   blob("coal", 1.2, math.floor(vol / 900)); blob("iron", 1.1, math.floor(vol / 900)); blob("copper", 1.1, math.floor(vol / 1200)); blob("ruby", 0.9, math.floor(vol / 2500))
   blob("log", 0.9, math.floor(vol / 9000)); if P.locked then blob("locked", 0.5, math.floor(vol / 600)) end
+end
+if P.terrain == "wild" then -- hilly forest floor: moss, trees, slopes up to 5 blocks below the dock
+  local f1, f2, f3 = 0.25 + rnd() * 0.2, 0.25 + rnd() * 0.2, rnd() * 6
+  for x = b.minX - PAD, b.maxX + PAD do
+    for z = b.minZ - PAD, b.maxZ + PAD do
+      local top = -1 - math.floor((math.sin(x * f1 + f3) + math.cos(z * f2 + f3) + 2) * 1.3)
+      if math.abs(x) + math.abs(z) <= 1 then top = -1 end
+      local moss = math.sin(x * 0.5 + f3) + math.sin(z * 0.45) > 0
+      for y = -1, top + 1, -1 do set(x, y, z, false) end
+      for y = top, top - 3, -1 do set(x, y, z, moss and y > top - 2 and "moss" or y == top and "grass" or y > top - 3 and "dirt" or "stone") end
+    end
+  end
+  for _ = 1, math.floor((b.maxX - b.minX + 1) * (b.maxZ - b.minZ + 1) / 40) do -- trees standing in the hollows, crowns at dock level
+    local cx, cz = ri(b.minX, b.maxX), ri(b.minZ, b.maxZ)
+    if math.abs(cx) + math.abs(cz) > 4 then
+      for dx = -2, 2 do for dz = -2, 2 do for y = -4, -1 do
+        if get(cx + dx, y, cz + dz) == nil and (y > -4 or math.abs(dx) + math.abs(dz) < 3) then set(cx + dx, y, cz + dz, "leaves") end
+      end end end
+      for y = -6, -2 do local k = get(cx, y, cz); if k == nil or k == "leaves" then set(cx, y, cz, "log") end end
+    end
+  end
+end
+if P.ravine then P.ravine = math.min(P.ravine, depth - 6) end -- never through the bedrock
+if P.ravine then -- a cleft through the area, open to the sky, with lava on its floor; the dock stands on solid ground
+  local mid = b.minX + math.floor((b.maxX - b.minX) * 0.6)
+  for z = b.minZ - PAD, b.maxZ + PAD do
+    local c = mid + math.floor(math.sin(z * 0.4) * 2 + 0.5)
+    for x = c - 3, c + 3 do
+      if math.abs(x) + math.abs(z) > 3 then
+        for y = -1, -P.ravine + (math.abs(x - c) == 3 and 4 or 0), -1 do set(x, y, z, false) end
+        set(x, -P.ravine, z, "water")
+      end
+    end
+  end
 end
 if P.terrain == "nether" then for k2, v in pairs(world) do if v == "stone" or v == "dirt" or v == "grass" then world[k2] = "nether" end end end
 if P.obstacles then for _ = 1, 6 do set(ri(b.minX, b.maxX), 0, ri(b.minZ, b.maxZ), "dirt") end; set(0, 0, 0, false) end
@@ -190,7 +226,7 @@ local function breakAt(x, y, z)
     if not (x == 0 and z == 0 and y < 0 and y > P.yMax) then S.outOfBounds = S.outOfBounds + 1 end
   end
   set(x, y, z, false); S.dug = S.dug + 1
-  store(BLOCKS[k].drop or BLOCKS[k].name)
+  if BLOCKS[k].drop ~= false then store(BLOCKS[k].drop or BLOCKS[k].name) end
 end
 local function digSpeed(bl) return equipped and equipped.mats[bl.mat] and equipped.speed or 1 end
 local function effective(bl) return equipped ~= nil and equipped.mats[bl.mat] == true and (bl.lvl or 0) <= 3 end
@@ -210,6 +246,22 @@ function comp.swing(side, _, sneaky)
   if not matches then S.wrongTool = S.wrongTool + 1 end
   local t = math.max(0.05, bl.h * 1.5 / digSpeed(bl))
   S.swings = S.swings + 1
+  if side == 3 and matches and equipped.aoe and not sneaky and dy == 0 then -- would standing one block over have hit more of this wall?
+    local function plane(oy, oc)
+      local n = 0
+      for a = -1, 1 do for c = -1, 1 do
+        local px, py, pz = x, y + oy + a, z
+        if dx ~= 0 then pz = z + oc + c else px = x + oc + c end
+        local k2 = get(px, py, pz)
+        if k2 and effective(BLOCKS[k2]) and py >= P.yMin and py <= P.yMax and px >= b.minX and px <= b.maxX and pz >= b.minZ and pz <= b.maxZ then n = n + 1 end
+      end end
+      return n
+    end
+    local here = plane(0, 0)
+    S.front = (S.front or 0) + 1
+    if math.max(plane(0, 1), plane(0, -1)) >= here + 3 then S.offSide = (S.offSide or 0) + 1 end
+    if here < 9 and plane(-1, 0) >= here + 3 then S.offLow = (S.offLow or 0) + 1 end
+  end
   tick(math.floor(t * 20) + 2)
   if matches and equipped.aoe and not sneaky then
     local ref = digSpeed(bl) / bl.h
@@ -361,6 +413,12 @@ function ui.text(_, _, str) -- telemetry line "Tool : ... St:<STATE>" tells whic
     if S.red == false and energy < maxE * 0.17 then S.err = "LOW CHARGE WITHOUT RED LIGHT in " .. st end
     if st == "TO CHARGER" then S.trips = (S.trips or 0) + 1; tripAt = tripAt or S.ticks; S.lowest = math.min(S.lowest or maxE, energy)
     elseif phase == "TO CHARGER" then S.arrive = math.min(S.arrive or maxE, math.floor(energy)) end
+    if st == "CLEANUP" then -- what the lanes of this layer left standing
+      for x = b.minX, b.maxX do for z = b.minZ, b.maxZ do for y = R.y - 1, R.y + 1 do
+        local k = get(x, y, z)
+        if k and k ~= "bedrock" and k ~= "locked" and not passable(k) and y <= P.yMax and y > P.yMin + 5 then S.behind = (S.behind or 0) + 1 end
+      end end end
+    end
     S.phases[phase] = (S.phases[phase] or 0) + S.ticks - phaseAt
     phase, phaseAt = st, S.ticks
   end

@@ -85,6 +85,9 @@ local function hasWord(name, list)
   return false
 end
 
+-- Mod blocks whose harvestTool is wrong (read from the mods' code): what really digs them 3x3
+local PRESET = { ["legacyfuture:moss_block"] = "soft", ["legacyfuture:moss_block_item"] = "soft" }
+
 -- Classify a Geolyzer analyze(side) result into the tool kind it needs: nil (air/liquid/passable),
 -- "bedrock" (unbreakable), "soft" (shovel/excavator), "wood" (axe), "stone" (hammer/pickaxe) or "none".
 -- Order: own experience, then what the block reports, then its name.
@@ -95,6 +98,8 @@ function M.toolKindForBlock(info)
   if name == "minecraft:bedrock" or (info.hardness and info.hardness < 0) then return "bedrock" end
   local known = learned[M.blockKey(info)]
   if known then return known end
+  if PRESET[name] then return PRESET[name] end
+  if name:find("leaves", 1, true) then return "none" end -- Material.LEAVES suits neither hammer nor excavator
   local ht = info.harvestTool and string.lower(info.harvestTool) or ""
   if ht == "shovel" then return "soft" end
   if ht == "axe" then return "wood" end
@@ -444,7 +449,6 @@ function M.hasKind(targetKind, minDurability, exactAoe)
 end
 
 function M.snapshotCounts()
-  if not ic then return nil end
   local counts = {}
   for slot = 1, invSize do
     counts[slot] = robot.count(slot)
@@ -452,27 +456,29 @@ function M.snapshotCounts()
   return counts
 end
 
-function M.adaptFromPickup(prevCounts, minDurability, preferAoe)
-  if not ic or not prevCounts then return false end
+-- Without a geolyzer the drops tell what a 3x3 swing did. Returns how many items came in, and the slot of the first.
+function M.gained(before)
+  local n, first = 0, nil
   for slot = 1, invSize do
     if not toolSlots[slot] then
-      local nowCount = robot.count(slot)
-      if nowCount > (prevCounts[slot] or 0) then
-        local ok, stack = pcall(ic.getStackInInternalSlot, slot)
-        if ok and stack and stack.name then
-          local name = string.lower(stack.name)
-          local isSoft = (SOFT_DROPS[name] == true)
-          if isSoft and currentType ~= "soft" then
-            return M.equipKind("soft", minDurability, preferAoe)
-          elseif not isSoft and currentType == "soft" then
-            return M.equipKind("stone", minDurability, preferAoe)
-          end
-        end
-        return false
-      end
+      local d = robot.count(slot) - (before[slot] or 0)
+      if d > 0 then n = n + d; first = first or slot end
     end
   end
-  return false
+  return n, first
+end
+
+-- Only one block came out of a 3x3 swing: take the tool that suits what was picked up. slow = it also took long,
+-- so if this tool was the expected one, the expectation was wrong.
+function M.adaptFromPickup(slot, slow, minDurability, preferAoe)
+  if not ic or not slot or currentUniversal then return false end
+  local ok, stack = pcall(ic.getStackInInternalSlot, slot)
+  if not ok or not stack or not stack.name then return false end
+  local info = { name = stack.name, metadata = stack.damage }
+  local kind = M.toolKindForBlock(info)
+  if slow and kind == currentType then kind = M.learnMiss(info) end
+  if kind ~= "soft" and kind ~= "stone" or kind == currentType then return false end
+  return M.equipKind(kind, minDurability, preferAoe)
 end
 
 function M.ensureHealthy(minDurability, preferAoe)

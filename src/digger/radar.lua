@@ -1,4 +1,4 @@
--- MAXIM-ELECTRONICS // Geolyzer Eyes & Leftover Sniper v5.0
+-- MAXIM-ELECTRONICS // Geolyzer Eyes & Leftover Sniper v6.0
 -- One geo.scan costs 1 tick for up to 64 blocks. The 3x3x3 cube around the robot is scanned at every step, so
 -- whatever a swing did not take (other tool, mod block) is seen, never assumed. The whole layer is scanned again
 -- when its lanes are done (12 ticks for 16x16), and what still stands is taken cheapest-first.
@@ -20,10 +20,29 @@ local cfg, tools, nav, geo = nil, nil, nil, nil
 local worldYaw = nil
 local pass = nil              -- { b = bounds, yMin, yMax } of the current layer
 local win = nil               -- cube around the robot: { dir, x, y, z, v = {} }, slice 0 lies behind it
-local rock = {}               -- bedrock cells seen from close by: key -> true
+local rock = {}               -- bedrock and other unbreakable cells of this layer: key -> true
 local left, leftCount = {}, 0 -- blocks swings could not take: key -> true
 
-M.softKind = "soft" -- what low-hardness blocks really need (dirt = "soft", netherrack = "stone")
+-- The scanner sees hardness only. What blocks of a hardness need is known from the ones analyzed before swinging.
+local kinds = {} -- { hardness, kind }, newest first
+function M.noteKind(h, kind)
+  for i = 1, #kinds do
+    if kinds[i][1] == h then
+      if kinds[i][2] == kind then return end
+      table.remove(kinds, i); break
+    end
+  end
+  table.insert(kinds, 1, { h, kind })
+  kinds[13] = nil
+end
+local function kindOf(v)
+  local best, bk = 0.17, nil
+  for i = 1, #kinds do
+    local d = math.abs(kinds[i][1] - v)
+    if d < best then best, bk = d, kinds[i][2] end
+  end
+  return bk or (v < SOFT_MAX and "soft" or "stone")
+end
 
 function M.init(config, toolsMod, navMod)
   cfg, tools, nav = config, toolsMod, navMod
@@ -146,6 +165,14 @@ function M.calibrateFromFrontDig(preScan)
   if count == 1 then worldYaw = (foundW - nav.dir) % 4 end
 end
 
+-- Distance to the first block straight below (1 = right under the robot), or nil when nothing is within 32 blocks
+function M.depthBelow()
+  local ok, data = pcall(geo.scan, 0, 0, -32, 1, 1, 32)
+  if not ok or type(data) ~= "table" then return nil end
+  for i = 32, 1, -1 do if (data[i] or 0) ~= 0 then return 33 - i end end
+  return 32
+end
+
 local function keyOf(x, y, z) return (x + 256) + (z + 256) * 512 + (y + 512) * 262144 end
 local function mark(k) if not left[k] and leftCount < 600 then left[k] = true; leftCount = leftCount + 1 end end
 local function unmark(k) if left[k] then left[k] = nil; leftCount = leftCount - 1 end end
@@ -214,7 +241,11 @@ local function loadWindow(dir, fresh)
 end
 
 local function solid(v) return v ~= nil and v ~= 0 and v > BEDROCK_MAX end
-local function matches(v) return tools.breaks(v < SOFT_MAX and M.softKind or "stone") end
+local function matches(v) return tools.breaks(kindOf(v)) end
+local function wideKind(v) -- can one of our tools take blocks like this 3x3?
+  local k = kindOf(v)
+  return (k == "soft" or k == "stone") and k or nil
+end
 
 -- Swing at the plane spanned by cells idx[1..9] (idx[5] = centre) and update the window like the mod does.
 local function hitPlane(side, idx)
@@ -263,7 +294,10 @@ function M.work(dir, last)
     for a = -1, 1 do for c = -1, 1 do n = n + 1; idx[n] = cell(i + 1, a, c) end end
     local r = hitPlane(sides.front, idx)
     if r == "bedrock" or r == "hard" then ahead = r end
-    if last or r ~= "dug" then loadWindow(dir, true); v = win.v end -- nobody looks here again: check the result now
+    if last or r ~= "dug" or not win.sure then -- not a plain full 3x3: look at the result now
+      if not loadWindow(dir, true) then return ahead end
+      v = win.v
+    end
   end
   for a = 1, -1, -2 do
     if solid(v[cell(i, a, 0)]) and (last or not solid(v[cell(i + 1, a, 0)])
@@ -281,6 +315,24 @@ function M.work(dir, last)
       nav.face(dir + c)
       hitPlane(sides.front, idx)
     end
+  end
+  -- What no 3x3 swing here or one step further can take goes now, block by block: nothing is left behind.
+  local need, any = {}, false
+  for a = -1, 1 do
+    for c = -1, 1, 2 do
+      local s = v[cell(i, a, c)]
+      if solid(s) then
+        local k = wideKind(s)
+        local up, side = v[cell(i + 1, a, 0)], v[cell(i + 1, 0, c)]
+        local later = not last and k and ((a ~= 0 and solid(up) and wideKind(up) == k) or (solid(side) and wideKind(side) == k))
+        if not later then need[a * 3 + c] = true; any = true end
+      end
+    end
+  end
+  if any then
+    nav.sweepRing(dir, function(a, c) return need[a * 3 + c] end, function(a, c, r)
+      if r == "dug" or r == "air" then v[cell(i, a, c)] = 0; v[cell(i, a, 0)] = 0 end
+    end)
   end
   forget(i - 1)
   if last then forget(i); forget(i + 1) end
@@ -386,7 +438,7 @@ function M.cleanLeftovers(wideOk, onStatus, checkServiceFn, minHits)
       if bs[5] then nav.face(bs[5]) end
       local r = nav.strike(bs[4], bWide, true)
       done = r ~= "entity"
-      if r == "bedrock" then rock[bk] = true end
+      if r == "bedrock" or r == "hard" then rock[bk] = true end -- do not come back for it
       if r == "dug" and bWide and tools.getCurrentAoe() == 3 then
         local x0, x1, y0, y1, z0, z1 = 99, -99, 99, -99, 99, -99
         eachPlane(bs, bx - nav.pos.x, by - nav.pos.y, bz - nav.pos.z, function(x, y, z)
