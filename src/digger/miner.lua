@@ -155,8 +155,10 @@ local function doubt(k)
   map.kind[k], map.near[k], map.sure[k] = map.fixed[k], nil, nil
 end
 
--- fn(x, y, z) for the 9 blocks around (x, y, z) that a swing along this axis hits: "y" = up/down, else a direction
+-- fn(x, y, z) for the 9 blocks around (x, y, z) that a swing along this axis hits: "y" = up/down, else a direction;
+-- "one" = only the middle
 local function plane(x, y, z, axis, fn)
+  if axis == "one" then return fn(x, y, z) end
   for i = -1, 1 do
     for j = -1, 1 do
       if axis == "y" then fn(x + i, y, z + j) elseif axis % 2 == 0 then fn(x, y + i, z + j) else fn(x + i, y + j, z) end
@@ -164,16 +166,16 @@ local function plane(x, y, z, axis, fn)
   end
 end
 
--- The plane that a swing cuts: "y", or a direction it is square to. Fast tools cut soft blocks lengthwise to the east and west
+-- The plane that a swing cuts: "y", a direction it is square to, or "one": to the east and west fast tools take only the
+-- middle of soft blocks (tools.thin)
 local function axisOf(d, kind, h, unsure)
-  if d ~= "y" and tools.lengthwise(d, kind, h, unsure) then return (d + 1) % 4 end
-  return d
+  return d ~= "y" and tools.thin(d, kind, h, unsure) and "one" or d
 end
 
--- Which plane did this swing at the front really take? The number of items tells. nil = no idea, look
+-- What did this swing at the front really take? The number of items tells. nil = no idea, look
 local function seenAxis(d, x, y, z, kind, h, got, own)
-  if tools.slow then return d end
-  if tools.eastWest and d % 2 ~= tools.eastWest then return d end
+  if tools.slow or tools.eastWest and d % 2 ~= tools.eastWest then return d end
+  local less = tools.eastWest and "one" or (d + 1) % 4 -- (without a compass there is no Shift: lengthwise)
   local function range(axis) -- items that this plane must and may give
     local lo, hi = own, own
     plane(x, y, z, axis, function(cx, cy, cz)
@@ -186,15 +188,18 @@ local function seenAxis(d, x, y, z, kind, h, got, own)
     end)
     return lo, hi
   end
-  local guess, long = tools.lengthwise(d, kind, h), nil
+  local guess, long = tools.thin(d, kind, h), nil
   local alo, ahi = range(d)
-  local llo, lhi = range((d + 1) % 4)
+  local llo, lhi = range(less)
   local a, l = got >= alo and got <= ahi, got >= llo and got <= lhi
+  if not tools.eastWest and own == 1 and ahi > lhi + 1 then -- where is east? Exactly 9 or exactly 6 items tell
+    if got == ahi then a, l = true, false elseif got == lhi then a, l = false, true end
+  end
   if a ~= l then long = l; tools.learnCut(d, kind, h, l) end
   if canLook and (long == nil and guess == nil or long ~= nil and long ~= (guess or false)) then return nil end
   if long == nil and guess == nil and ahi ~= lhi then long = got == lhi end
   if long == nil then long = guess end
-  return long and (d + 1) % 4 or d
+  return long and less or d
 end
 
 local function assumeSolid() return not canLook or (calm >= 2 and full >= SOLID) end
@@ -287,7 +292,7 @@ local function hit(side, single, filler)
   local gone, unseen, other, more, sure = {}, 0, 0, 0, true -- more = blocks of other layers (or outside) may come in too
   plane(x, y, z, axis, function(cx, cy, cz)
     local st, middle = state(cx, cy, cz), cx == x and cy == y and cz == z -- (the middle came in for certain)
-    if st == BLOCK and not middle and not map.sure[eyes.keyOf(cx, cy, cz)] then sure = false end
+    if st == BLOCK and not middle and map.sure[eyes.keyOf(cx, cy, cz)] ~= true then sure = false end
     if st == BLOCK and not middle and not same(kind, kindAt(eyes.keyOf(cx, cy, cz))) then other = other + 1
     elseif st == BLOCK or st == UNSEEN then
       gone[#gone + 1] = { cx, cy, cz }
@@ -304,7 +309,7 @@ local function hit(side, single, filler)
     M.free(x, y, z)
     calm, full = 0, 0
     if got > (filler and 0 or 1) or canLook and unseen > 0 then return "look" end
-    if not filler and not suited then return "ok" end -- the tool did not suit the middle: that says nothing about the others
+    if not filler and not suited then return h and "ok" or "look" end -- the tool did not suit the middle: that says nothing about the others
     for i = 1, #gone do -- only the middle came in: what was expected with it is something else
       if state(gone[i][1], gone[i][2], gone[i][3]) ~= FREE then doubt(eyes.keyOf(gone[i][1], gone[i][2], gone[i][3])) end
     end
@@ -314,7 +319,8 @@ local function hit(side, single, filler)
   M.free(x, y, z)
   if before and got <= 2 then tools.adapt(before, false) end
   if other == 0 then calm = calm + 1 else calm = 0 end
-  if other == 0 and #gone >= 6 and got >= #gone then full = full + 1 else full = max(0, full - 1) end
+  if axis == "one" then -- (says nothing about the rest)
+  elseif other == 0 and #gone >= 6 and got >= #gone then full = full + 1 else full = max(0, full - 1) end
   return right and "ok" or "look"
 end
 
@@ -419,14 +425,14 @@ local function fillerFor(kind)
 end
 
 -- Does a 3x3 swing at the front stay inside the task? sure = the kind of the middle block is certain
--- Returns yes or no | only lengthwise it would not
+-- Returns yes or no | only lengthwise it would not (without a compass)
 local function fits(d, kind, h, sure)
   if M.wider then return true end
-  local x, y, z, long, ok = nav.pos.x + DX[d], nav.pos.y, nav.pos.z + DZ[d], tools.lengthwise(d, kind, h, sure ~= true), true
+  local x, y, z, ok = nav.pos.x + DX[d], nav.pos.y, nav.pos.z + DZ[d], true
   local function rim(cx, cy, cz) local s = state(cx, cy, cz); if s == OUT or s == ABOVE then ok = false end end
-  if not long then plane(x, y, z, d, rim) end
+  plane(x, y, z, d, rim)
   local across = ok
-  if long ~= false then plane(x, y, z, d + 1, rim) end
+  if not tools.eastWest and tools.thin(d, kind, h, sure ~= true) ~= false then plane(x, y, z, d + 1, rim) end
   return ok, across and not ok
 end
 
@@ -435,7 +441,7 @@ end
 local function patch(side, kind)
   if tools.aoeFor(kind) ~= 3 then return nil end
   local slot, h = fillerFor(kind)
-  if not slot or side == sides.front and not fits(nav.dir, kind, h, true) then return nil end
+  if not slot or side == sides.front and (not fits(nav.dir, kind, h, true) or not tools.eastWest and tools.thin(nav.dir, kind, h) ~= false) then return nil end
   local placed = tools.place(side, slot)
   loot.used(slot, placed)
   if not placed then return nil end
@@ -502,10 +508,8 @@ local function takeAll(collect, anchor, limit)
     end
     local function spans(a, kind, h, unsure) -- does the 3x3 reach further in x, z, y than its middle?
       if a[5] == "y" then return true, true, false end
-      local long = tools.lengthwise(a[5], kind, h, unsure)
-      local x, z = a[5] % 2 == 1, a[5] % 2 == 0
-      if long == nil then return true, true, true elseif long then x, z = z, x end
-      return x, z, true
+      if not tools.eastWest and tools.thin(a[5], kind, h, unsure) ~= false then return true, true, true end
+      return a[5] % 2 == 1, a[5] % 2 == 0, true
     end
     local function inside(x, y, z, a, kind, h, unsure) -- the 3x3 around it stays in the task
       local sx, sz, sy = spans(a, kind, h, unsure)
@@ -632,7 +636,7 @@ local function rest(d)
   local x, y, z = nav.pos.x + DX[d], nav.pos.y, nav.pos.z + DZ[d]
   for _, kind in ipairs({ "stone", "soft" }) do
     local _, h = fillerFor(kind)
-    if h and tools.lengthwise(d, kind, h) then goto next end -- it would cut lengthwise: tidy() finds a better swing
+    if h and tools.thin(d, kind, h) then goto next end -- it would bring out nothing: tidy() finds a better swing
     local row = { [-1] = 0, [0] = 0, [1] = 0 }
     plane(x, y, z, d, function(cx, cy, cz)
       if state(cx, cy, cz) == BLOCK and same(kindAt(eyes.keyOf(cx, cy, cz)), kind) then row[cy - y] = row[cy - y] + 1 end

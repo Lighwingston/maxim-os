@@ -18,15 +18,15 @@ local fs = require("filesystem")
 local os = require("os")
 
 -- Is a program file missing or damaged (an older updater did not know it, the floppy was taken out too early, the disk
--- was full)? Every module compiles and ends with "return M". What is not complete is fetched again.
-for _, name in ipairs({ "version", "boot", "updater", "ui", "sound", "net", "state", "tools", "tasks", "nav", "loot", "miner", "radar", "autopilot", "charger", "remote" }) do
+-- was full)? Every module compiles and ends with "return M", this file with "return 0". What is not complete is fetched again.
+for _, name in ipairs({ "digger", "version", "boot", "updater", "ui", "sound", "net", "state", "tools", "tasks", "nav", "loot", "miner", "radar", "autopilot", "charger", "keep", "remote" }) do
   local path = "/maxim/" .. name .. ".lua"
   if not fs.exists(path) and fs.exists(path .. ".tmp") then fs.rename(path .. ".tmp", path) end -- power cut while swapping: the new file is complete
   if name ~= "version" and name ~= "boot" then
     local f = io.open(path, "rb")
     local tail = f and f:seek("end", -9) and f:read(9)
     if f then f:close() end
-    if tail ~= "return M\n" or not loadfile(path) then
+    if tail ~= (name == "digger" and "return 0\n" or "return M\n") or not loadfile(path) then
       print("Repairing " .. path .. ", leave the floppy in...")
       local ok, upd = pcall(require, "updater")
       local done, err = false, "Then run its deploy.lua"
@@ -35,6 +35,7 @@ for _, name in ipairs({ "version", "boot", "updater", "ui", "sound", "net", "sta
         io.stderr:write(path .. " is damaged.\n" .. tostring(err) .. "\nInsert the update floppy and type: reboot\n")
         return
       end
+      if name == "digger" then computer.shutdown(true) end -- (what runs now is the damaged one)
     end
   end
 end
@@ -426,7 +427,7 @@ local function runTask(task)
     return checkService(tx, ty, tz)
   end
 
-  if nav.hasGeolyzer() and not nav.isCompassCalibrated() then
+  if not nav.isCompassCalibrated() then
     nav.calibrateCompassByMove()
     if nav.eyes() then saveCheckpoint() end -- known from now on, also after a power cut
   end
@@ -464,7 +465,6 @@ local function runTask(task)
 
   while true do
     miner.survey(task, det)
-    if nav.compassYaw() then tools.eastWest = nav.compassYaw() % 2 end
     local bad = tools.eastWest and { [tools.eastWest == 0 and "x" or "z"] = miner.quick } -- fast tools dig best to the north and south
     plan = tasks.buildScanPlan(task, det, nav.pos.x, nav.pos.z, nav.dir, job.laneIdx > 0 and job.planKey or nil, bad)
     job.planKey = plan.key
@@ -516,7 +516,7 @@ local function runQueue(isFresh)
   if #job.queue == 0 then return end
   if isFresh then for _, t in ipairs(job.queue) do t.shift = nil end end -- new place, new ground
   tools.inspectEquipped(); tools.scanInventory() -- they may have been put in after the start
-  if isFresh then nav.setPose(0, 0, 0, 0); job.atHome = true; charger.prepare(job, isFresh == "local") end
+  if isFresh then nav.startHere(); job.atHome = true; charger.prepare(job, isFresh == "local") end
   nav.moveCost = job.moveCost or nav.moveCost
   nav.thrift, lastDug = 1, nil
   nav.reserve = charger.reserve(job)
@@ -550,7 +550,7 @@ local function runQueue(isFresh)
       nav.releaseRadar()
       local act = waitPausedModal()
       if act == "resume" then sound.taskStart()
-      elseif act == "fresh" then nav.setPose(0, 0, 0, 0); job.atHome = true; job.active = true; saveCheckpoint(); sound.taskStart()
+      elseif act == "fresh" then nav.startHere(); job.atHome = true; job.active = true; saveCheckpoint(); sound.taskStart()
       else return end
     elseif res ~= "done" then
       nav.releaseRadar()
@@ -573,12 +573,13 @@ local function runQueue(isFresh)
   sendTelem("IDLE", true)
 end
 
+local KEEP_PATH = "/maxim/digger_keep.lua" -- what goes into the chest (loot.lua, keep.lua)
 local function showToolsScreen()
   local sel = 1
   while true do
     ensureRemoteLoaded(true)
     local isPaired = remote and remote.isPaired()
-    local actions = { isPaired and ("UNPAIR (" .. remote.baseName() .. ")") or "CONNECT TO COMPLEX", "RESCAN TOOLS", "SWAP TOOL", "DUMP TO CHEST", "CHARGER", "CHECK UPDATE", "BACK" }
+    local actions = { isPaired and ("UNPAIR (" .. remote.baseName() .. ")") or "CONNECT TO COMPLEX", "RESCAN TOOLS", "SWAP TOOL", "KEEP LIST", "DUMP TO CHEST", "CHARGER", "CHECK UPDATE" }
     local w, h = ui.size()
     ui.header("SYSTEM & LINK", string.format("BAT:%3d%%", ui.batteryPct()))
     ui.box(1, 2, w, h - 3, "HARDWARE")
@@ -610,10 +611,14 @@ local function showToolsScreen()
         else remote.runPairing() end
       elseif sel == 2 then tools.inspectEquipped(); tools.scanInventory()
       elseif sel == 3 then tools.swapAlternate(cfg.minToolDurability)
-      elseif sel == 4 then nav.dumpToChest()
-      elseif sel == 5 then loadCharger(); charger.screen()
-      elseif sel == 6 then checkMediaUpdate(true)
-      else return end
+      elseif sel == 4 then
+        computer.freeMemory()
+        local res = require("keep").screen(ui, sound, loot, function() return stateStore.save(KEEP_PATH, { types = loot.types, ids = loot.ids }) end, function() sendTelem("IDLE", false) end)
+        package.loaded["keep"] = nil
+        if res then return end
+      elseif sel == 5 then nav.dumpToChest()
+      elseif sel == 6 then loadCharger(); charger.screen()
+      elseif sel == 7 then checkMediaUpdate(true) end
     end
   end
 end
@@ -696,7 +701,7 @@ local function mainMenu()
     table.insert(fields, { key = "startY", label = "Start Y",    val = string.format("< %3d >", draft.startY) })
     table.insert(fields, { key = "origin", label = "Origin",     val = "< " .. tasks.originLabel(draft.origin) .. " >" })
     table.insert(fields, { key = "aoe",    label = "Tool AoE",   val = (draft.aoeMode == "auto") and string.format("< AUTO (%dx%d) >", det, det) or ("< " .. string.upper(draft.aoeMode) .. " >") })
-    table.insert(fields, { key = "trash",  label = "Keep Loot",  val = draft.trashJunk and "< ORES ONLY >" or "< EVERYTHING >" })
+    table.insert(fields, { key = "trash",  label = "Keep Loot",  val = draft.trashJunk and (loot.isDefault() and "< ORES ONLY >" or "< KEEP LIST >") or "< EVERYTHING >" })
 
     local actionRow = #fields + 1
     if sel > actionRow then sel = actionRow end
@@ -751,6 +756,7 @@ local function main()
   ui.setBuildLabel(getLocalVersionLabel())
   tools.init(); tools.setMinDurability(cfg.minToolDurability); nav.init(cfg, tools)
   loot.init(cfg, tools, function(name) addLog("Kept unknown: " .. name); sound.note() end)
+  loot.setKeep(stateStore.load(KEEP_PATH))
   nav.onPlace = loot.used
   chargerHooks = {
     log = addLog, save = saveCheckpoint, popCmd = popRemoteCmd,
@@ -795,3 +801,4 @@ if not ok then
   ui.setMessageHandler(nil); ui.cleanup()
   io.stderr:write("SYSTEM FAULT:\n" .. tostring(err) .. "\n")
 end
+return 0

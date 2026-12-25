@@ -116,7 +116,7 @@ if P.terrain == "wild" then -- hilly forest floor: moss, trees, slopes up to 5 b
       if math.abs(x) + math.abs(z) <= 1 then top = -1 end
       local moss = math.sin(x * 0.5 + f3) + math.sin(z * 0.45) > 0
       for y = -1, top + 1, -1 do set(x, y, z, false) end
-      for y = top, top - 3, -1 do set(x, y, z, moss and y > top - 2 and "moss" or y == top and "grass" or y > top - 3 and "dirt" or "stone") end
+      for y = top, math.max(top - 3, P.bedrock and 5 - depth or -999), -1 do set(x, y, z, moss and y > top - 2 and "moss" or y == top and "grass" or y > top - 3 and "dirt" or "stone") end
     end
   end
   for _ = 1, math.floor((b.maxX - b.minX + 1) * (b.maxZ - b.minZ + 1) / 40) do -- trees standing in the hollows, crowns at dock level
@@ -253,7 +253,7 @@ function comp.move(side)
     S.tries = (S.tries or 0) + 1
     if S.tries % P.mob < 26 and S.tries > P.mob then tick(1); return nil, "entity" end
   end
-  if not passable(k) then S.blockedMoves = S.blockedMoves + 1; tick(10, 0.2); return nil, "solid" end
+  if not passable(k) then S.blockedMoves = S.blockedMoves + 1; S.refusing = true; tick(10, 0.2); S.refusing = nil; return nil, "solid" end
   if dy >= 0 and not (adj(R.x, R.y, R.z) or adj(nx, ny, nz) or near(R.x, R.y, R.z)) then
     S.hoverFail = S.hoverFail + 1; S.refusing = true; tick(10, 0.2); S.refusing = nil; return nil, "impossible move"
   end
@@ -422,6 +422,10 @@ function comp.drop(side)
   if st and not st.tool then
     slots[R.sel] = nil
     local home, good = R.x == 0 and R.y == 0 and R.z == 0 and side == 3 and R.d == 2, USEFUL[st.item] -- (the chest is behind the dock)
+    if P.saved then -- P.keep = the robot's keep list, P.saved = the items that have to go home because of it
+      if P.saved[st.item] ~= nil then good = P.saved[st.item] end
+      if home and P.saved[st.item] then S.savedHome = (S.savedHome or 0) + st.n end
+    end
     local f = home and (good and "chestUseful" or st.item == "modgeo:oil_bed" and "chestUnknown" or "chestJunk") or (good and "thrownUseful" or "thrownJunk")
     if P.noThrow and not home then S.refused = (S.refused or 0) + 1; slots[R.sel] = st; tick(12); return true end -- a server that forbids it gives the items back
     S[f] = (S[f] or 0) + st.n
@@ -591,7 +595,7 @@ local fsys = {
 local function open(p, mode)
   if mode == "rb" then -- the start check reads the last bytes of every program file
     local n = p:match("^/maxim/(%a+)%.lua$")
-    local src = P.files[n] or n and "return M\n"
+    local src = P.files[n == "digger" and "main" or n] or n and "return M\n"
     return src and { seek = function() return true end, read = function() return src:sub(-9) end, close = function() end } or nil
   end
   if mode == "r" then if not disk[p] then return nil end return { read = function() return disk[p] end, close = function() end } end
@@ -608,6 +612,7 @@ if CH then
   if P.onBlock then set(CH[1], CH[2], CH[3], "stone") end -- the saved spot is the charger block itself
   if not P.nav then P.job.world = { x = 1000, y = 64, z = -200, dir = yaw } end
 end
+if P.keep then disk["/maxim/digger_keep.lua"] = "return " .. ser(P.keep) end
 if P.job then disk["/maxim/digger_state.lua"] = "return " .. ser(P.job) end
 local loaded = {
   robot = robot, component = component, computer = computer, sides = { down = 0, up = 1, back = 2, front = 3, right = 4, left = 5 }, os = env.os,

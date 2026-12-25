@@ -219,7 +219,7 @@ local function promptRemoteTaskModal(ui, sound, unit, sendCmdFn)
     table.insert(fields, { key = "startY", label = "Start Y",    val = string.format("< %3d >", draft.startY) })
     table.insert(fields, { key = "origin", label = "Origin",     val = "< " .. tasks.originLabel(draft.origin) .. " >" })
     table.insert(fields, { key = "aoe",    label = "Tool AoE",   val = "< " .. string.upper(draft.aoeMode) .. " >" })
-    table.insert(fields, { key = "trash",  label = "Keep Loot",  val = draft.trashJunk and "< ORES ONLY >" or "< EVERYTHING >" })
+    table.insert(fields, { key = "trash",  label = "Keep Loot",  val = draft.trashJunk and "< ORES + LIST >" or "< EVERYTHING >" })
 
     local actionRow = #fields + 1
     if sel > actionRow then sel = actionRow end

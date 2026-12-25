@@ -59,22 +59,13 @@ end
 local function askCoords(title, lines, withDir)
   local text = ""
   while true do
-    local w, h = ui.size()
-    ui.header(title, "")
-    ui.box(1, 2, w, h - 3, "F3 COORDINATES")
-    for i = 1, #lines do ui.text(3, 3 + i, lines[i], false, w - 4) end
-    ui.text(3, 5 + #lines, "> " .. text .. "_", true, w - 4)
-    ui.footer(withDir and "Example: 120 64 -35 E" or "Example: 120 64 -35", "[Ent]OK [Esc]Cancel")
-    local k = ui.waitKey(nil, true)
-    if k == "esc" then return nil end
-    if k == "back" then text = text:sub(1, -2)
-    elseif k == "enter" then
-      local x, y, z, d = text:upper():match("^%s*(%-?%d+)[%s,/]+(%-?%d+)[%s,/]+(%-?%d+)%s*([NESW]?)")
-      if x and (d ~= "" or not withDir) then
-        return { x = tonumber(x), y = tonumber(y), z = tonumber(z), dir = DIR_OF[d] }
-      end
-      sound.alert()
-    elseif k and #k == 1 and #text < 30 then text = text .. k end
+    text = ui.prompt(title, "F3 COORDINATES", lines, withDir and "Example: 120 64 -35 E" or "Example: 120 64 -35", text, 30)
+    if not text then return nil end
+    local x, y, z, d = text:upper():match("^%s*(%-?%d+)[%s,/]+(%-?%d+)[%s,/]+(%-?%d+)%s*([NESW]?)")
+    if x and (d ~= "" or not withDir) then
+      return { x = tonumber(x), y = tonumber(y), z = tonumber(z), dir = DIR_OF[d] }
+    end
+    sound.alert()
   end
 end
 
@@ -266,16 +257,9 @@ function M.drawTest(job, state, stepsLeft)
   ui.footer("Never breaks blocks", "[H]Stop")
 end
 
--- "Here" becomes 0,0,0 looking to +X; the compass is turned along
-local function resetPose()
-  local yaw, dir = nav.compassYaw(), nav.dir
-  nav.setPose(0, 0, 0, 0)
-  if yaw then nav.setCompassYaw((yaw + dir) % 4) end
-end
-
 local function testFlight()
   local job = { test = true }
-  resetPose()
+  nav.startHere()
   local ok, why = locateDock(job, true)
   if not ok then
     sound.alert(); ui.modal("NO TEST FLIGHT", { why .. "." }, { "OK" })
@@ -299,7 +283,7 @@ local function testFlight()
     ok, why = flyHome(job, false)
     if not ok then sound.alert(); ui.modal("NO WAY BACK", { "Reason: " .. tostring(why) .. "." }, { "OK" }) end
   end
-  resetPose()
+  nav.startHere()
   ui.light(false)
 end
 

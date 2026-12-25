@@ -4,8 +4,9 @@
 --   * a hammer/excavator always digs 3x3 when it suits the centre block. Shift does NOT help: the robot lets go of it
 --     before the block breaks. The only ways to take one single block are a 1x1 tool or the hammer on soft ground.
 --   * a fast tool (Efficiency) breaks soft blocks at once, inside the click. The robot's fake player still looks south
---     then, whatever the robot faces: a swing to the east or west cuts lengthwise, 3 long, 3 high and only 1 wide. North,
---     south, up and down are right, and so is every block that takes longer. See M.lengthwise().
+--     then, whatever the robot faces: a swing to the east or west would cut lengthwise, 3 long, 3 high and only 1 wide.
+--     North, south, up and down are right, and so is every block that takes longer. So the robot holds Shift to the east
+--     and west (strike): what breaks at once is then just the one block, and everything else a true 3x3. See M.thin().
 --   * a tool that does not suit the centre block takes only that one, ~8x slower; an excavator cannot break rock at all.
 --   * CoFH tools go by the block's material, which no component reports (harvestTool may be missing or wrong on mod
 --     blocks). The swing time gives it away; what was learned per block is kept on disk.
@@ -42,6 +43,7 @@ M.worn = nil                -- "soft" | "stone": this tool is on board but worn 
 local toolSlots = {}        -- slot -> { kind, aoe, name, label, damage, maxDamage }
 local once = {}             -- tool kind -> { breaks this hardness at once, needs longer for this one, the same by the time a swing took }
 M.swings = 0
+M.heading = function() return 0 end -- the direction the robot faces (nav.lua)
 M.eastWest = nil            -- robot directions 0/2 (0) or 1/3 (1) are the world's east and west (nil = not known yet)
 
 local STONE_PATTERNS = {
@@ -514,20 +516,26 @@ end
 -- What the scanner calls "hardness" is all it can see. The blocks identified so far tell what a hardness means.
 local classes = { { 0.5, "soft" }, { 0.6, "soft" }, { 1.5, "stone" }, { 3, "stone" } } -- { hardness, kind, doubt }
 
+-- Second result: a block of the other kind could look like this too
 local function classOf(h, tol)
   local best, bd = nil, tol
   for i = 1, #classes do
     local d = math.abs(classes[i][1] - h)
     if d <= bd then best, bd = classes[i], d end
   end
-  return best
+  if best then
+    for i = 1, #classes do
+      if classes[i][2] ~= best[2] and math.abs(classes[i][1] - h) <= tol then return best, true end
+    end
+  end
+  return best, false
 end
 
 -- Most likely kind of a block the scanner saw, its hardness, and is that good enough to swing at it? (No: a hardness never
--- met before, or one that needed another tool last time.) tol = scan noise at that distance
+-- met before, or one that needed another tool last time. "two" = yes, but another kind fits as well.) tol = scan noise at that distance
 function M.kindOf(h, tol)
-  local c = classOf(h, tol)
-  if c then return c[2], c[1], not c[3] end
+  local c, two = classOf(h, tol)
+  if c then return c[2], c[1], not c[3] and (two and "two" or true) end
   return h < 1.05 and "soft" or "stone", h, false
 end
 
@@ -557,13 +565,14 @@ local SWING = { [sides.front] = robot.swing, [sides.up] = robot.swingUp, [sides.
 M.onLearn = nil -- function(info, kind): a mod block turned out to need another tool
 function M.setMinDurability(d) minDur = d or minDur end
 
--- Does a 3x3 swing at the front in direction d cut lengthwise instead of across? h = hardness of the middle block (the
--- scanner is off by up to 0.07), unsure = its kind is not certain.
+-- Does a swing at the front in direction d take less than the 3x3: just the middle block (or lengthwise, as long as the
+-- robot does not know where east is)? h = hardness of the middle block (the scanner is off by up to 0.07), unsure = its
+-- kind is not certain.
 -- true | false | nil = cannot tell yet: the next swing of that sort shows it (learnCut)
-function M.lengthwise(d, kind, h, unsure)
+function M.thin(d, kind, h, unsure)
   if M.eastWest and d % 2 ~= M.eastWest or h and h > 10 then return false end
   if unsure then
-    local a, b = M.lengthwise(d, "soft", h or 0.4), M.lengthwise(d, "stone", h or 0.4)
+    local a, b = M.thin(d, "soft", h or 0.4), M.thin(d, "stone", h or 0.4)
     if a == b and (h or a == false) then return a end
     return nil
   end
@@ -585,7 +594,7 @@ function M.atOnce(kind, h)
   return o and o[1] and h <= o[1] + 0.05 or nil
 end
 
--- What a swing in direction d has shown: long = it cut lengthwise. The number of items may be right by chance, so three
+-- What a swing in direction d has shown: long = it took less than the 3x3. The number of items may be right by chance, so three
 -- swings in a row have to say the same before anything changes.
 function M.learnCut(d, kind, h, long)
   kind = currentUniversal and "stone" or kind
@@ -593,8 +602,8 @@ function M.learnCut(d, kind, h, long)
   if long and M.eastWest and M.eastWest ~= d % 2 then return end
   local o = once[kind] or {}
   once[kind] = o
-  local v = o.votes or 0 -- > 0: this many swings said lengthwise, < 0: across; o.at = the hardness they were about
-  if M.lengthwise(d, kind, h) == long then -- as expected. Is it a contradiction to those votes?
+  local v = o.votes or 0 -- > 0: this many swings said less, < 0: across; o.at = the hardness they were about
+  if M.thin(d, kind, h) == long then -- as expected. Is it a contradiction to those votes?
     if v > 0 and not long and h <= o.at or v < 0 and long and h >= o.at then o.votes = 0 end
     return
   end
@@ -630,7 +639,7 @@ function M.strike(side, h, sure, single)
       h = info.hardness
     end
   elseif h then kind = M.kindOf(h, 0.05) end
-  local shift = nil
+  local shift = side == sides.front and M.eastWest and M.heading() % 2 == M.eastWest -- never lengthwise
   if single and (kind == "soft" or kind == "stone" or not kind) then -- (not kind: no scanner)
     if kind and M.atOnce(kind, h) and M.equipKind(kind, minDur) then shift = true -- broken before the robot lets go of Shift
     elseif kind and M.hasKind(kind, minDur, 1) then M.equipKind(kind, minDur, 1)
@@ -654,7 +663,7 @@ function M.strike(side, h, sure, single)
         once[c][3] = h / math.max(1, math.floor(dt * 20 + 0.5) - 3)
         if once[c][1] and once[c][1] >= h then once[c][1] = nil end
       end
-      if shift and got > 1 and currentAoe == 3 and once[kind] then once[kind][1] = nil end -- not at once after all
+      if single and shift and got > 1 and currentAoe == 3 and once[kind] then once[kind][1] = nil end -- not at once after all
       if single then suited = nil
       elseif info and suited == false then
         local k = M.learnMiss(info)

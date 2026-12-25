@@ -60,6 +60,7 @@ end
 
 function M.init(config, toolsMod)
   cfg, tools = config, toolsMod
+  tools.heading = function() return M.dir end
   invSize = robot.inventorySize() or 16
   geo = component.isAvailable("geolyzer") and component.geolyzer or nil
   radar = nil
@@ -68,18 +69,26 @@ end
 function M.hasGeolyzer() return geo ~= nil end
 function M.isCompassCalibrated() return radar ~= nil and radar.isCalibrated() end
 function M.compassYaw() return radar and radar.yaw() or nil end
-function M.setCompassYaw(yaw) local r = yaw and getRadar(); if r then r.setYaw(yaw) end end
+-- The compass also tells the tools where east and west are: they must never swing there without Shift (tools.strike)
+local function found(ok)
+  local yaw = M.compassYaw()
+  if yaw then tools.eastWest = yaw % 2 end
+  return ok
+end
+function M.setCompassYaw(yaw) local r = yaw and getRadar(); if r then r.setYaw(yaw); found() end end
 function M.calibrateCompassByMove()
   local r = getRadar()
-  if not r then return false end
-  if not r.isCalibrated() and component.isAvailable("navigation") then -- a Navigation Upgrade knows it without a test move
+  if not (r and r.isCalibrated()) and component.isAvailable("navigation") then -- a Navigation Upgrade knows it without a test move
     local ok, f = pcall(component.navigation.getFacing)
     local d = ok and ({ [5] = 0, [3] = 1, [4] = 2, [2] = 3 })[f]
-    if d then r.setYaw((d - M.dir) % 4) end
+    if d then
+      tools.eastWest = (d - M.dir) % 2
+      if r then r.setYaw((d - M.dir) % 4) end
+    end
   end
-  return r.calibrateCompassByMove()
+  return r ~= nil and found(r.calibrateCompassByMove())
 end
-function M.calibrateCompass() local r = getRadar(); return r and r.calibrateCompass() end -- (from the walls around)
+function M.calibrateCompass() local r = getRadar(); return r and found(r.calibrateCompass()) end -- (from the walls around)
 function M.eyes() return M.isCompassCalibrated() and radar or nil end -- scanner module, once it knows its direction
 
 -- Digging is allowed inside the task, down to the lowest row of the current layer (a quarry may go deeper on its way)
@@ -125,6 +134,14 @@ function M.setPose(x, y, z, dir)
   M.pos.x, M.pos.y, M.pos.z = x or 0, y or 0, z or 0
   M.dir = (dir or 0) % 4
   trail = {}
+end
+
+-- "Here" becomes 0,0,0 looking to +X; the compass is turned along
+function M.startHere()
+  local yaw, d = M.compassYaw(), M.dir
+  M.setPose(0, 0, 0, 0)
+  if tools.eastWest then tools.eastWest = (tools.eastWest + d) % 2 end
+  if yaw then M.setCompassYaw((yaw + d) % 4) end
 end
 
 function M.getPose() return { x = M.pos.x, y = M.pos.y, z = M.pos.z, dir = M.dir } end
@@ -199,10 +216,10 @@ local function dig(side, x, y, z)
   local alongZ = side == sides.front and not alongX
   local rimX, rimZ = x <= b.minX or x >= b.maxX, z <= b.minZ or z >= b.maxZ
   local out = not alongX and rimX or not alongZ and rimZ or side == sides.front and (y <= zone.low or y >= zone.yMax)
-  local long = (alongX and rimX or alongZ and rimZ) and tools.lengthwise(M.dir, nil, nil, true) ~= false -- (a fast tool cuts soft blocks lengthwise)
+  local long = not tools.eastWest and (alongX and rimX or alongZ and rimZ) and tools.thin(M.dir, nil, nil, true) ~= false -- (it might cut lengthwise)
   if out or long then
     r, got = tools.strike(side, h, false, true) -- at the rim of the task a 3x3 swing would reach out of it: just this block
-    if r == "edge" and M.strict and (out or tools.lengthwise(M.dir, got) ~= false) then return r end
+    if r == "edge" and M.strict and (out or tools.thin(M.dir, got) ~= false) then return r end
   end
   if not r or r == "edge" then r, got = tools.strike(side, h, false) end -- (no tool for that: getting through comes first)
   if r == "dug" then

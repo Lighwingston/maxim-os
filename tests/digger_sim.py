@@ -26,7 +26,7 @@ def run(sc):
     task = dict(mode=mode, width=w, length=l, height=h, startY=sc.pop("startY", 0), vertical=vert, origin=origin,
                 aoeMode=sc.pop("aoe", "auto"), stepY=3, trashJunk=sc.pop("trash", True))
     job = dict(queue=[task], activeIdx=1, passIdx=1, laneIdx=0, stepIdx=0, trips=0, blocksDug=0, active=True, atHome=True)
-    files = {n: (src / "digger" / f"{n}.lua").read_text(encoding="utf-8") for n in ("config", "tools", "tasks", "nav", "radar", "state", "main", "loot", "charger", "miner") if (src / "digger" / f"{n}.lua").exists()}
+    files = {n: (src / "digger" / f"{n}.lua").read_text(encoding="utf-8") for n in ("config", "tools", "tasks", "nav", "radar", "state", "main", "loot", "keep", "charger", "miner") if (src / "digger" / f"{n}.lua").exists()}
     if (src / "lib/autopilot.lua").exists(): files["autopilot"] = (src / "lib/autopilot.lua").read_text(encoding="utf-8")
     files["sound"] = (src / "lib/sound.lua").read_text(encoding="utf-8")
     p = dict(seed=1, terrain="normal", geo=True, tools=["hammer", "excavator"], slots=32, bedrock=mode == "quarry", yaw=1)
@@ -142,10 +142,17 @@ def stress():
     # What is thrown out comes back, or the server does not allow throwing
     for i, (n, o) in enumerate([("merges", dict(back="merge")), ("merges into 127", dict(back="merge", stackMax=127)), ("all of it", dict(back="all")), ("not allowed", dict(noThrow=True, junkHome=True))]):
         for sl in (16, 48): add(f"junk comes back: {n}, {sl} slots", w=14, l=13, depth=30, slots=sl, seed=720 + i, yaw=i, speed=(8, 34)[sl == 48], **o)
+    # The keep list of the robot: an id, one variant of a block, a whole type, and nothing but the ids
+    std, cob, dirt, grav = dict(ore=True, other=True), "minecraft:cobblestone", "minecraft:dirt", "minecraft:gravel"
+    for i, (n, keep, saved) in enumerate([("one id", dict(types=std, ids=[cob]), {cob: True}), ("a name of any mod", dict(types=std, ids=["dirt"]), {dirt: True}), ("a whole mod", dict(types=std, ids=["minecraft:*"]), {cob: True, dirt: True, grav: True}),
+            ("type stone", dict(types=dict(std, stone=True), ids=[]), {cob: True, "granite": True}), ("type soil", dict(types=dict(std, soil=True), ids=[]), {dirt: True, grav: True}),
+            ("only the ids", dict(types={}, ids=["minecraft:iron_ore"]), {"minecraft:iron_ore": True, "minecraft:coal": False, "thermalfoundation:ore": False})]):
+        add(f"keep list: {n}", w=14, l=11, depth=30, slots=(16, 32)[i % 2], keep=keep, saved=saved, yaw=i % 4, speed=(8, 34)[i % 2], seed=760 + i)
     # Fast tools break soft blocks (Efficiency III = 18, V = 34) or stone too (VI = 45) at once: to the east and west they
-    # cut lengthwise. plain = the robot cannot see how fast the tool is and has to find out
+    # would cut lengthwise without Shift. plain = the robot cannot see how fast the tool is and has to find out
     for i, (n, o) in enumerate(out[::2]): add(f"{n}, fast", **{**o, "speed": (34, 18, 45)[i % 3]})
-    for i, t in enumerate(["normal", "wild", "plain", "nether"] * 2): add(f"unknown speed {t} #{i}", w=16 - i, l=11 + i, depth=22, terrain=t, yaw=i % 4, speed=(34, 45)[i // 4], plain=True, seed=740 + i, findOut=True)
+    for i, t in enumerate(["normal", "wild", "plain", "nether"] * 2): add(f"unknown speed {t} #{i}", w=16 - i, l=11 + i, depth=22, terrain=t, yaw=i % 4, speed=(34, 45)[i // 4], plain=True, seed=740 + i)
+    for i in range(4): add(f"no geo, Navigation Upgrade, fast, yaw{i}", w=12, l=15, depth=22, geo=False, nav=True, loose=True, yaw=i, speed=(34, 18)[i % 2], seed=750 + i)
     return out
 
 def r_tools(o): return o.get("tools", ["hammer", "excavator"])
@@ -156,13 +163,13 @@ def problems(o, r):
     if not r["home"]: bad.append("NOT HOME")
     # a dock in the corner of a solid block: the very first swing cannot stay inside without a 1x1 tool
     # without a scanner the way home may be blocked by something nobody knew about
-    # (known limit: a block seen from far away may be softer than it looked, and a fast tool then cuts lengthwise once)
-    if r["outOfBounds"] <= (20 if o.get("findOut") else 4 if o.get("speed", 8) > 15 else 0): pass
-    elif r["outOfBounds"] - (0 if r["geo"] else r.get("oobHome", 0)) > (5 if o.get("solidUp") else 0) and not (o.get("wider") and r.get("asked")): bad.append(f"OUT OF BOUNDS {r['outOfBounds']}")
+    if r["outOfBounds"] - (0 if r["geo"] else r.get("oobHome", 0)) > (5 if o.get("solidUp") else 0) and not (o.get("wider") and r.get("asked")): bad.append(f"OUT OF BOUNDS {r['outOfBounds']}")
     if r.get("asked") and min(o.get("w", 16), o.get("l", 16)) > 2 and not (o.get("mode") == "room" and o.get("h", 9) < 3) and not o.get("aoe") and not o.get("wear"): bad.append("ASKED FOR A PICKAXE")
     if r.get("thrown", 0) > 60 + r["dug"] / (15 if o.get("slots") == 16 else 25): bad.append(f"THREW {r['thrown']} STACKS FOR {r['dug']} BLOCKS")
+    if r.get("turned", 0) > (0 if r["geo"] or o.get("nav") else 6): bad.append(f"{r['turned']} THIN SLICES") # 3 long, 1 wide, instead of a 3x3
     if r["lost"] > (30 if o.get("back") else 0): bad.append(f"ITEMS LOST {r['lost']}")
     if r.get("err"): bad.append(str(r["err"])[:300])
+    if o.get("saved") and not r.get("savedHome"): bad.append("KEEP LIST: NOTHING CAME HOME")
     if r.get("thrownUseful"): bad.append(f"THREW AWAY {r['thrownUseful']} useful")
     if o.get("trash", True) and not o.get("junkHome") and r.get("chestJunk", 0) > 8: bad.append(f"JUNK IN CHEST {r['chestJunk']}")
     if o.get("sealed"): return bad

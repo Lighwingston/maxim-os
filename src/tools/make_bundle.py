@@ -22,6 +22,7 @@ DIGGER_FILES = COMMON_FILES + [
     ("digger/tools.lua", "/maxim/tools.lua"),
     ("lib/autopilot.lua", "/maxim/autopilot.lua"),
     ("digger/loot.lua", "/maxim/loot.lua"),
+    ("digger/keep.lua", "/maxim/keep.lua"),
     ("digger/charger.lua", "/maxim/charger.lua"),
     ("digger/radar.lua", "/maxim/radar.lua"),
     ("digger/nav.lua", "/maxim/nav.lua"),

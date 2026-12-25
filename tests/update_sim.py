@@ -192,7 +192,7 @@ def fault(args):
     return None
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--jar"); a = ap.parse_args()
+    ap = argparse.ArgumentParser(); ap.add_argument("--jar"); ap.add_argument("--jobs", type=int, default=8); a = ap.parse_args()
     jar = a.jar or (glob.glob(JARS) or sys.exit("OpenComputers jar not found, use --jar"))[0]
     J, now = openos(jar), sources(); prev, first = sources("66ab7ba"), sources("09a0fce")
     new, fails = installed(now, "digger"), 0
@@ -223,7 +223,9 @@ def main():
         r = s.drive("aaa", 1024, {**half, **JOB}, extra=OPENOS); r.extra = r.extra + 1024 * 1024 - r.used() - 3000
         a1 = pair(s.W.boot(r, f, True).start()); a2 = pair(s.W.boot(r, f, True).start()); check("damaged robot with a full disk says so", a2[0] == "stopped" and "Disk full" in a2[1], a2[1])
         before = content(r); st = pair(s.W.boot(r, f, True).run("/mnt/fff/deploy.lua")); check("deploy.lua on a full disk changes nothing", content(r) == before and "Disk full" in s.out().split("DEPLOY")[-1], s.out()[-60:])
-        r.extra = OPENOS; a1 = pair(s.W.boot(r, f, True).start()); check("after making room it repairs itself", a1[0] == "started" and same(r, new), a1)
+        r.extra = OPENOS; a1 = pair(s.W.boot(r, f, True).start())
+        if a1[0] == "reboot": a1 = pair(s.W.boot(r, f, True).start()) # (the main program itself was cut off)
+        check("after making room it repairs itself", a1[0] == "started" and same(r, new), a1)
         # Bad line
         s.W.online = True; s.broken = 2; f2 = s.drive("fff", 512, {}, True); f2.files["maxim/version.lua"] = None
         st = pair(s.W.boot(pc, f2, False).text("local u = dofile('/maxim/updater.lua'); print(u.download(nil, nil, '/mnt/fff', false, function() end))")); check("cut off downloads are repeated", same(f2, installed(now)), st)
@@ -232,7 +234,7 @@ def main():
     s = Sim(J, now); r = s.drive("aaa", 1024, {**installed(older, "digger"), **JOB}, extra=OPENOS); f = s.drive("fff", 512, installed(now), True)
     for _ in range(2): s.W.boot(r, f, True).start()
     jobs = [(J, now, older, k, i, "53") for k in ("pull", "cut") for i in range(1, s.W.ops + 1)]
-    with cf.ProcessPoolExecutor(8) as ex: bad = [x for x in ex.map(fault, jobs, chunksize=40) if x]
+    with cf.ProcessPoolExecutor(a.jobs) as ex: bad = [x for x in ex.map(fault, jobs, chunksize=40) if x]
     check(f"{len(jobs)} updates with the floppy taken out or a power cut", not bad, bad[:3] and f"{len(bad)} bad, e.g. {bad[:3]}")
     print("ALL OK" if not fails else f"{fails} FAILED"); return fails
 

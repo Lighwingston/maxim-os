@@ -271,7 +271,7 @@ function M.batteryPct()
 end
 
 local function inputFilter(ev, _, arg1)
-  if ev == "key_down" or ev == "touch" then return true end
+  if ev == "key_down" or ev == "touch" or ev == "clipboard" then return true end
   if ev == "component_added" and arg1 == "filesystem" then return true end
   if msgHandler and ev == "modem_message" then return true end
   return false
@@ -300,6 +300,8 @@ function M.waitKey(timeout, textMode)
       if timeout == 0 then return nil end
     elseif ev == "component_added" then
       return "media_added"
+    elseif ev == "clipboard" then
+      if textMode then return "paste", tostring(p2 or "") end
     elseif ev == "touch" then
       return "touch", math.floor(p2 or 0), math.floor(p3 or 0)
     elseif ev == "key_down" then
@@ -327,6 +329,23 @@ function M.waitKey(timeout, textMode)
       end
       return nil
     end
+  end
+end
+
+-- One line of text, typed or pasted. text = what is there already. Returns the text, or nil after Esc
+function M.prompt(title, boxTitle, lines, hint, text, maxLen)
+  while true do
+    M.header(title, "")
+    M.box(1, 2, screenW, screenH - 3, boxTitle)
+    for i = 1, #lines do M.text(3, 3 + i, lines[i], false, screenW - 4) end
+    M.text(3, 5 + #lines, "> " .. text:sub(-(screenW - 8)) .. "_", true, screenW - 4) -- (a long one: its end)
+    M.footer(hint, "[Ent]OK [Esc]Cancel")
+    local k, pasted = M.waitKey(nil, true)
+    if k == "esc" then return nil
+    elseif k == "enter" then return text
+    elseif k == "back" then text = text:sub(1, -2)
+    elseif k == "paste" then text = (text .. pasted:gsub("%c", "")):sub(1, maxLen)
+    elseif k and #k == 1 and #text < maxLen then text = text .. k end
   end
 end
 

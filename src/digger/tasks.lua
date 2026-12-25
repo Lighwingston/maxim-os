@@ -163,13 +163,13 @@ local function buildSerpentine(b, aoe, key)
 end
 
 -- Transit + dig + turn time in ticks (move/turn = 10, 3x3 swing ~ 7, narrow cell ~ 4 swings).
--- slow = share of the ground that a fast tool would only cut lengthwise along these lanes (tools.lengthwise)
+-- slow = share of the ground where a fast tool takes only one block per swing along these lanes (tools.thin)
 local function variantCost(segs, x, z, dir, slow)
   local s1 = segs[1]
   local cost = (math.abs(s1.x1 - x) + math.abs(s1.z1 - z)) * 10
   if dir then local d = (s1.dir - dir) % 4; cost = cost + (d == 3 and 1 or d) * 10 end
   for i = 1, #segs do
-    cost = cost + segs[i].steps * (segs[i].wide and 17 + 9 * slow or 38)
+    cost = cost + segs[i].steps * (segs[i].wide and 17 + 17 * slow or 38)
     if i > 1 then cost = cost + 20 end
   end
   return cost
