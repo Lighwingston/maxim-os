@@ -50,9 +50,14 @@ function M.ready(job) return target(job) ~= nil end
 function M.reserve(job)
   if not M.ready(job) then return 0 end
   autopilot.STEP_ENERGY = math.max(26, nav.moveCost * 1.7) -- measured on this server
-  if job.chargeCost then return math.ceil(job.chargeCost * 2.1 + 1000) end
+  -- There and, if the charger cannot be reached, back again: twice the way. (What the robot keeps for the way out of the
+  -- pit comes on top, and most of that is still there when it gets to the dock.)
   local t = target(job)
-  return math.ceil(autopilot.estimate(job.world, { x = t[1], y = t[2], z = t[3] }) * 2.5 + 500)
+  t = { x = t[1], y = t[2], z = t[3] }
+  local steps = not job.chargeCost and autopilot.known(job.world.frame, job.world, t)
+  local cost = job.chargeCost or steps and steps * autopilot.STEP_ENERGY * 1.2 + 200
+  if cost then return math.ceil(cost * 1.8 + 600) end
+  return math.ceil(autopilot.estimate(job.world, t) * 1.8 + 500)
 end
 
 -------------------------------------------------------------------------------

@@ -282,6 +282,19 @@ local function loadMap(trip, from)
   trip.old = trip.count > 0
 end
 
+-- Steps of the proven route between two spots, in either direction (nil = never flown)
+function M.known(frame, a, b)
+  local f = io.open(MAP, "r")
+  if not f then return nil end
+  local head, route = f:read("*l"), f:read("*l") -- (the obstacles after that are not needed: RAM)
+  f:close()
+  local r, s, t = (route or ""):match("^R (%-?%d+) (%-?%d+) (%d+)$")
+  r, s = tonumber(r), tonumber(s)
+  if head ~= "F " .. frame or not r then return nil end
+  local ka, kb = keyOf(a.x, a.y, a.z), keyOf(b.x, b.y, b.z)
+  return (r == ka and s == kb or r == kb and s == ka) and #t or nil
+end
+
 local function saveMap(trip)
   local f = io.open(MAP, "w")
   if not f then return end

@@ -302,12 +302,14 @@ local function junkAtDock(task)
   nav.face(0)
   loot.mode = "chest" -- walls all around
 end
+local TOP_UP = 0.06 -- share of the battery that must be left for digging, or it flies to the charger while it is at the dock
 local FULL = math.max(2, cfg.minFreeSlots or 2) -- so few slots free = full (a swing rarely brings more than two new kinds)
 local function countOf(set) local n = 0; for _ in pairs(set) do n = n + 1 end return n end
 
 -- Home, empty the inventory, charge, check the tools. Ends at the dock: the miner picks the nearest work from there.
 local function performHomeService(task, plan, passInfo, reason)
   addLog("Home: " .. reason)
+  local wx, wy, wz = nav.pos.x, nav.pos.y, nav.pos.z -- where the work goes on
   drawTelemetry(task, plan, passInfo, "TO HOME")
   if reason == "Low battery" then
     lowUntil = ui.batteryPct() + 15; alarm()
@@ -335,12 +337,13 @@ local function performHomeService(task, plan, passInfo, reason)
   loot.reset()
   addLog("Dumped " .. dumped .. " stacks"); sound.arrived()
 
-  -- Top up on every visit (saves whole trips). Only a low battery waits for a charger that is not working.
+  -- Power at the dock: top up on every visit. A remote charger costs a flight, so on other visits (slots full, tool) it is
+  -- used only when the rest of the battery would not last for a good while. Only a low battery waits for a dead charger.
   local lastE, topUp = computer.energy(), true
   if reason == "Low battery" and not charger.ready(job) and fs.exists("/maxim/places.txt") then -- the dock could not be located at the start: try again
     loadCharger(); charger.prepare(job, false); nav.reserve = charger.reserve(job)
   end
-  if (reason == "Low battery" or ui.batteryPct() < 60) and charger.ready(job) then
+  if (reason == "Low battery" or nav.spare(wx, wy, wz) < computer.maxEnergy() * TOP_UP) and charger.ready(job) then
     os.sleep(1.5)
     if computer.energy() <= lastE then -- no charger at the dock: use the saved one
       local res = chargeTrip()
@@ -378,7 +381,8 @@ local function performHomeService(task, plan, passInfo, reason)
   end
 
   tools.worn = nil
-  while nav.freeSlots() <= FULL do -- (the same limit that sends it home, or it would come straight back for ever)
+  -- (the same limit that sends it home, or it would come straight back for ever; junk on board is thrown out in the pit)
+  while nav.freeSlots() + countOf(junk) <= FULL do
     drawTelemetry(task, plan, passInfo, "CHEST FULL")
     if alarmModal("CHEST FULL", { "Dump chest appears full.", "Empty chest, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
       return "abort"

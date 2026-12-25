@@ -629,6 +629,7 @@ function ui.text(_, _, str) -- telemetry line "Tool : ... St:<STATE>" tells whic
   local st = tostring(str):match("St:(.+)$")
   if st and st ~= phase then
     if S.red == false and energy < maxE * 0.17 then S.err = "LOW CHARGE WITHOUT RED LIGHT in " .. st end
+    if st == "TO CHARGER" then S.flights = (S.flights or "") .. string.format("%d%s ", math.floor(energy / maxE * 100), (S.why or "?"):sub(1, 1)) end -- "43L" = with 43 %, after "Low battery"
     if st == "TO CHARGER" then S.trips = (S.trips or 0) + 1; tripAt = tripAt or S.ticks; S.lowest = math.min(S.lowest or maxE, energy)
     elseif phase == "TO CHARGER" then S.arrive = math.min(S.arrive or maxE, math.floor(energy)) end
     if st == "CLEANUP" then -- what the lanes of this layer left standing
@@ -648,7 +649,7 @@ end
 local seenLog = {}
 function ui.dimText(_, _, str) -- robot's own log lines
   str = tostring(str)
-  if str:sub(1, 2) == "> " and not seenLog[str] then seenLog[str] = true; S.log[#S.log + 1] = str:sub(3) .. " @" .. R.x .. "," .. R.y .. "," .. R.z end
+  if str:sub(1, 2) == "> " and not seenLog[str] then seenLog[str] = true; S.why = str:match("Home: (.+)") or S.why; S.log[#S.log + 1] = str:sub(3) .. " @" .. R.x .. "," .. R.y .. "," .. R.z end
 end
 local finished, resumed = false, false
 local awayDone = false
@@ -712,7 +713,12 @@ local function open(p, mode)
     local src = P.files[n == "digger" and "main" or n] or n and "return M\n"
     return src and { seek = function() return true end, read = function() return src:sub(-9) end, close = function() end } or nil
   end
-  if mode == "r" then if not disk[p] then return nil end return { read = function() return disk[p] end, close = function() end } end
+  if mode == "r" then if not disk[p] then return nil end local at = 1; return { close = function() end, read = function(_, how)
+    if how ~= "*l" then return disk[p] end
+    local a, z = disk[p]:find("[^\n]*", at)
+    if at > #disk[p] then return nil end
+    at = z + 2; return disk[p]:sub(a, z)
+  end } end
   disk[p] = ""; if p:find("%.tmp$") then S.saves = (S.saves or 0) + 1 end
   return { write = function(_, s) disk[p] = disk[p] .. s end, flush = function() end, close = function() end }
 end

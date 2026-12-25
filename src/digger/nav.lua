@@ -119,6 +119,11 @@ function M.returnEnergyNeeded(x, y, z)
 end
 
 -- With a target: is there enough to go there first and home from there?
+-- Seen from the dock: how much energy can be spent on digging at (x, y, z) before the battery sends the robot home again?
+function M.spare(x, y, z)
+  local way = (math.abs(x) + math.abs(y) + math.abs(z)) * perBlock()
+  return computer.energy() - way - math.max(M.returnEnergyNeeded(x, y, z), computer.maxEnergy() * (cfg.lowEnergyPct or 18) / 100)
+end
 function M.needsLowEnergyReturn(tx, ty, tz)
   local maxE = computer.maxEnergy() or 1
   local curE = computer.energy() or 0

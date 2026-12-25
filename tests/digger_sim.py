@@ -173,6 +173,9 @@ def stress():
     for i, (n, o) in enumerate([("chest full", dict(chestMax=3, trash=False)), ("tools worn", dict(wearAll=4)), ("no power for 3 hours", dict(outFrom=6000, outTo=222000)), ("charger dead", dict(chargerDead=True)), ("charger taken", dict(squatFrom=2000, squatTo=150000)),
             ("no charger", dict(charger=None, nav=False)), ("no charger, no power, chest full", dict(charger=None, nav=False, chestMax=2, trash=False, chargerDead=True)), ("charger too far", dict(charger=[-400, 2, 40])), ("way blocked", dict(walls=box, charger=[-20, 0, 2]))]):
         add(f"night: {n}", **{**night, "seed": 870 + i, "yaw": i % 4, **o})
+    # A remote charger: the robot flies there when the battery is low, not every time it empties its slots
+    for i, (t, sl, e) in enumerate([("many", 16, 35000), ("many", 32, 50000), ("mods", 16, 50000), ("normal", 16, 35000), ("many", 16, 80000)]):
+        add(f"charger trips, {t} {sl} slots {e // 1000}k", w=22 + i, l=20, depth=34, terrain=t, slots=sl, energy=e, fortune=3, speed=(34, 45)[i % 2], nav=True, charger=[-16 - i * 6, 0, 5], yaw=i % 4, seed=890 + i, maxTicks=300000, frugal=True)
     # Fast tools break soft blocks (Efficiency III = 18, V = 34) or stone too (VI = 45) at once: to the east and west they
     # would cut lengthwise without Shift. plain = the robot cannot see how fast the tool is and has to find out
     for i, (n, o) in enumerate(out[::2]): add(f"{n}, fast", **{**o, "speed": (34, 18, 45)[i % 3]})
@@ -197,7 +200,8 @@ def problems(o, r):
     if r.get("thrown", 0) > 60 + r["dug"] / (15 if o.get("slots") == 16 else 25): bad.append(f"THREW {r['thrown']} STACKS FOR {r['dug']} BLOCKS")
     if r.get("hasty", 0) > 4 + r["swings"] * (0.08 if o.get("slots") == 16 else 0.01): bad.append(f"THREW RIGHT AFTER A SWING {r['hasty']} TIMES")
     if r.get("turned", 0) > (1 if o.get("startOut") else 0 if r["geo"] or o.get("nav") else 20 if o.get("crashRefused") else 12): bad.append(f"{r['turned']} THIN SLICES") # 3 long, 1 wide, instead of a 3x3
-    if r["lost"] > (30 if o.get("back") else 0): bad.append(f"ITEMS LOST {r['lost']}")
+    if r["lost"] > (30 if o.get("back") else 10 if o.get("fortune") and o.get("slots") == 16 else 0): # (more new kinds in one swing than free slots)
+        bad.append(f"ITEMS LOST {r['lost']}")
     if r.get("err"): bad.append(str(r["err"])[:300])
     if o.get("saved") and not r.get("savedHome"): bad.append("KEEP LIST: NOTHING CAME HOME")
     if r.get("thrownUseful"): bad.append(f"THREW AWAY {r['thrownUseful']} useful")
@@ -205,6 +209,8 @@ def problems(o, r):
     if o.get("sealed"): return bad
     if r.get("dirtWrong", 0) > 8 + r.get("dirt", 0) * 0.15 and len(r_tools(o)) > 1 and ("pickaxe" not in r_tools(o) or "shovel" in r_tools(o)) and r["geo"]: bad.append(f"HAMMER ON DIRT {r['dirtWrong']} of {r['dirt']}")
     if o.get("centred") and r.get("offLow", 0) > 3 + r.get("front", 0) * (0.12 if o.get("speed") else 0.05): bad.append(f"TOO HIGH IN FRONT OF THE WALL {r['offLow']} of {r['front']}")
+    if o.get("frugal") and any(int(f[:-1]) >= 40 for f in (r.get("flights") or "").split()): bad.append("FLEW TO THE CHARGER WITH " + r["flights"])
+    if "CHEST FULL" in str(r["log"]) and not o.get("chestMax") and not o.get("junkHome") and o.get("back") != "all": bad.append("SAID CHEST FULL")
     if o.get("away") and r.get("lowestE", 0) < 150: bad.append(f"ONLY {r.get('lowestE')} ENERGY LEFT")
     if o.get("wear") and not r.get("newTools"): bad.append("NEVER ASKED FOR A NEW EXCAVATOR")
     if r.get("behind", 0) > 8 and not o.get("loose") and not o.get("ravine") and not o.get("crashAt"): bad.append(f"LEFT {r['behind']} BEHIND UNTIL THE CLEANUP")
