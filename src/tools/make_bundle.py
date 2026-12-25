@@ -66,6 +66,7 @@ def build_bundle(role: str, files: list[tuple[str, str]], out_name: str) -> None
         '  local f=assert(io.open(p,"w"))',
         '  f:write(c)',
         '  f:close()',
+        '  assert(fs.size(p)==#c,"DISK FULL: "..p)',
         '  print("[OK] "..p)',
         'end',
     ]

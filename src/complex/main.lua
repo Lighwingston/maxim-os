@@ -48,6 +48,7 @@ local function saveConfig()
   if not f then return false end
   f:write("return " .. s .. "\n")
   f:close()
+  if filesystem.size(tmp) ~= #s + 8 then return false end -- disk full: keep the old file
   if filesystem.exists(CONFIG_PATH) then filesystem.remove(CONFIG_PATH) end
   return filesystem.rename(tmp, CONFIG_PATH)
 end

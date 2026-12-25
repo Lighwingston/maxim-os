@@ -509,10 +509,16 @@ local function ser(v)
 end
 local fsys = {
   exists = function(p) return disk[p] ~= nil or (p:match("^/maxim/(%a+)%.lua$") and P.files[p:match("(%a+)%.lua$")] ~= nil) end, path = function() return nil end, makeDirectory = function() end,
+  size = function(p) return disk[p] and #disk[p] or 0 end,
   remove = function(p) tick(1); disk[p] = nil; return true end,
   rename = function(a, c) tick(1); disk[c] = disk[a]; disk[a] = nil; return true end,
 }
 local function open(p, mode)
+  if mode == "rb" then -- the start check reads the last bytes of every program file
+    local n = p:match("^/maxim/(%a+)%.lua$")
+    local src = P.files[n] or n and "return M\n"
+    return src and { seek = function() return true end, read = function() return src:sub(-9) end, close = function() end } or nil
+  end
   if mode == "r" then if not disk[p] then return nil end return { read = function() return disk[p] end, close = function() end } end
   disk[p] = ""; if p:find("%.tmp$") then S.saves = (S.saves or 0) + 1 end
   return { write = function(_, s) disk[p] = disk[p] .. s end, flush = function() end, close = function() end }
@@ -543,6 +549,7 @@ function env.require(n)
   return loaded[n]
 end
 env.dofile = function() return { label = "SIM" } end
+env.loadfile = function(p) return load(P.files[p:match("(%a+)%.lua$")] or "return 1", "=" .. p) end
 env.io = { open = open, stderr = { write = function(_, s) S.err = s end } }
 local cfgMod = env.require("config"); cfgMod.hasHoverUpgrade = P.hover and true or false
 local nv = env.require("nav")

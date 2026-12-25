@@ -10,7 +10,6 @@ local M = {}
 M.DEFAULT_URL = "https://raw.githubusercontent.com/Lighwingston/maxim-os/main/src"
 
 local ALL_FILES = {
-  { src = "lib/version.lua",    dst = "/maxim/version.lua",        roles = { digger = true, complex = true } },
   { src = "lib/maxim_ui.lua",   dst = "/maxim/ui.lua",             roles = { digger = true, complex = true } },
   { src = "lib/sound.lua",      dst = "/maxim/sound.lua",          roles = { digger = true, complex = true } },
   { src = "lib/net.lua",        dst = "/maxim/net.lua",            roles = { digger = true, complex = true } },
@@ -31,6 +30,8 @@ local ALL_FILES = {
   { src = "complex/config.lua", dst = "/maxim/complex_config.lua", roles = { complex = true }, keep = true },
   { src = "complex/robots.lua", dst = "/maxim/complex_robots.lua", roles = { complex = true } },
   { src = "complex/main.lua",   dst = "/maxim/complex.lua",        roles = { complex = true } },
+  { src = "tools/deploy.lua",   dst = "/deploy.lua",               roles = {} }, -- on floppies only
+  { src = "lib/version.lua",    dst = "/maxim/version.lua",        roles = { digger = true, complex = true } }, -- last: everything before it has arrived
 }
 
 function M.detectRole()
@@ -108,30 +109,50 @@ local function httpGet(url)
   return table.concat(chunks)
 end
 
-local function writeFile(path, content)
+local function kb(n) return math.ceil(n / 1024) .. " KB" end
+
+local function freeSpace(path)
+  local drive = filesystem.get(path)
+  return drive.spaceTotal() - drive.spaceUsed()
+end
+
+local function diskFull(need, free) return "Disk full: " .. kb(need) .. " needed, " .. kb(math.max(0, free)) .. " free" end
+
+-- The new file goes to path.tmp first and takes the place of the old one only when every byte has arrived:
+-- a full disk, a floppy taken out too early or a power cut never leaves half a program.
+local function store(path, size, nextChunk)
   local dir = filesystem.path(path)
   if dir and not filesystem.exists(dir) then filesystem.makeDirectory(dir) end
-  local f, err = io.open(path, "wb")
+  local free, tmp, old = freeSpace(path), path .. ".tmp", filesystem.exists(path) and filesystem.size(path) or 0
+  if free + old < size + 512 then return false, diskFull(size + 512, free + old) end
+  if old > 0 and free < size + 512 then filesystem.remove(path) end -- no room for both
+  local f, err = io.open(tmp, "wb")
   if not f then return false, err end
-  f:write(content)
-  f:close()
-  return true
+  local ok, why = pcall(function()
+    for chunk in nextChunk do assert(f:write(chunk)) end
+  end)
+  pcall(f.close, f)
+  if not ok or filesystem.size(tmp) ~= size then
+    filesystem.remove(tmp)
+    return false, "Not copied completely" .. (ok and "" or ": " .. tostring(why))
+  end
+  if filesystem.exists(path) then filesystem.remove(path) end
+  return filesystem.rename(tmp, path)
+end
+
+local function writeFile(path, content)
+  local sent = false
+  return store(path, #content, function()
+    if not sent then sent = true; return content end
+  end)
 end
 
 local function copyFile(src, dst)
   local fin = io.open(src, "rb")
-  if not fin then return false, "missing " .. src end
-  local dir = filesystem.path(dst)
-  if dir and not filesystem.exists(dir) then filesystem.makeDirectory(dir) end
-  local fout = io.open(dst, "wb")
-  if not fout then fin:close(); return false, "write error" end
-  while true do
-    local buf = fin:read(4096)
-    if not buf then break end
-    fout:write(buf)
-  end
-  fin:close(); fout:close()
-  return true
+  if not fin then return false, "Missing " .. src end
+  local ok, err = store(dst, filesystem.size(src), function() return fin:read(2048) end)
+  pcall(fin.close, fin)
+  return ok, err
 end
 
 function M.findWritableFloppy()
@@ -220,129 +241,134 @@ local function refreshLaunchers(role)
   M.cleanupDrive()
 end
 
--- After an update by an older updater, which did not know the new files yet: download what is missing
-function M.fetchMissing()
-  local files = getRoleFiles(M.detectRole())
+-- Download one file. A program that does not compile did not arrive completely: try again.
+local function fetch(baseUrl, item)
+  local err
+  for _ = 1, 3 do
+    local body, why = httpGet(baseUrl .. "/" .. item.src)
+    if body then
+      if not item.keep then body = stripLua(body) end
+      if load(body, "=" .. item.dst, "t", {}) then return body end
+      why = "Download incomplete"
+    end
+    err = why
+    os.sleep(1)
+  end
+  return nil, err
+end
+
+-- All files of a role (nil = everything, for a floppy) from the internet to prefix .. "/maxim".
+-- report(i, total, file) is called before each file. Returns true | false, reason
+function M.download(baseUrl, role, prefix, force, report)
+  local files = getRoleFiles(role)
   for i = 1, #files do
-    if not filesystem.exists(files[i].dst) then
-      local body = httpGet(M.DEFAULT_URL .. "/" .. files[i].src)
-      if body then writeFile(files[i].dst, files[i].keep and body or stripLua(body)) end
+    local item = files[i]
+    local dst = prefix .. item.dst
+    if force or prefix ~= "" or not (item.keep and filesystem.exists(dst)) then
+      report(i, #files, item.dst)
+      local body, err = fetch(baseUrl or M.DEFAULT_URL, item)
+      if not body then return false, item.dst .. ": " .. tostring(err) end
+      local ok, why = writeFile(dst, body)
+      if not ok then return false, item.dst .. ": " .. tostring(why) end
+    end
+    os.sleep(0)
+  end
+  if prefix == "" then refreshLaunchers(role) end
+  return true
+end
+
+-- All files of a role from a floppy. Looks first whether everything is there and fits: if not, nothing is changed.
+function M.install(mount, role, force, report)
+  local files, todo, need = getRoleFiles(role), {}, 1024
+  for i = 1, #files do
+    local dst = files[i].dst
+    local there = filesystem.exists(dst)
+    if force or not (files[i].keep and there) then
+      local size = filesystem.exists(mount .. dst) and filesystem.size(mount .. dst) or 0
+      if size == 0 then return false, "Floppy incomplete: " .. dst end
+      need = need + size + (there and -filesystem.size(dst) or 512)
+      todo[#todo + 1] = dst
     end
   end
+  local free = freeSpace("/maxim")
+  if need > free then return false, diskFull(need, free) end
+  for i = 1, #todo do
+    report(i, #todo, todo[i])
+    local ok, err = copyFile(mount .. todo[i], todo[i])
+    if not ok then return false, todo[i] .. ": " .. tostring(err) end
+    os.sleep(0)
+  end
+  refreshLaunchers(role)
+  return true
+end
+
+-- Fetch one missing or damaged file again, always of the installed build: from the update floppy, else from the internet
+function M.repair(dst)
+  local build, why = M.localVersion().build, "insert the update floppy"
+  for _, path in filesystem.mounts() do
+    local ver = path:sub(1, 5) == "/mnt/" and loadVersionFile(path .. "/maxim/version.lua")
+    if ver and ver.build == build and filesystem.exists(path .. dst) and filesystem.size(path .. dst) > 0 then
+      local ok, err = copyFile(path .. dst, dst)
+      if ok then return true end
+      why = err
+    end
+  end
+  local online = M.checkOnline()
+  if online and online.remote.build == build then
+    for i = 1, #ALL_FILES do
+      if ALL_FILES[i].dst == dst then
+        local body, err = fetch(M.DEFAULT_URL, ALL_FILES[i])
+        if body then body, err = writeFile(dst, body) end
+        if body then return true end
+        why = err
+      end
+    end
+  end
+  return false, why
+end
+
+local function progress(ui, title, label, line)
+  local w, h = ui.size()
+  return function(i, total, file)
+    ui.header("SYSTEM UPDATE", label)
+    ui.box(1, 2, w, h - 3, title)
+    ui.text(3, 4, line, false, w - 4)
+    ui.text(3, 5, "Build  : " .. label, false, w - 4)
+    ui.text(3, 7, "File   : " .. file, false, w - 4)
+    ui.progressBar(3, 9, math.max(10, w - 14), i / total)
+    ui.footer("Do not power off, leave the floppy in", "UPDATING...")
+  end
+end
+
+local function finish(ui, sound, ok, err, label)
+  if ok then
+    if sound then sound.complete() end
+    ui.modal("UPDATE COMPLETE", { "Installed " .. label, "Config & connections preserved.", "Rebooting system..." }, { "REBOOT" }, 3)
+    computer.shutdown(true)
+    return true
+  end
+  if sound then sound.alert() end
+  local w = ui.size()
+  err = tostring(err)
+  ui.modal("UPDATE FAILED", { err:sub(1, w - 10), err:sub(w - 9, 2 * w - 20), "Solve this, then update again." }, { "OK" })
+  return false
 end
 
 function M.applyOnline(ui, sound, info, targetMount)
-  local w, h = ui.size()
-  local baseUrl = (info and info.baseUrl) or M.DEFAULT_URL
-  local role = targetMount and nil or ((info and info.role) or M.detectRole())
-  local files = getRoleFiles(role)
-  local total = #files
-  local failed = 0
   local label = (info and info.remote and info.remote.label) or "LATEST"
-  local prefix = targetMount or ""
-  if prefix ~= "" and prefix:sub(-1) == "/" then prefix = prefix:sub(1, -2) end
-
-  for i = 1, total do
-    local item = files[i]
-    local dst = prefix .. item.dst
-    local skip = (not targetMount) and item.keep and filesystem.exists(dst)
-
-    ui.header("SYSTEM UPDATE", label)
-    ui.box(1, 2, w, h - 3, targetMount and "WRITING UPDATE FLOPPY" or ("DOWNLOADING (" .. string.upper(role) .. ")"))
-    ui.text(3, 4, "Target : " .. (targetMount or "/maxim (local)"), false, w - 4)
-    ui.text(3, 5, "Build  : " .. label, false, w - 4)
-    ui.text(3, 7, (skip and "Keep   : " or "Fetch  : ") .. item.dst, false, w - 4)
-    ui.progressBar(3, 9, math.max(10, w - 14), i / total)
-    ui.footer("Do not power off during update", "TRANSFERRING...")
-
-    if not skip then
-      local body = httpGet(baseUrl .. "/" .. item.src)
-      if not body then
-        failed = failed + 1
-      else
-        if not item.keep then body = stripLua(body) end
-        if not writeFile(dst, body) then failed = failed + 1 end
-      end
-    end
-    os.sleep(0)
-  end
-
-  if targetMount then
-    if failed == 0 then
-      if sound then sound.complete() end
-      ui.modal("FLOPPY READY", { "Written " .. label .. " to " .. targetMount, "Insert into robot to auto-update." }, { "OK" })
-      return true
-    else
-      if sound then sound.alert() end
-      ui.modal("WRITE FAILED", { "Errors: " .. failed }, { "OK" })
-      return false
-    end
-  end
-
-  refreshLaunchers(role)
-  if failed == 0 then
-    if sound then sound.complete() end
-    ui.modal("UPDATE COMPLETE", {
-      "Installed " .. label,
-      "Config & connections preserved.",
-      "Rebooting system...",
-    }, { "REBOOT" }, 3)
-    computer.shutdown(true)
-    return true
-  else
-    if sound then sound.alert() end
-    ui.modal("UPDATE FAILED", { "Errors: " .. failed, "Verify internet connection." }, { "OK" })
-    return false
-  end
+  local role = not targetMount and ((info and info.role) or M.detectRole()) or nil
+  local ok, err = M.download(info and info.baseUrl, role, ((targetMount or ""):gsub("/$", "")), false,
+    progress(ui, targetMount and "WRITING UPDATE FLOPPY" or ("DOWNLOADING (" .. role:upper() .. ")"), label, "Target : " .. (targetMount or "/maxim (local)")))
+  if not targetMount or not ok then return finish(ui, sound, ok, err, label) end
+  if sound then sound.complete() end
+  ui.modal("FLOPPY READY", { "Written " .. label .. " to " .. targetMount, "Insert into robot to auto-update." }, { "OK" })
+  return true
 end
 
 function M.applyFromMedia(ui, sound, info, forceConfig)
-  local w, h = ui.size()
-  local mount = info.mount
   local role = info.role or M.detectRole()
-  local files = getRoleFiles(role)
-  local total = #files
-  local failed = 0
-
-  for i = 1, total do
-    local item = files[i]
-    local rel = item.dst
-    local src = mount .. rel
-    local skip = (item.keep and filesystem.exists(rel) and not forceConfig)
-
-    ui.header("SYSTEM UPDATE", info.remote.label)
-    ui.box(1, 2, w, h - 3, "INSTALLING (" .. string.upper(role) .. ")")
-    ui.text(3, 4, "From : " .. info.current.label, false, w - 4)
-    ui.text(3, 5, "To   : " .. info.remote.label, false, w - 4)
-    ui.text(3, 7, (skip and "Keep : " or "Copy : ") .. rel, false, w - 4)
-    ui.progressBar(3, 9, math.max(10, w - 14), i / total)
-    ui.footer("Do not remove media during update", "UPDATING...")
-
-    if not skip then
-      if filesystem.exists(src) then
-        if not copyFile(src, rel) then failed = failed + 1 end
-      else
-        failed = failed + 1
-      end
-    end
-    os.sleep(0)
-  end
-
-  refreshLaunchers(role)
-  if failed == 0 then
-    if sound then sound.complete() end
-    ui.modal("UPDATE COMPLETE", {
-      "Installed " .. info.remote.label,
-      "Config & connections preserved.",
-      "Rebooting system...",
-    }, { "REBOOT" }, 3)
-    computer.shutdown(true)
-    return true
-  else
-    if sound then sound.alert() end
-    ui.modal("UPDATE FAILED", { "Errors: " .. failed }, { "OK" })
-    return false
-  end
+  local ok, err = M.install(info.mount, role, forceConfig, progress(ui, "INSTALLING (" .. role:upper() .. ")", info.remote.label, "From   : " .. info.mount))
+  return finish(ui, sound, ok, err, info.remote.label)
 end
 
 function M.promptIfAvailable(ui, sound)

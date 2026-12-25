@@ -111,6 +111,7 @@ function M.saveStore(tbl)
   if not f then return false end
   f:write("return " .. s)
   f:close()
+  if filesystem.size(tmp) ~= #s + 7 then return false end -- disk full: keep the old file
   if filesystem.exists(M.PAIR_PATH) then filesystem.remove(M.PAIR_PATH) end
   return filesystem.rename(tmp, M.PAIR_PATH)
 end

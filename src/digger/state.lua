@@ -56,6 +56,10 @@ function M.save(path, data)
   end
   f:write("return " .. serialized)
   f:close()
+  if filesystem.size(tmp) ~= #serialized + 7 then -- disk full: the old file is better than half a new one
+    filesystem.remove(tmp)
+    return false, "disk full"
+  end
   if filesystem.exists(path) then
     filesystem.remove(path)
   end

@@ -17,25 +17,28 @@ local component = require("component")
 local fs = require("filesystem")
 local os = require("os")
 
--- Older updaters do not know these files: take them from the update floppy that is still inserted, or from the internet.
-for _, name in ipairs({ "loot", "charger", "autopilot", "miner" }) do
-  local dst = "/maxim/" .. name .. ".lua"
-  if not fs.exists(dst) and fs.mounts then
-    for _, path in fs.mounts() do
-      local src = path .. dst
-      if path:sub(1, 5) == "/mnt/" and fs.exists(src) and fs.copy(src, dst) then break end
-    end
-    if not fs.exists(dst) and component.isAvailable("internet") then
+-- Is a program file missing or damaged (an older updater did not know it, the floppy was taken out too early, the disk
+-- was full)? Every module compiles and ends with "return M". What is not complete is fetched again.
+for _, name in ipairs({ "version", "boot", "updater", "ui", "sound", "net", "state", "tools", "tasks", "nav", "loot", "miner", "radar", "autopilot", "charger", "remote" }) do
+  local path = "/maxim/" .. name .. ".lua"
+  if not fs.exists(path) and fs.exists(path .. ".tmp") then fs.rename(path .. ".tmp", path) end -- power cut while swapping: the new file is complete
+  if name ~= "version" and name ~= "boot" then
+    local f = io.open(path, "rb")
+    local tail = f and f:seek("end", -9) and f:read(9)
+    if f then f:close() end
+    if tail ~= "return M\n" or not loadfile(path) then
+      print("Repairing " .. path .. ", leave the floppy in...")
       local ok, upd = pcall(require, "updater")
-      if ok and upd.fetchMissing then pcall(upd.fetchMissing) end
-      package.loaded["updater"] = nil
-    end
-    if not fs.exists(dst) then
-      io.stderr:write("Missing " .. dst .. ": insert a NEW update floppy and run its deploy.lua\n")
-      return
+      local done, err = false, "Then run its deploy.lua"
+      if ok then done, err = upd.repair(path) end
+      if not done then
+        io.stderr:write(path .. " is damaged.\n" .. tostring(err) .. "\nInsert the update floppy and type: reboot\n")
+        return
+      end
     end
   end
 end
+package.loaded["updater"] = nil
 
 local ui = require("ui")
 local sound = require("sound")
