@@ -377,7 +377,7 @@ function M.showUnitDetail(ctx, unit)
         rowY = rowY + 2
       end
 
-      local stColor = (not online and C_ERR) or ((st == "DIGGING" or st == "MOVING" or st == "SCOUTING") and C_YELLOW) or C_OK
+      local stColor = (not online and C_ERR) or ((st == "DIGGING" or st == "MOVING" or st == "SCOUTING" or st == "FLUIDS") and C_YELLOW) or C_OK
       ui.text(rx, rowY, "Unit  : " .. padRight(unit.name or "UNIT", 16), false, rw)
       ui.colorText(rx + 25, rowY, "[" .. st .. "]", stColor, C_BG, math.max(0, rw - 25))
       ui.text(rx, rowY + 1, string.format("Task  : %s", t.task or "NONE"), false, rw)
@@ -530,7 +530,7 @@ function M.drawConnectionsView(ctx, selIdx)
           ui.badge(stX, ry, "!", isCrit and 0xFFFFFF or 0x000000, isCrit and C_ERR or C_YELLOW)
           ui.colorText(stX + 4, ry, padRight(st, colStatW - 5), isCrit and C_ERR or C_YELLOW, C_BG)
         else
-          local stCol = (st == "DIGGING" or st == "MOVING" or st == "SCOUTING") and C_YELLOW or C_OK
+          local stCol = (st == "DIGGING" or st == "MOVING" or st == "SCOUTING" or st == "FLUIDS") and C_YELLOW or C_OK
           ui.colorText(stX + 1, ry, "*", stCol, C_BG)
           ui.colorText(stX + 4, ry, padRight(st, colStatW - 5), stCol, C_BG)
         end

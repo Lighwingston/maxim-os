@@ -19,7 +19,7 @@ local os = require("os")
 
 -- Is a program file missing or damaged (an older updater did not know it, the floppy was taken out too early, the disk
 -- was full)? Every module compiles and ends with "return M", this file with "return 0". What is not complete is fetched again.
-for _, name in ipairs({ "digger", "version", "boot", "updater", "ui", "sound", "net", "state", "tools", "tasks", "nav", "loot", "miner", "radar", "autopilot", "charger", "keep", "remote" }) do
+for _, name in ipairs({ "digger", "version", "boot", "updater", "ui", "sound", "net", "state", "tools", "tasks", "nav", "loot", "miner", "fluid", "radar", "autopilot", "charger", "keep", "remote" }) do
   local path = "/maxim/" .. name .. ".lua"
   if not fs.exists(path) and fs.exists(path .. ".tmp") then fs.rename(path .. ".tmp", path) end -- power cut while swapping: the new file is complete
   if name ~= "version" and name ~= "boot" then
@@ -508,6 +508,8 @@ local function runTask(task)
     addLog((info.name:match(":(.+)$") or info.name) .. " -> " .. (kind == "soft" and "SHOVEL" or kind == "stone" and "HAMMER" or "one by one"))
   end
   miner.init(tools, nav, loot, housekeeping, addLog)
+  miner.fluids = cfg.removeFluids ~= false
+  loot.reserve(0)
 
   -- Less than 3 blocks wide or high: hammer and excavator would cut into what stands around. Ask before doing that.
   local size, flat = tasks.computeBounds(task), tasks.isFlat(task) and not tasks.isPeeled(task)
@@ -526,6 +528,54 @@ local function runTask(task)
   task.kept = task.kept or nav.dockBlocks(size, up, nav.atHome()) -- (saved with the task)
   nav.keep(task.kept)
 
+  -- Water and lava that a layer could not get rid of. Leaks that stayed open: one layer deeper there are blocks on board and
+  -- something for them to hold on to, so the robot goes back up then, the lowest layer first. Then the layers into which it
+  -- ran are looked at again.
+  if job.passIdx == 1 then job.wet, job.open = nil, nil end
+  local wet, open, tries = job.wet or {}, job.open or {}, {} -- pass -> open leaks (0 = only look again); what stayed open; how often it was tried
+  job.wet, job.open = wet, open -- (saved with the job)
+  local function note(pass, before)
+    local n = miner.flood
+    open[pass] = n
+    if miner.refused then wet[pass] = nil; return end -- (going back would not help)
+    wet[pass] = n > 0 and (not before or before == 0 or n < before) and n or nil
+    if n > 0 and not before then addLog("Water or lava: " .. n .. " leaks left open") end
+    for p = 1, miner.source and pass - 1 or 0 do
+      local L = tasks.planPass(task, p, plan.aoe)
+      if L and miner.source >= L.workMin and miner.source <= L.workMax and (wet[p] or (tries[p] or 0) < 3) then
+        wet[p], wet[pass] = wet[p] or 1, wet[pass] or 0
+      end
+    end
+  end
+  local function goBack(pass)
+    for _ = 1, 20 do
+      local at, most = nil, 0
+      for p = pass, 1, -1 do
+        most = math.max(most, wet[p] or 0)
+        if (wet[p] or 0) > 0 and p < pass then at = at or p end
+      end
+      loot.reserve(most)
+      if at and loot.plugs() < math.min(wet[at], 48) or not at and most > 0 then return "ok" end
+      for p = pass, at and pass + 1 or 1, -1 do if wet[p] then at = p end end
+      if not at then return "ok" end
+      tries[at] = (tries[at] or 0) + 1
+      local n = wet[at]
+      if n > 0 then addLog("P" .. at .. ": back to close leaks") end
+      local r = miner.dig(tasks.planPass(task, at, plan.aoe), plan, navCtx(task), isQuarry)
+      if r ~= "ok" and r ~= "again" and r ~= "bottom" then return r end
+      if r ~= "again" then note(at, n) end
+      if tries[at] >= 3 then wet[at] = nil end
+    end
+    return "ok"
+  end
+
+  local function finish(why)
+    addLog(why)
+    job.leaks = 0 -- (for the last screen)
+    for _, n in pairs(open) do job.leaks = job.leaks + n end
+    return "done"
+  end
+
   local empty = 0 -- layers in a row in which there was nothing to dig
   while true do
     miner.survey(task, det)
@@ -534,7 +584,7 @@ local function runTask(task)
     job.planKey = plan.key
     passInfo = tasks.planPass(task, job.passIdx, plan.aoe)
     curPlan, curPassInfo = plan, passInfo
-    if not passInfo then addLog("Task complete"); return "done" end
+    if not passInfo then return finish("Task complete") end
     addLog(string.format("P%d Y%d %d lanes%s", job.passIdx, passInfo.walkY, plan.laneCount, nav.eyes() and " GEO" or " BLIND"))
     sound.note()
     local dug = nav.blocksDug
@@ -548,9 +598,17 @@ local function runTask(task)
       if c == 3 then nav.breakIn(plan.bounds, up) end
       tools.inspectEquipped(); tools.scanInventory(); miner.reset()
     end
-    if r == "bottom" then addLog("Bedrock reached"); return "done" end
     empty = nav.blocksDug == dug and empty + 1 or 0
-    if r == "ok" and isQuarry and (miner.overVoid(tasks.planPass(task, job.passIdx + 1, plan.aoe)) or empty > 9) then addLog("Void below: floor stays"); return "done" end
+    local last = r == "bottom" and "Bedrock reached" or r == "ok" and isQuarry and (miner.overVoid(tasks.planPass(task, job.passIdx + 1, plan.aoe)) or empty > 9) and "Void below: floor stays"
+    if r == "ok" or r == "bottom" then
+      note(job.passIdx)
+      if next(wet) then
+        local back = goBack(job.passIdx)
+        if STOP[back] then return STOP[back] end
+        if back ~= "ok" then r = "again" end
+      end
+    end
+    if last and r ~= "again" then return finish(last) end
     if r == "ok" then job.passIdx, job.laneIdx, job.stepIdx = job.passIdx + 1, 0, 0 end -- else: once more, after a trip to the charger
     saveCheckpoint(); computer.freeMemory(); os.sleep(0)
   end
@@ -650,7 +708,9 @@ local function runQueue(isFresh)
     clearCheckpoint()
   end
   curPlan, curPassInfo = nil, nil; sendTelem("COMPLETE", true); sound.complete()
-  ui.modal("TASKS COMPLETE", { "Cleared: " .. nav.blocksDug, "Trips: " .. job.trips }, { "OK" }, 6)
+  local open = (job.leaks or 0) > 0 and "Water still runs in: " .. (miner.refused and "no blocks can be placed outside the area here." or "put " .. job.leaks .. " cobblestone in and START again.") or nil
+  job.leaks = nil
+  ui.modal("TASKS COMPLETE", { "Cleared: " .. nav.blocksDug, "Trips: " .. job.trips, open }, { "OK" }, open and 60 or 6)
   sendTelem("IDLE", true)
 end
 

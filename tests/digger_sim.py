@@ -26,7 +26,7 @@ def run(sc):
     task = dict(mode=mode, width=w, length=l, height=h, startY=sc.pop("startY", 0), vertical=vert, origin=origin,
                 aoeMode=sc.pop("aoe", "auto"), stepY=3, trashJunk=sc.pop("trash", True))
     job = dict(queue=[task], activeIdx=1, passIdx=1, laneIdx=0, stepIdx=0, trips=0, blocksDug=0, active=True, atHome=True)
-    files = {n: (src / "digger" / f"{n}.lua").read_text(encoding="utf-8") for n in ("config", "tools", "tasks", "nav", "radar", "state", "main", "loot", "keep", "charger", "miner") if (src / "digger" / f"{n}.lua").exists()}
+    files = {n: (src / "digger" / f"{n}.lua").read_text(encoding="utf-8") for n in ("config", "tools", "tasks", "nav", "radar", "state", "main", "loot", "keep", "charger", "miner", "fluid") if (src / "digger" / f"{n}.lua").exists()}
     if (src / "lib/autopilot.lua").exists(): files["autopilot"] = (src / "lib/autopilot.lua").read_text(encoding="utf-8")
     files["sound"] = (src / "lib/sound.lua").read_text(encoding="utf-8")
     p = dict(seed=1, terrain="normal", geo=True, tools=["hammer", "excavator"], slots=32, bedrock=mode == "quarry", yaw=1)
@@ -173,6 +173,26 @@ def stress():
     for i, (n, o) in enumerate([("chest full", dict(chestMax=3, trash=False)), ("tools worn", dict(wearAll=4)), ("no power for 3 hours", dict(outFrom=6000, outTo=222000)), ("charger dead", dict(chargerDead=True)), ("charger taken", dict(squatFrom=2000, squatTo=150000)),
             ("no charger", dict(charger=None, nav=False)), ("no charger, no power, chest full", dict(charger=None, nav=False, chestMax=2, trash=False, chargerDead=True)), ("charger too far", dict(charger=[-400, 2, 40])), ("way blocked", dict(walls=box, charger=[-20, 0, 2]))]):
         add(f"night: {n}", **{**night, "seed": 870 + i, "yaw": i % 4, **o})
+    # Water and lava, flowing like in the game: springs in the walls, lakes inside and across the border, a pit in the sea.
+    # Nothing may be left, also after trips home, a power cut, without blocks on board, or with both kinds meeting
+    fl = dict(w=16, l=14, depth=24, speed=34, slots=32)
+    for i, (n, o) in enumerate([("spring in the wall", dict(springs=[[0, 16, -7, 6]])), ("springs", dict(springs=[[0, 16, -7, 6], [0, 9, -12, -1], [0, 5, -13, 11]])), ("pond", dict(lakes=[[0, 8, -9, 8, 4, 3, 3, 2]])),
+            ("pool in the rock", dict(lakes=[[0, 7, -10, 6, 3, 2, 3]])), ("across the border", dict(lakes=[[0, 15, -8, 8, 4, 2, 4, 2]])), ("cave lake", dict(lakes=[[0, 8, -13, 7, 7, 3, 6, 3]], terrain="caves")), ("at the surface", dict(lakes=[[0, 9, -1, 8, 4, 2, 4]])),
+            ("at the shore", dict(lakes=[[0, 20, -1, 8, 7, 5, 30]])), ("room under a lake", dict(mode="room", h=6, startY=-6, lakes=[[0, 8, -3, 7, 5, 3, 4, 1]], terrain="pure")), ("room upwards", dict(mode="room", h=6, vert="up", depth=8, solidUp=16, open=[[1, 0, 0], [1, 0, 1]], springs=[[0, 16, 4, 6], [0, 5, 6, 5]])),
+            ("trips home", dict(slots=16, energy=22000, terrain="many", lakes=[[0, 8, -9, 8, 6, 5, 5, 2]])), ("power cut", dict(crashAt=5200, lakes=[[0, 8, -9, 8, 5, 3, 5, 2]])), ("power cut in the lake", dict(crashAt=6600, lakes=[[0, 8, -9, 8, 5, 3, 5, 2]])), ("ordinary tools", dict(speed=None, lakes=[[0, 5, -10, 5, 3, 2, 4, 2]]))]):
+        for k in ("water", "lava"): add(f"{k}: {n}", **{**fl, "seed": 910 + i, "yaw": i % 4, "wets": True, **{a: [[k] + e[1:] for e in v] if a in ("lakes", "springs") else v for a, v in o.items()}})
+    add("water: pit in the sea", **{**fl, "depth": 16, "seed": 930, "wets": True, "lakes": [["water", 12, -1, 8, 30, 4, 30]]})
+    add("water: far charger", **{**fl, "seed": 931, "wets": True, "energy": 20000, "nav": True, "charger": [-20, 0, 2], "lakes": [["water", 8, -9, 8, 6, 5, 5, 2]]})
+    add("water and lava meet", **{**fl, "seed": 932, "wets": True, "lakes": [["water", 4, -8, 5, 3, 1, 3, 2], ["lava", 11, -8, 10, 3, 1, 3, 2]]})
+    # What it cannot do must not stop it: a server that lets nobody place blocks outside, no geolyzer, little RAM, too few stones
+    lake = dict(springs=[["water", 16, -7, 6], ["lava", 16, -13, 3]], lakes=[["water", 14, -9, 8, 5, 3, 5, 2]])
+    add("fluids: claim", **{**fl, "seed": 933, "claim": True, **lake})
+    add("fluids: claim, sea", **{**fl, "depth": 14, "seed": 934, "claim": True, "lakes": [["water", 12, -1, 8, 30, 4, 30]]})
+    add("fluids: no geolyzer", **{**fl, "seed": 935, "geo": False, "loose": True, **lake})
+    add("fluids: little RAM", **{**fl, "seed": 936, "mem": 70000, "wets": True, **lake})
+    shaft = dict(w=4, l=4, depth=17, speed=None, slots=16, seed=61, energy=60000, lakes=[["water", 0, -1, 0, 9, 5, 9]])
+    add("fluids: shaft in the sea", **shaft)
+    add("fluids: shaft in the sea, 2 stacks on board", **{**shaft, "wets": True, "items": [["minecraft:cobblestone", 64]] * 2})
     # A remote charger: the robot flies there when the battery is low, not every time it empties its slots
     for i, (t, sl, e) in enumerate([("many", 16, 35000), ("many", 32, 50000), ("mods", 16, 50000), ("normal", 16, 35000), ("many", 16, 80000)]):
         add(f"charger trips, {t} {sl} slots {e // 1000}k", w=22 + i, l=20, depth=34, terrain=t, slots=sl, energy=e, fortune=3, speed=(34, 45)[i % 2], nav=True, charger=[-16 - i * 6, 0, 5], yaw=i % 4, seed=890 + i, maxTicks=300000, frugal=True)
@@ -211,6 +231,7 @@ def problems(o, r):
     if o.get("centred") and r.get("offLow", 0) > 3 + r.get("front", 0) * (0.12 if o.get("speed") else 0.05): bad.append(f"TOO HIGH IN FRONT OF THE WALL {r['offLow']} of {r['front']}")
     if o.get("frugal") and any(int(f[:-1]) >= 40 for f in (r.get("flights") or "").split()): bad.append("FLEW TO THE CHARGER WITH " + r["flights"])
     if "CHEST FULL" in str(r["log"]) and not o.get("chestMax") and not o.get("junkHome") and o.get("back") != "all": bad.append("SAID CHEST FULL")
+    if o.get("wets") and r["wet"]: bad.append(f"WET {r['wet']}, {r['springs']} sources, e.g. {r.get('wetAt')}")
     if o.get("away") and r.get("lowestE", 0) < 150: bad.append(f"ONLY {r.get('lowestE')} ENERGY LEFT")
     if o.get("wear") and not r.get("newTools"): bad.append("NEVER ASKED FOR A NEW EXCAVATOR")
     if r.get("behind", 0) > 8 and not o.get("loose") and not o.get("ravine") and not o.get("crashAt"): bad.append(f"LEFT {r['behind']} BEHIND UNTIL THE CLEANUP")
@@ -241,7 +262,7 @@ if __name__ == "__main__":
         cases, fails = stress(), 0
         size = lambda o: -o.get("w", 16) * o.get("l", 16) * o.get("depth", 40) # big ones first: no core waits for them at the end
         with cf.ProcessPoolExecutor(a.jobs) as ex:
-            sub = {n: ex.submit(run, {**BASE, "src": a.src, "lua": a.lua, "maxTicks": 160000, **{k: v for k, v in o.items() if k not in ("loose", "remote", "sealed")}}) for n, o in sorted(cases, key=lambda c: size(c[1]))}
+            sub = {n: ex.submit(run, {**BASE, "src": a.src, "lua": a.lua, "maxTicks": 160000, **{k: v for k, v in o.items() if k not in ("loose", "remote", "sealed", "wets")}}) for n, o in sorted(cases, key=lambda c: size(c[1]))}
             assert len(sub) == len(cases), "scenario names must be unique"
             futs = [(n, o, sub[n]) for n, o in cases]
             for n, o, f in futs:

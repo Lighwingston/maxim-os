@@ -15,6 +15,7 @@ local S = { ticks = 0, moves = 0, blockedMoves = 0, turns = 0, swings = 0, airSw
             outOfBounds = 0, wrongTool = 0, homeTrips = 0, log = {}, lost = 0, hoverFail = 0, scans = 0, equips = 0 }
 local OWN = nil -- blocks the robot placed itself (bridges, pillars)
 local PROF, PCAT, CPU = nil, nil, nil
+local FLOW = nil -- lets water and lava flow
 local MAX_TICKS = P.maxTicks or 4000000
 
 -------------------------------------------------------------------------------
@@ -30,7 +31,8 @@ local BLOCKS = {
   copper  = { name = "thermalfoundation:ore", h = 3, tool = "pickaxe", drop = "thermalfoundation:ore" },
   nether  = { name = "minecraft:netherrack", h = 0.4, tool = "pickaxe", drop = "minecraft:netherrack" },
   obsidian = { name = "minecraft:obsidian", h = 50, tool = "pickaxe", drop = "minecraft:obsidian" },
-  water   = { name = "minecraft:water", h = 100, fluid = true },
+  water   = { name = "minecraft:water", h = 100, fluid = "water", level = 0 },
+  lava    = { name = "minecraft:lava", h = 100, fluid = "lava", level = 0 },
   bedrock = { name = "minecraft:bedrock", h = -1 },
   -- Mod blocks that mislead a robot: `tool` is what the geolyzer reports, `mat` is what the tool really cares about
   shale   = { name = "modgeo:shale", h = 2, mat = "ground" },                        -- hard, no tool reported, needs a shovel
@@ -45,6 +47,10 @@ local BLOCKS = {
   leaves  = { name = "minecraft:leaves", h = 0.2, mat = "leaves", drop = false },   -- suits neither hammer nor excavator, drops nothing
   locked  = { name = "modgeo:ward_stone", h = 5, mat = "rock", tool = "pickaxe", lvl = 9 }, -- no tool can break it
 }
+for i = 1, 15 do -- flowing: 1..7 = that far from the source, 8.. = falling
+  for _, n in ipairs({ "water", "lava" }) do BLOCKS[n .. i] = { name = "minecraft:flowing_" .. n, h = 100, fluid = n, level = i } end
+end
+BLOCKS.cobble = { name = "minecraft:cobblestone", h = 2, tool = "pickaxe" } -- made by lava and water
 -- P.terrain = "many": a modded world, where every wall is made of several kinds of stone and a dozen ores
 local MANY_STONES = { "granite", "diorite", "andesite", "marble", "limestone", "basalt", "slate" }
 local MANY_ORES = { "coal", "iron", "copper", "tin", "lead", "silver", "nickel", "gold", "redstone", "lapis", "uranium", "ruby", "quartz" }
@@ -123,7 +129,7 @@ if P.terrain == "many" then
   for _, k in ipairs(MANY_ORES) do blob(k, 1.1, math.floor(vol / 2600)) end
 end
 if P.terrain == "caves" then
-  blob(false, 3.2, math.floor(vol / 4000)); blob("water", 1.4, math.floor(vol / 9000)); blob("obsidian", 1.0, math.floor(vol / 9000))
+  blob(false, 3.2, math.floor(vol / 4000)); blob((P.seed or 1) % 2 == 0 and "water" or "lava", 1.4, math.floor(vol / 9000)); blob("obsidian", 1.0, math.floor(vol / 9000))
 end
  if P.terrain == "mods" then
   blob("granite", 2.5, math.floor(vol / 3000)); blob("marble", 3, math.floor(vol / 2500)); blob("dirt", 1.9, math.floor(vol / 3000)); blob("gravel", 1.9, math.floor(vol / 3000))
@@ -183,11 +189,20 @@ if P.ravine then -- a cleft through the area, open to the sky, with lava on its 
     for x = c - 3, c + 3 do
       if math.abs(x) + math.abs(z) > 3 then
         for y = -1, -P.ravine + (math.abs(x - c) == 3 and 4 or 0), -1 do set(x, y, z, false) end
-        set(x, -P.ravine, z, "water")
+        set(x, -P.ravine, z, P.pool or "lava")
       end
     end
   end
 end
+-- P.lakes = { { kind, x, y, z, rx, ry, rz }, ... }: flat-topped pools (y = the highest row), also across the border
+for _, l in ipairs(P.lakes or {}) do
+  local k, cx, cy, cz, rx, ry, rz = l[1], l[2], l[3], l[4], l[5], l[6], l[7]
+  for x = cx - rx, cx + rx do for z = cz - rz, cz + rz do for y = cy - ry, cy + (l[8] or 0) do
+    local e = ((x - cx) / (rx + 0.4)) ^ 2 + ((z - cz) / (rz + 0.4)) ^ 2 + (math.min(0, y - cy) / (ry + 0.4)) ^ 2
+    if e <= 1 and get(x, y, z) and get(x, y, z) ~= "bedrock" then set(x, y, z, y <= cy and k) end -- (l[8] = rows of air above)
+  end end end
+end
+for _, l in ipairs(P.springs or {}) do set(l[2], l[3], l[4], l[1]) end -- single sources in the rock: { kind, x, y, z }
 if P.terrain == "nether" then for k2, v in pairs(world) do if v == "stone" or v == "dirt" or v == "grass" then world[k2] = "nether" end end end
 if P.obstacles then for _ = 1, 6 do set(ri(b.minX, b.maxX), 0, ri(b.minZ, b.maxZ), "dirt") end; set(0, 0, 0, false) end
 
@@ -218,6 +233,7 @@ local equipped = nil
 local function giveTools()
   equipped = TOOLS[P.tools[1]]
   for i = 2, #P.tools do slots[i - 1] = { tool = TOOLS[P.tools[i]], n = 1 } end
+  for i, it in ipairs(P.items or {}) do slots[#P.tools - 1 + i] = { item = it[1], n = it[2] } end -- (what the player puts in)
 end
 if not P.lateTools then giveTools() end -- lateTools: they are put in when the program already runs
 
@@ -228,6 +244,7 @@ local function use(what, e) energy = energy - e; S[what] = S[what] + e; S.eUsed 
 local function tick(n, rate)
   if P.crashTrip and tripAt and not S.rebooted and S.ticks >= tripAt + P.crashTrip then P.crashAt = 0 end
   S.ticks = S.ticks + n
+  FLOW()
   if P.cpu then -- how much does the program think between two calls? In 1000 Lua instructions
     if not CPU then CPU = { 0, 0, 0 }; debug.sethook(function() CPU[1] = CPU[1] + 1; CPU[2] = CPU[2] + 1; if CPU[1] == 300 then S.slowest = debug.traceback("", 2):sub(1, 700) end end, "", 1000) end
     if CPU[1] >= 100 then CPU[3] = CPU[3] + 1 end
@@ -256,6 +273,130 @@ local function tick(n, rate)
   if energy <= 0 then error("SIM: robot ran out of energy at " .. R.x .. "," .. R.y .. "," .. R.z, 0) end
   if S.ticks > MAX_TICKS then error("SIM: tick limit", 0) end
 end
+
+-------------------------------------------------------------------------------
+-- Water and lava, after BlockDynamicLiquid and BlockLiquid of Minecraft 1.12.2: a fluid block looks at its neighbours 5
+-- (lava 30) ticks after one of them has changed. Two sources next to each other make a third one out of water (not lava).
+-- A robot is a solid block; where it moves to, the fluid is gone, and the place it came from is air after the move.
+local FQ, fqMin = {}, math.huge -- tick -> cells to look at
+local FD = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
+local function fluidAt(x, y, z) -- kind, level ("robot" = the robot stands there, nil = no fluid)
+  if x == R.x and y == R.y and z == R.z then return "robot" end
+  local k = get(x, y, z)
+  local bl = k and BLOCKS[k]
+  if bl and bl.fluid then return bl.fluid, bl.level end
+  return nil, k
+end
+local function wake(x, y, z, wait, slow)
+  local f = fluidAt(x, y, z)
+  if not f or f == "robot" then return end
+  local t, k = S.ticks + (wait or f == "lava" and 30 or 5), key(x, y, z)
+  if not FQ[t] then FQ[t] = {} end
+  if not FQ[t][k] then FQ[t][k] = { x, y, z, slow }; if t < fqMin then fqMin = t end end
+end
+local put
+local function touch(x, y, z) -- something changed here: the neighbours notice
+  local function mix(a, c, e) -- lava next to water (not below it) turns to stone
+    local f, l = fluidAt(a, c, e)
+    if f ~= "lava" then return end
+    for _, d in ipairs({ { 1, 0, 0 }, { -1, 0, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 0, 1, 0 } }) do
+      if fluidAt(a + d[1], c + d[2], e + d[3]) == "water" then
+        if l == 0 then put(a, c, e, "obsidian") elseif l <= 4 then put(a, c, e, "cobble") end
+        S.mixed = (S.mixed or 0) + 1
+        return
+      end
+    end
+  end
+  mix(x, y, z)
+  for _, d in ipairs({ { 0, 0, 0 }, { 1, 0, 0 }, { -1, 0, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 0, 1, 0 }, { 0, -1, 0 } }) do
+    mix(x + d[1], y + d[2], z + d[3]); wake(x + d[1], y + d[2], z + d[3])
+  end
+end
+function put(x, y, z, k) set(x, y, z, k); touch(x, y, z) end
+local function solidF(x, y, z) local f, k = fluidAt(x, y, z); return f == "robot" or f == nil and k ~= nil end
+local function into(f, x, y, z) -- can this fluid flow in there?
+  local g = fluidAt(x, y, z)
+  return g ~= f and g ~= "lava" and not solidF(x, y, z)
+end
+local function pour(f, x, y, z, l) if into(f, x, y, z) then put(x, y, z, f .. l) end end
+local function slope(f, x, y, z, n, from) -- steps to the next edge
+  local best = 1000
+  for i, d in ipairs(FD) do
+    if i ~= from then
+      local a, c = x + d[1], z + d[2]
+      local g, l = fluidAt(a, y, c)
+      if not solidF(a, y, c) and not (g == f and l == 0) then
+        if not solidF(a, y - 1, c) then return n end
+        if n < (f == "lava" and 2 or 4) then best = math.min(best, slope(f, a, y, c, n + 1, i % 2 == 1 and i + 1 or i - 1)) end
+      end
+    end
+  end
+  return best
+end
+local function flow(x, y, z, slow)
+  local f, l = fluidAt(x, y, z)
+  if not f or f == "robot" then return end
+  local j = f == "lava" and 2 or 1
+  if l > 0 then
+    local low, near2 = -100, 0
+    for _, d in ipairs(FD) do
+      local g, m = fluidAt(x + d[1], y, z + d[2])
+      if g == f then
+        if m == 0 then near2 = near2 + 1 elseif m >= 8 then m = 0 end
+        if low < 0 or m < low then low = m end
+      end
+    end
+    local new = low + j
+    if new >= 8 or low < 0 then new = -1 end
+    local g, m = fluidAt(x, y + 1, z)
+    if g == f then new = m >= 8 and m or m + 8 end
+    if near2 >= 2 and f == "water" then
+      local g2, m2 = fluidAt(x, y - 1, z)
+      if solidF(x, y - 1, z) or g2 == f and m2 == 0 then new = 0 end
+    end
+    if f == "lava" and l < 8 and new < 8 and new > l and not slow and rnd() < 0.75 then return wake(x, y, z, 90, true) end -- it dries slowly
+    if new ~= l then
+      l = new
+      if new < 0 then put(x, y, z, false) else
+        put(x, y, z, new == 0 and f or f .. new); if new == 0 then S.reborn = (S.reborn or 0) + 1 end
+      end
+    end
+  end
+  if l < 0 then return end
+  if into(f, x, y - 1, z) then
+    if f == "lava" and fluidAt(x, y - 1, z) == "water" then put(x, y - 1, z, "stone"); S.mixed = (S.mixed or 0) + 1; return end
+    pour(f, x, y - 1, z, l >= 8 and l or l + 8)
+  elseif l == 0 or solidF(x, y - 1, z) then
+    local n = l >= 8 and 1 or l + j
+    if n >= 8 then return end
+    local best, to = 1000, {}
+    for i, d in ipairs(FD) do
+      local a, c = x + d[1], z + d[2]
+      local g, m = fluidAt(a, y, c)
+      if not solidF(a, y, c) and not (g == f and m == 0) then
+        local w = not solidF(a, y - 1, c) and 0 or slope(f, a, y, c, 1, i % 2 == 1 and i + 1 or i - 1)
+        if w < best then to = {} end
+        if w <= best then to[#to + 1] = d; best = w end
+      end
+    end
+    for _, d in ipairs(to) do pour(f, x + d[1], y, z + d[2], n) end
+  end
+end
+local function flowAll() -- everything that is due by now
+  while fqMin <= S.ticks do
+    local due, now = FQ[fqMin], S.ticks
+    FQ[fqMin] = nil
+    S.ticks = fqMin -- (what follows is counted from the time it was due)
+    local list = {}
+    for k in pairs(due) do list[#list + 1] = k end
+    table.sort(list)
+    for _, k in ipairs(list) do local c = due[k]; S.flows = (S.flows or 0) + 1; flow(c[1], c[2], c[3], c[4]) end
+    S.ticks, fqMin = now, math.huge
+    for t in pairs(FQ) do if t < fqMin then fqMin = t end end
+  end
+end
+FLOW = flowAll
+
 local late
 local function call() S.calls = S.calls + 1; tick(1); if late then late() end end
 -- Blocks the robot has walked past (1 block to the side, its own row +-1) and left standing when it is 6 steps away:
@@ -277,11 +418,11 @@ local function watchPassed()
   for x = R.x - 1, R.x + 1 do for z = R.z - 1, R.z + 1 do for y = R.y - 1, R.y + 1 do
     if x >= b.minX and x <= b.maxX and z >= b.minZ and z <= b.maxZ and y >= P.yMin and y <= P.yMax then
       local k = get(x, y, z)
-      if k and k ~= "bedrock" and k ~= "locked" and k ~= "water" and not BLOCKS[k].dock then near[key(x, y, z)] = { x, y, z } end
+      if k and k ~= "bedrock" and k ~= "locked" and not BLOCKS[k].fluid and not BLOCKS[k].dock then near[key(x, y, z)] = { x, y, z } end
     end
   end end end
 end
-local function passable(k) return k == nil or BLOCKS[k].fluid == true end
+local function passable(k) return k == nil or BLOCKS[k].fluid ~= nil end
 local function solidAt(x, y, z) return not passable(get(x, y, z)) end
 local function offs(side)
   if side == 0 then return 0, -1, 0 elseif side == 1 then return 0, 1, 0 end
@@ -312,8 +453,11 @@ function comp.move(side)
   if dy >= 0 and not (adj(R.x, R.y, R.z) or adj(nx, ny, nz) or near(R.x, R.y, R.z)) then
     S.hoverFail = S.hoverFail + 1; refuse(); return nil, "impossible move"
   end
+  local ox, oy, oz = R.x, R.y, R.z
   R.x, R.y, R.z = nx, ny, nz
-  use("eMove", 15 * (P.cost or 1)); S.moves = S.moves + 1; tick(10, 0.2); watchPassed(); late()
+  if k then set(nx, ny, nz, false); S.drunk = (S.drunk or 0) + 1 end -- (Robot.move: setBlockToAir, then the robot's block)
+  touch(nx, ny, nz)
+  use("eMove", 15 * (P.cost or 1)); S.moves = S.moves + 1; tick(8, 0.2); touch(ox, oy, oz); tick(2, 0.2); watchPassed(); late()
   return true
 end
 function comp.turn(cw) R.d = (R.d + (cw and 1 or 3)) % 4; use("eTurn", 2.5); S.turns = S.turns + 1; tick(10, 0.2); return true end
@@ -386,7 +530,7 @@ local function breakAt(x, y, z)
       end
     end
   end
-  set(x, y, z, false); S.dug = S.dug + 1; energy = energy - 0.05; S.eUsed = S.eUsed + 0.05
+  put(x, y, z, false); S.dug = S.dug + 1; energy = energy - 0.05; S.eUsed = S.eUsed + 0.05
   if BLOCKS[k].drop ~= false then
     local d, n = BLOCKS[k].per, 1
     if d and P.one ~= true then n = ri(d[1], d[2]); if d[3] and P.fortune then n = n * (math.max(0, ri(0, P.fortune + 1) - 1) + 1) end end
@@ -408,7 +552,7 @@ function comp.swing(side, _, sneaky)
   local dx, dy, dz = offs(side)
   local x, y, z = R.x + dx, R.y + dy, R.z + dz
   local k = get(x, y, z)
-  if passable(k) then S.airSwings = S.airSwings + 1; tick(1); return false, "air" end
+  if passable(k) then S.airSwings = S.airSwings + 1; tick(1); return false, k and "liquid" or "air" end
   local bl = BLOCKS[k]
   local matches = effective(bl)
   if bl.h < 0 or not canHarvest(bl) then S.wrongTool = S.wrongTool + 1; tick(1); return false, "block" end
@@ -478,10 +622,14 @@ function comp.place(side)
   local st = slots[R.sel]
   local there = get(x, y, z) -- (water and lava are replaceable: ItemBlock.onItemUse -> World.mayPlace)
   if not st or st.tool or there and not passable(there) or not adj(x, y, z) then tick(1); return false end
+  local b = P.bounds
+  if P.claim and (x < b.minX or x > b.maxX or z < b.minZ or z > b.maxZ) then S.refused = (S.refused or 0) + 1; tick(10); return false end -- (the claim of somebody else)
   local as = st.item == "minecraft:dirt" and "dirt" or st.item == "minecraft:netherrack" and "nether" or st.item == "minecraft:cobblestone" and "filler" or st.item == "granite" and "granite"
+  if not as then for n, bl in pairs(BLOCKS) do if (bl.drop or bl.name) == st.item and not bl.fluid and not bl.per and (not as or n < as) and st.item ~= P.notBlock then as = n end end end -- (stone of a mod; P.notBlock = an item that only looks like a block)
   if not as then tick(1); return false end
   st.n = st.n - 1; if st.n == 0 then slots[R.sel] = nil end
-  set(x, y, z, as); OWN = OWN or {}; OWN[x .. "," .. y .. "," .. z] = true; S.placed = (S.placed or 0) + 1; tick(10); return true
+  if there then S.plugged = (S.plugged or 0) + 1 end
+  put(x, y, z, as); OWN = OWN or {}; OWN[x .. "," .. y .. "," .. z] = true; S.placed = (S.placed or 0) + 1; tick(10); return true
 end
 function comp.count(s) local st = slots[s or R.sel]; return st and st.n or 0 end
 function comp.space(s) return 64 - comp.count(s) end
@@ -765,7 +913,7 @@ if S.crashed then -- reboot: fresh modules, same world and disk, auto-resume
   if not disk["/maxim/digger_state.lua"] and not disk["/maxim/digger_state.lua.tmp"] then finished = true end -- the job was already done: it waits in the menu
   S.crashPose = R.x .. "," .. R.y .. "," .. R.z
   S.believed = nv.pos.x .. "," .. nv.pos.y .. "," .. nv.pos.z; S.log[#S.log + 1] = "[POWER CUT] at " .. S.crashPose
-  for _, n in ipairs({ "tools", "tasks", "nav", "radar", "state", "config", "loot", "charger", "autopilot", "miner" }) do loaded[n] = nil end
+  for _, n in ipairs({ "tools", "tasks", "nav", "radar", "state", "config", "loot", "charger", "autopilot", "miner", "fluid" }) do loaded[n] = nil end
   env.require("config").hasHoverUpgrade = P.hover and true or false
   nv = env.require("nav")
   ok, err = pcall(assert(load(P.files.main, "@main", "t", env)))
@@ -776,6 +924,19 @@ S.phases[phase] = (S.phases[phase] or 0) + S.ticks - phaseAt
 local ps = {}
 for k, v in pairs(S.phases) do ps[#ps + 1] = string.format("%s %.1f", k, v / 1200) end
 table.sort(ps); S.phase = table.concat(ps, " | ")
+MAX_TICKS = math.huge
+S.wetNow = 0
+local function wet() -- fluid inside the area: blocks, and how many of them are sources
+  local n, src, first = 0, 0, nil
+  for x = b.minX, b.maxX do for z = b.minZ, b.maxZ do for y = P.checkLo or P.yMin, P.yMax do
+    local bl = BLOCKS[get(x, y, z) or ""]
+    if bl and bl.fluid then n = n + 1; if bl.level == 0 then src = src + 1; first = first or x .. "," .. y .. "," .. z .. "=" .. bl.fluid end end
+  end end end
+  return n, src, first
+end
+S.wetNow = wet()
+do local t = S.ticks; for _ = 1, 400 do if fqMin == math.huge then break end; S.ticks = S.ticks + 5; flowAll() end; S.ticks = t end
+S.wet, S.springs, S.wetAt = wet()
 local left, leftOre, total = 0, 0, 0; local hist = {}
 local yLo = P.yMin
 for x = b.minX, b.maxX do for z = b.minZ, b.maxZ do for y = P.checkLo or yLo, P.yMax do

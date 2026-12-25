@@ -19,6 +19,9 @@ return {
   -- Set to true if you install a Hover Upgrade (Tier 1 or 2)
   hasHoverUpgrade = false,
 
+  -- Water and lava: close the leaks and drain the lakes in every layer (false = dig on and leave them as they are)
+  removeFluids = true,
+
   -- Built-in PC speaker beeps (boot, start, low battery, alerts, complete)
   soundEnabled = true,
 

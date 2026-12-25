@@ -64,7 +64,7 @@ end
 
 -- Forget the map (RAM for the route planner). The layer is looked at anew afterwards.
 function M.reset()
-  map, eyes, calm, full = nil, nil, 0, 0
+  map, eyes, calm, full, package.loaded.fluid = nil, nil, 0, 0, nil
   if nav then nav.map = nil end
 end
 function M.layer() return layer end
@@ -1067,6 +1067,29 @@ local function stopped(st)
   return ENDS[st] and st or nil
 end
 
+-- Water and lava (fluid.lua): "more" = there is something to dig again
+M.fluids = true
+M.flood = 0 -- leaks of the last layer that could not be closed: no blocks, or nothing there for them to hold on to
+M.source = nil -- the row in a layer above from which it still comes
+local wetTimes, trips = 0, 0
+local function dry()
+  if not canLook or not M.fluids or wetTimes >= 6 then return "ok" end
+  local top = layer.taskYMax + 1
+  local list = eyes.leaks(map, (up or top < 0) and top or nil, function(x, y, z) return state(x, y, z) == FREE end)
+  if #list == 0 and not map.damp then return "ok" end
+  local fluid = require("fluid")
+  wetTimes = wetTimes + 1
+  M.state = "FLUIDS"
+  for k, why in pairs(wetTimes == 1 and map.skip or {}) do -- what could not be taken in the water gets another chance
+    if why ~= "bedrock" and why ~= "hard" and why ~= "deep" and why ~= "dock" then map.skip[k], tries[k], noStart = nil, nil, {} end
+  end
+  local st = fluid.dry({ map = map, layer = layer, eyes = eyes, nav = nav, tools = tools, loot = loot, log = log, house = house, state = state, go = go, times = wetTimes, leaks = list })
+  M.flood, M.source, M.refused = fluid.open or 0, fluid.source, fluid.refused
+  M.state = "DIGGING"
+  if st ~= "ok" and st ~= "more" and trips < 20 then wetTimes, trips = wetTimes - 1, trips + 1 end -- (a trip home in between: go on with it)
+  return st
+end
+
 -- Dig one layer. Returns "ok" (done), "bottom" (done, and there is bedrock below), "again" (start it once more), "shut" (the
 -- dock is walled in, no swing stays inside the task) or a stop code.
 function M.dig(L, planNow, context, isQuarry)
@@ -1112,7 +1135,7 @@ function M.dig(L, planNow, context, isQuarry)
     return "again"
   end
   if up and ctx.passIdx == 1 and nav.atHome() and not M.wider and plan.aoe == 3 then nav.enter(plan.bounds, true); second = true end
-  swings, quick = 0, 0
+  swings, quick, wetTimes, trips, M.flood, M.source = 0, 0, 0, 0, 0, nil
   while true do
     local st = house()
     if stopped(st) then return stopped(st) end
@@ -1128,10 +1151,12 @@ function M.dig(L, planNow, context, isQuarry)
       break
     end
     local run = nextRun()
-    if not run and not (later and not final and secondChance()) then break end
-    if not run then run = nextRun() end
-    if not run then break end
-    if run.look then
+    if not run and later and not final and secondChance() then run = nextRun() end
+    if not run then -- everything is dug: is there water or lava? What it puts in there is dug next
+      st = dry()
+      if stopped(st) then return stopped(st) end
+      if st == "ok" then break end
+    elseif run.look then
       st = lookAt(run)
       if stopped(st) then return stopped(st) end
       local x, z = laneCell(run.lane, run.u)
@@ -1200,6 +1225,7 @@ end
 function M.survey(task, det)
   local lib = nav.eyes()
   if not lib or task.vertical == "up" or task.shift or tasks.isFlat(task) then return end
+  if (task.startY or 0) < 0 then task.shift = 0; return end -- a room in the rock: a cave or a lake in it is no low ground
   local b = tasks.computeBounds(task)
   local top, cols = (task.startY or 0) - 1, {}
   for i = 0, 3 do

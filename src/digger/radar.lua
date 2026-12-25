@@ -39,9 +39,10 @@ function M.geoScan(wx, wz, wy, w, d, h)
   if not geo then return nil end
   local ok, data = pcall(geo.scan, wx, wz, wy, w, d, h, true)
   if not ok or type(data) ~= "table" then return nil end
-  for i = 1, #data do if data[i] >= 90 then data[i] = 0 end end -- water/lava are passable
+  local wet = nil
+  for i = 1, #data do if data[i] >= 90 then data[i] = 0; wet = wet or {}; wet[i] = true end end -- water/lava are passable
   if wx <= 0 and wx + w > 0 and wz <= 0 and wz + d > 0 and wy <= 0 and wy + h > 0 then data[1 - wx + (-wz - wy * d) * w] = 0 end -- the robot itself
-  return data
+  return data, wet
 end
 
 function M.calibrateCompass()
@@ -127,13 +128,13 @@ function M.depthBelow()
   return data and 32 or nil
 end
 
--- Scan a box given in LOCAL offsets from the robot (max 64 blocks); fn(x, y, z, hardness) in job coordinates
+-- Scan a box given in LOCAL offsets from the robot (max 64 blocks); fn(x, y, z, hardness, water or lava?) in job coordinates
 local function scanBox(x0, x1, y0, y1, z0, z1, fn)
   local ax, az = toWorld(x0, z0)
   local bx, bz = toWorld(x1, z1)
   local mx, mz = min(ax, bx), min(az, bz)
   local w, d, h = abs(ax - bx) + 1, abs(az - bz) + 1, y1 - y0 + 1
-  local data = M.geoScan(mx, mz, y0, w, d, h)
+  local data, wet = M.geoScan(mx, mz, y0, w, d, h)
   if not data then return false end
   local px, py, pz, i = nav.pos.x, nav.pos.y, nav.pos.z, 0
   for iy = 0, h - 1 do
@@ -141,7 +142,7 @@ local function scanBox(x0, x1, y0, y1, z0, z1, fn)
       for ix = 0, w - 1 do
         i = i + 1
         local lx, lz = toLocal(mx + ix, mz + iz)
-        fn(px + lx, py + y0 + iy, pz + lz, data[i] or 0)
+        fn(px + lx, py + y0 + iy, pz + lz, data[i] or 0, wet and wet[i])
       end
     end
   end
@@ -238,6 +239,16 @@ function M.reach(m, dx, dz)
   return view[q]
 end
 
+-- Any box (at most 64 blocks) in job coordinates: fn(x, y, z, hardness, wet). false = out of reach
+function M.box(m, x0, x1, y0, y1, z0, z1, fn)
+  local px, py, pz = nav.pos.x, nav.pos.y, nav.pos.z
+  local fx = abs(x0 - px) > abs(x1 - px) and x0 - px or x1 - px
+  local fz = abs(z0 - pz) > abs(z1 - pz) and z0 - pz or z1 - pz
+  local far = max(abs(fx), abs(fz))
+  if max(far, abs(y0 - py), abs(y1 - py)) > 32 or far > M.reach(m, fx, fz) then return false end
+  return scanBox(x0 - px, x1 - px, y0 - py, y1 - py, z0 - pz, z1 - pz, fn)
+end
+
 -- Look at the columns x0..x1, z0..z1 (at most 64 blocks). Returns blocks seen, or nil = out of reach.
 function M.look(m, x0, x1, z0, z1)
   local px, py, pz = nav.pos.x, nav.pos.y, nav.pos.z
@@ -253,20 +264,59 @@ function M.look(m, x0, x1, z0, z1)
     end
   end
   local n, col = 0, {}
-  if not scanBox(x0 - px, x1 - px, y0, y1, z0 - pz, z1 - pz, function(x, y, z, h)
+  if not scanBox(x0 - px, x1 - px, y0, y1, z0 - pz, z1 - pz, function(x, y, z, h, wet)
     local c = (x - x0) * 64 + z - z0
+    if wet then -- water or lava: what is wet at the first look has always been there, the rest has only flowed in (fluid.lua)
+      local r = P2[y - m.y0]
+      m.damp = true
+      if m.now then M.set(m.now, x, z, (M.get(m.now, x, z) or 0) + r) end
+      if M.get(m, x, z) == nil and floor(m.need / r) % 2 == 1 and not m.part[keyOf(x, y, z)] then
+        m.wet = m.wet or { z = {}, x0 = m.x0 }
+        M.set(m.wet, x, z, (M.get(m.wet, x, z) or 0) + r)
+      end
+    end
     local bit = note(m, x, y, z, h, near)
     if bit > 0 then n = n + 1 else local k = keyOf(x, y, z); m.near[k], m.kind[k] = nil, nil end
     col[c] = (col[c] or 0) + bit
   end) then return nil end
-  for x = x0, x1 do for z = z0, z1 do M.set(m, x, z, col[(x - x0) * 64 + z - z0]) end end
+  for x = x0, x1 do for z = z0, z1 do
+    local v, old = col[(x - x0) * 64 + z - z0], M.get(m, x, z)
+    if old and m.damp and v > old then m.grown = true end -- water and lava have met: that makes stone
+    M.set(m, x, z, v)
+  end end
   return n
+end
+
+-- Water or lava right outside the border of this layer, and over the ceiling of a room, next to a place that is free:
+-- { x, y, z, the robot's x, y, z, direction or "up" }, for fluid.lua. free(x, y, z) = is this cell free? (One scan per side)
+function M.leaks(m, top, free)
+  local out, b, y0, y1 = {}, m.b, m.y0, m.y0 + m.rows - 1
+  local n = floor(64 / m.rows)
+  for d = 0, 3 do
+    local dx, dz = d == 0 and 1 or d == 2 and -1 or 0, d == 1 and 1 or d == 3 and -1 or 0
+    local line = d == 0 and b.maxX + 1 or d == 2 and b.minX - 1 or d == 1 and b.maxZ + 1 or b.minZ - 1
+    local lo, hi = dx ~= 0 and b.minZ or b.minX, dx ~= 0 and b.maxZ or b.maxX
+    for a = lo, hi, n do
+      local e = min(hi, a + n - 1)
+      M.box(m, dx ~= 0 and line or a, dx ~= 0 and line or e, y0, y1, dz ~= 0 and line or a, dz ~= 0 and line or e, function(x, y, z, _, wet)
+        if wet and free(x - dx, y, z - dz) then out[#out + 1] = { x, y, z, x - dx, y, z - dz, d } end
+      end)
+    end
+  end
+  if top == y1 + 1 then
+    for x = b.minX, b.maxX, 8 do for z = b.minZ, b.maxZ, 8 do
+      M.box(m, x, min(b.maxX, x + 7), top, top, z, min(b.maxZ, z + 7), function(cx, y, cz, _, wet)
+        if wet and free(cx, y - 1, cz) then out[#out + 1] = { cx, y, cz, cx, y - 1, cz, "up" } end
+      end)
+    end end
+  end
+  return out
 end
 
 -- The whole window goes one row up (the robot walks higher over bedrock); the new top row is free
 function M.lift(m, rows)
   m.y0 = m.y0 + rows
-  for _, row in pairs(m.z) do
+  local function shift(row)
     for c = 2, 16, 2 do
       local v = row[c]
       if v then
@@ -276,6 +326,8 @@ function M.lift(m, rows)
       end
     end
   end
+  for _, row in pairs(m.z) do shift(row) end
+  for _, row in pairs(m.wet and m.wet.z or {}) do shift(row) end
   m.dug = FULL - (P2[max(0, m.rows - rows)] - 1)
   m.need = FULL - m.dug
 end

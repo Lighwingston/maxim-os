@@ -26,6 +26,7 @@ local ALL_FILES = {
   { src = "digger/radar.lua",   dst = "/maxim/radar.lua",          roles = { digger = true } },
   { src = "digger/nav.lua",     dst = "/maxim/nav.lua",            roles = { digger = true } },
   { src = "digger/miner.lua",   dst = "/maxim/miner.lua",          roles = { digger = true } },
+  { src = "digger/fluid.lua",   dst = "/maxim/fluid.lua",          roles = { digger = true } },
   { src = "digger/remote.lua",  dst = "/maxim/remote.lua",         roles = { digger = true } },
   { src = "digger/main.lua",    dst = "/maxim/digger.lua",         roles = { digger = true } },
   { src = "complex/config.lua", dst = "/maxim/complex_config.lua", roles = { complex = true }, keep = true },

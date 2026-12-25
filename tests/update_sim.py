@@ -120,7 +120,7 @@ function W.boot(root, floppy, isRobot)
     if e ~= "started" then return "stopped", W.out[#W.out] end
     W.cut, W.pull = nil, nil
     if not (fs.exists("/maxim/boot.lua") and fs.exists("/maxim/version.lua")) then return "crash", "boot or version missing" end
-    for _, n in ipairs({ "updater", "ui", "sound", "net", "state", "tools", "tasks", "nav", "loot", "miner", "radar", "autopilot", "charger", "remote" }) do
+    for _, n in ipairs({ "updater", "ui", "sound", "net", "state", "tools", "tasks", "nav", "loot", "miner", "fluid", "radar", "autopilot", "charger", "remote" }) do
       local c; st, c = guard(function() local g, e2 = env.loadfile("/maxim/" .. n .. ".lua"); if not g then error(e2, 0) end end)
       if st ~= "ok" then return st, c end
     end

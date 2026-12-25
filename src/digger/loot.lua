@@ -113,7 +113,7 @@ local function look(slot, ic)
       reported[stack.name] = true
       if onUnknown then onUnknown(stack.label or stack.name) end
     end
-    verdicts[slot] = { stack.name, v == "junk", oneEach(stack) }
+    verdicts[slot] = { stack.name, v == "junk", oneEach(stack), typeOf(stack, string.lower(stack.name), string.lower(stack.label or "")) }
   end
   return verdicts[slot]
 end
@@ -143,6 +143,41 @@ function M.filler(kind)
   end
 end
 
+-- A block to stop water or lava with: other stone first (cobblestone is needed for digging), then cobblestone, then dirt.
+-- Returns the slot, its kind and hardness, or nil. sure = only what is certainly a block
+function M.plug(sure)
+  if not component.isAvailable("inventory_controller") then return nil end
+  local best, rank = nil, 0
+  for slot = 1, invSize do
+    if robot.count(slot) == 0 then verdicts[slot] = nil
+    elseif not tools.isProtectedSlot(slot) then
+      local v = look(slot, component.inventory_controller)
+      local f = v and FILLER[v[1]]
+      local r = not v and 0 or f and (f[1] == "stone" and 2 or 1) or not sure and v[2] and v[3] and v[4] == "stone" and (v.no or 0) < 3 and 3 or 0
+      if r > rank then best, rank = slot, r end
+    end
+  end
+  if not best then return nil end
+  local f = FILLER[verdicts[best][1]]
+  return best, f and f[1] or "stone", f and f[2] or 1.5
+end
+
+-- How many of them are on board?
+function M.plugs()
+  local n = 0
+  for slot = 1, invSize do
+    local v = robot.count(slot) > 0 and not tools.isProtectedSlot(slot) and look(slot, component.inventory_controller)
+    if v and (FILLER[v[1]] or v[2] and v[3] and v[4] == "stone" and (v.no or 0) < 3) then n = n + robot.count(slot) end
+  end
+  return n
+end
+
+-- It could not be placed (n times): perhaps this is not a block
+function M.noPlug(slot, n)
+  local v = verdicts[slot]
+  if v and not FILLER[v[1]] then v.no = (v.no or 0) + n end
+end
+
 -- After placing a block from this slot: is it empty (or was it not what it seemed), look again before the next use.
 function M.used(slot, ok) if not ok or robot.count(slot) == 0 then verdicts[slot] = nil end end
 
@@ -166,11 +201,14 @@ function M.watch(swings)
   return free
 end
 
+local extra = 0 -- more stacks of stone that stay on board: there are n leaks to close
+function M.reserve(n) extra = n > 0 and math.min(math.ceil(n / 64) + 1, math.floor(invSize / 4)) or 0 end
+
 -- Throw junk out: all full stacks, then what has not been dug for a while, then the oldest until `room` slots are free
 -- (nil = everything). One stack of filler blocks per kind stays on board. Returns the number of stacks thrown.
 local function throw(room, fn)
   local ic = component.inventory_controller
-  local list, keep, most, free = {}, {}, {}, 0
+  local list, keep, most, free, spare = {}, {}, {}, 0, room and extra or 0
   M.useful = 0
   for slot = 1, invSize do
     local n = robot.count(slot)
@@ -185,7 +223,9 @@ local function throw(room, fn)
   local before, dropped = tools.items(), 0
   for i = 1, #list do
     local slot = list[i][1]
-    if slot ~= keep.stone and slot ~= keep.soft and (not room or free < room or list[i][2] < now - STALE) then
+    local v = spare > 0 and slot ~= keep.stone and slot ~= keep.soft and look(slot, ic)
+    if v and v[3] and v[4] == "stone" and (v.no or 0) < 3 then spare = spare - 1
+    elseif slot ~= keep.stone and slot ~= keep.soft and (not room or free < room or list[i][2] < now - STALE) then
       robot.select(slot)
       if fn() then
         if list[i][2] >= 0 and last and now - last[2] < 10 then M.waste = M.waste + 1 end

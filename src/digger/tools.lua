@@ -750,7 +750,7 @@ function M.swing(side, h, sure, single)
       end
       return "dug", got, suited, h
     end
-    if what == "air" or what == nil then return "air" end
+    if what == "air" or what == "liquid" or what == nil then return "air" end
     -- This tool cannot break it. An excavator in front of rock is normal; anything else is looked at first.
     if single then return "edge" end
     local c = h and not info and classOf(h, 0.05)
