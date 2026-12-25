@@ -1,11 +1,12 @@
 -- MAXIM-ELECTRONICS // Fluids v1.0: water and lava out of the pit (loaded only where there is any)
 -- A robot that moves into a fluid block deletes it, but water comes back between two sources, and what runs in through a
--- wall never ends. So, when a layer is dug:
---   1. Leaks: every wet block right outside the border, next to a free place, gets a block (placed, never dug).
---   2. Sources: the robot flies through all of them, line by line from the top, so that a place it leaves has a source on
---      one side at most. Where the water would come back all the same, a block goes there. What has only flowed in dries up
---      by itself. Sources are what was wet at the very first look (radar.lua).
---   3. It looks again. New stone (water and lava) and the blocks put in are dug like any others (miner.lua).
+-- wall never ends. What is dug beside a lake fills up as well: every free place between two sources becomes a source. So:
+--   1. A lake is drained as soon as the scanner sees it, before anything is dug beside it (M.first). The robot flies through
+--      all sources, line by line from the top, so that a place it leaves has a source on one side at most. Where the water
+--      would come back all the same, a block goes there. What has only flowed in dries up by itself.
+--   2. Leaks: every wet block right outside the border, next to a free place, gets a block (placed, never dug).
+--   3. When a layer is dug, it looks again (M.dry). New stone (water and lava) and the blocks put in are dug like any others.
+-- Sources are what was wet at the very first look (radar.lua).
 
 local sides = require("sides")
 local os = require("os")
@@ -58,22 +59,19 @@ end
 -------------------------------------------------------------------------------
 -- Leaks
 
--- It did not hold there although there is something solid beside it? Three times and never once a block that held: the server
--- does not allow it. (In open water it is normal: there is nothing to hold on to)
-local held, proofs = false, 0
-local function forbidden(l)
-  if held then return false end
+-- Is there anything solid beside this place, so that a block holds? One scan instead of a flight there
+local function holds(l)
   local solid = false
-  eyes.box(map, l[1] - 1, l[1] + 1, l[2] - 1, l[2] + 1, l[3] - 1, l[3] + 1, function(x, y, z, h, wet)
-    if h > 0.4 and not wet and abs(x - l[1]) + abs(y - l[2]) + abs(z - l[3]) == 1 and not (x == l[4] and y == l[5] and z == l[6]) then solid = true end
+  local seen = eyes.box(map, l[1] - 1, l[1] + 1, l[2] - 1, l[2] + 1, l[3] - 1, l[3] + 1, function(x, y, z, h, wet)
+    if h ~= 0 and not wet and abs(x - l[1]) + abs(y - l[2]) + abs(z - l[3]) == 1 and not (x == l[4] and y == l[5] and z == l[6]) then solid = true end
   end)
-  proofs = proofs + (solid and 1 or 0)
-  M.refused = proofs >= 3
-  return M.refused
+  return solid or not seen
 end
 
 -- Close them. In open water a block only holds next to another one, so the wall grows from the shore: what did not hold is
--- tried again as soon as its neighbour is there. Returns "ok" | "none" (no blocks on board) | a stop code, and how many are open
+-- tried again as soon as its neighbour is there. Returns "ok" | "none" (no blocks on board) | a stop code, and what is open
+-- It did not hold although there is something solid? Three times and never once a block that held: the server forbids it.
+local held, proofs = false, 0
 local function stop(list)
   local waiting = {}
   while #list > 0 do
@@ -85,10 +83,16 @@ local function stop(list)
       if cost < best then best, at = cost, i end
     end
     local l = table.remove(list, at)
-    if c.go(l[4], l[5], l[6]) then
+    if not holds(l) then waiting[#waiting + 1], l.n = l, (l.n or 0) + 1
+    elseif c.go(l[4], l[5], l[6]) then
       if l[7] ~= "up" then nav.face(l[7]) end
       local ok = plug(l[7] == "up" and sides.up or sides.front, l[1], l[2], l[3])
-      if ok == nil then return "none", #list + #waiting + 1 end
+      if ok == nil then
+        list[#list + 1] = l
+        for i = 1, #waiting do list[#list + 1] = waiting[i] end
+        return "none", list
+      end
+      l.done, l.n = ok, (l.n or 0) + 1
       if ok then
         held = true
         for i = #waiting, 1, -1 do
@@ -97,16 +101,19 @@ local function stop(list)
         end
       else
         waiting[#waiting + 1] = l
-        if forbidden(l) then
+        proofs = proofs + 1
+        M.refused = not held and proofs >= 3
+        if M.refused then
           if c.log then c.log("No blocks allowed outside: leaks stay open") end
           break
         end
       end
-    end
+    else l.n = (l.n or 0) + 1 end -- (no way there)
     local st = c.house()
-    if st ~= "ok" then return st, 0 end
+    if st ~= "ok" then return st, waiting end
   end
-  return "ok", #list + #waiting
+  for i = 1, #waiting do list[#list + 1] = waiting[i] end
+  return "ok", list
 end
 
 -------------------------------------------------------------------------------
@@ -140,24 +147,56 @@ local function boxOf(s) -- (one block wider)
   return { max(b.minX, a[1] - 1), min(b.maxX, a[2] + 1), max(b.minZ, a[3] - 1), min(b.maxZ, a[4] + 1) }
 end
 
--- The sources: wet since the first look, and what has become one between two of them
-local function sources(now, first)
+-- How far does the lake go? Look around it until nothing new turns up. Returns the box around it
+local function explore()
+  local n = floor(64 / map.rows)
+  local w = max(1, floor(n ^ 0.5))
+  local d, a = floor(n / w), nil
+  for _ = 1, 16 do
+    if not map.fresh then break end
+    local e = boxOf(map.fresh)
+    a = a and { min(a[1], e[1]), max(a[2], e[2]), min(a[3], e[3]), max(a[4], e[4]) } or e
+    map.fresh = nil
+    for x = a[1], a[2], w do
+      for z = a[3], a[4], d do
+        local x1, z1, new = min(a[2], x + w - 1), min(a[4], z + d - 1), false
+        for cx = x, x1 do for cz = z, z1 do new = new or eyes.get(map, cx, cz) == nil end end
+        if new then eyes.look(map, x, x1, z, z1) end
+      end
+    end
+  end
+  return a
+end
+
+-- The sources: wet since the first look, and what has become one between two of them. gone = drained already: what is wet
+-- there has only flowed in (nil = it did not dry up, so one of them has come back); all = it can be anywhere
+local function sources(now, gone, all)
+  local first = map.wet or { z = {}, x0 = map.x0 } -- (nothing wet at the first look: all of it has run in)
   local s = { z = {}, x0 = map.x0 }
   local y0, y1 = map.y0, map.y0 + map.rows - 1
   local function each(fn) for z = b.minZ, b.maxZ do if now.z[z] then for x = b.minX, b.maxX do for y = y0, y1 do if has(now, x, y, z) then fn(x, y, z) end end end end end end
   local count = 0
-  each(function(x, y, z) if not first or has(first, x, y, z) then mark(s, x, y, z, true) end end)
-  for _ = 1, 8 do
-    local more = false
-    each(function(x, y, z)
-      if has(s, x, y, z) then return end -- (what is below now does not count: it may have been dug since)
-      local n = 0
-      for d = 0, 3 do if has(s, x + DX[d], y, z + DZ[d]) then n = n + 1 end end
-      if n >= 2 then mark(s, x, y, z, true); more = true end
-    end)
-    if not more then break end
+  each(function(x, y, z) if all or has(first, x, y, z) and not (gone and has(gone, x, y, z)) then mark(s, x, y, z, true) end end)
+  -- Free places between two of them are sources as well, or will be in a moment: where the robot is now, or just was
+  local list = {}
+  each(function(x, y, z) if has(s, x, y, z) then list[#list + 1] = eyes.keyOf(x, y, z) end end)
+  local i = 1
+  while list[i] do
+    local k = list[i]
+    local x, y, z = k % 512 - 256, floor(k / 262144) - 512, floor(k / 512) % 512 - 256
+    for d = 0, 3 do
+      local x2, z2, n = x + DX[d], z + DZ[d], 0
+      if c.state(x2, y, z2) == 0 and not has(s, x2, y, z2) then
+        for e = 0, 3 do if has(s, x2 + DX[e], y, z2 + DZ[e]) then n = n + 1 end end
+        if n >= 2 and (has(now, x2, y, z2) or c.state(x2, y - 1, z2) ~= 0 or has(s, x2, y - 1, z2)) then
+          mark(s, x2, y, z2, true)
+          list[#list + 1] = eyes.keyOf(x2, y, z2)
+        end
+      end
+    end
+    i = i + 1
   end
-  each(function(x, y, z) if has(s, x, y, z) then count = count + 1 end end)
+  count = #list
   return s, count
 end
 
@@ -220,6 +259,21 @@ local function returns(s, x, y, z, n)
   return k >= 2
 end
 
+-- Lava, or another fluid that never makes new sources? side = where the robot has it
+local function dead(side)
+  local info = c.tools.analyze(side)
+  return info ~= nil and not tostring(info.name):find("water")
+end
+
+-- Leaks are still open: then water comes back from there while the robot is draining. It has to wait until they are closed
+local function pointless(open)
+  local l = open[1]
+  if not l then return false end
+  if not c.go(l[4], l[5], l[6]) then return true end
+  if l[7] ~= "up" then nav.face(l[7]) end
+  return not dead(l[7] == "up" and sides.up or sides.front)
+end
+
 -- One step backwards and a block into the place left: nothing can come back there. d = direction to go
 local function leave(d, x, y, z)
   nav.face((d + 2) % 4)
@@ -229,6 +283,7 @@ end
 
 -- Fly through all sources, the highest row first: where a robot moves in, the fluid is gone
 local function drink(s)
+  local function wet(x, y, z) return has(s, x, y, z) end -- (not through the lake: that would fill up again)
   for y = map.y0 + map.rows - 1, map.y0, -1 do
     local list = groups(s, y)
     while #list > 0 do
@@ -239,13 +294,19 @@ local function drink(s)
           if d < best then best, at = d, i end
         end
       end
-      local g = order(table.remove(list, at))
+      local g, lava = order(table.remove(list, at)), nil
       for i = 1, #g do
         local x, z = g[i][1], g[i][2]
-        if c.go(x, y, z) then
+        if c.go(x, y, z, wet) then
           mark(s, x, y, z, false)
+          map.gone = map.gone or { z = {}, x0 = map.x0 }
+          mark(map.gone, x, y, z, true)
           local n = g[i + 1]
-          if returns(s, x, y, z, n) then
+          local back = returns(s, x, y, z, n)
+          for d = 0, back and lava == nil and 3 or -1 do
+            if lava == nil and has(s, x + DX[d], y, z + DZ[d]) then lava = dead(nav.relSide(d)) end
+          end
+          if back and not lava then
             local d = n and abs(n[1] - x) + abs(n[2] - z) == 1 and (n[1] > x and 0 or n[1] < x and 2 or n[2] > z and 1 or 3) or nil
             for a = 0, not d and 3 or -1 do -- (the next one is not beside this one: any free place will do)
               local x2, z2 = x + DX[a], z + DZ[a]
@@ -280,6 +341,109 @@ local function above(a)
   return top
 end
 
+-- What has only run in dries up by itself: wait for it, as long as it gets less. Returns what is still wet, how much | nil, stop code
+local function settle(box, now, wet)
+  local same = 0
+  while wet > 0 and same < 8 do
+    os.sleep(1)
+    local st = c.house()
+    if st ~= "ok" then return nil, st end
+    local n = wet
+    now, wet = survey(box)
+    same = wet == n and same + 1 or 0
+  end
+  return now, wet
+end
+
+-- The geolyzer tells right beside the robot what is a source (metadata 0), what has run out of one (1-7, more with every
+-- block) and what falls down from above (8-15). d = direction 0-3, 4 = down. Returns nil when there is no fluid
+local function level(d)
+  if d < 4 then nav.face(d) end
+  local info = c.tools.analyze(d < 4 and sides.front or sides.down)
+  return info and (tonumber(info.hardness) or 0) >= 90 and tonumber(info.metadata) or nil
+end
+
+-- Up the stream from there: does it come from a source inside the task?
+local function spring(d)
+  for _ = 1, 8 do
+    local m, p = level(d), nav.pos
+    if not m or m > 7 then return false elseif m == 0 then return true end
+    local x, y, z = p.x + (DX[d] or 0), d == 4 and p.y - 1 or p.y, p.z + (DZ[d] or 0)
+    if c.state(x, y, z) ~= 0 or not c.go(x, y, z) then return false end
+    local first = nav.dir
+    d = nil
+    for i = 0, 3 do
+      local e = (first + i) % 4
+      local n = c.state(p.x + DX[e], p.y, p.z + DZ[e]) == 0 and level(e)
+      if n == 0 then return true end
+      if n and n < m then d, m = e, n end
+    end
+    if not d then return false end
+  end
+  return false
+end
+
+-- Is it only running water? Up to three places are followed to where it comes from, starting where it is dry
+local function runs(s, now)
+  local seen, last = 0, {}
+  while seen < 3 do
+    local p, best, at = nav.pos, 40, nil
+    for y = map.y0, map.y0 + map.rows - 1 do for x = b.minX, b.maxX do for z = b.minZ, b.maxZ do
+      if s.z[z] and has(s, x, y, z) then
+        for d = 0, 4 do
+          local x2, y2, z2 = x - (DX[d] or 0), d == 4 and y + 1 or y, z - (DZ[d] or 0)
+          local cost = abs(x2 - p.x) + abs(y2 - p.y) + abs(z2 - p.z)
+          for i = 1, #last do if abs(x - last[i][1]) + abs(z - last[i][2]) < 5 then cost = 99 end end
+          if cost < best and c.state(x2, y2, z2) == 0 and not has(now, x2, y2, z2) then best, at = cost, { x, z, x2, y2, z2, d } end
+        end
+      end
+    end end end
+    if not at then break end
+    last[#last + 1] = at
+    if c.go(at[3], at[4], at[5]) then
+      if spring(at[6]) then return false end
+      seen = seen + 1
+    end
+    if #last > 5 then break end
+  end
+  return seen > 0
+end
+
+-- A lake has just come into sight, or a swing has opened a leak: that comes first. Returns "ok" | a stop code.
+-- map.wait = a lake that has to wait, for want of blocks for its leaks (miner.lua digs far away from it then)
+function M.first(context)
+  c, map, nav, eyes = context, context.map, context.nav, context.eyes
+  b, M.placed = map.b, 0
+  local a = map.fresh and explore() or nil
+  local st, try = "ok", c.leaks()
+  if #try > 0 and not M.refused then st = stop(try) end
+  if st ~= "ok" and st ~= "none" then
+    map.fresh = map.fresh or a and map.wet -- (a trip home in between: go on with it)
+    return st
+  end
+  if not a then return "ok" end
+  local now, wet = survey(a)
+  if wet > 0 and c.flooded and above() and runs(sources(now, map.gone), now) then -- it comes from the layer above, where a leak is still open: no lake
+    map.unsure = true
+    return "ok"
+  end
+  if c.old and wet > 0 and not map.known then -- the robot has been here before: is this what is left of the last time?
+    now, wet = settle(a, now, wet)
+    if not now then map.fresh = map.wet; return wet end
+  end
+  local s, count = sources(now, map.gone)
+  if count == 0 then return "ok" end
+  local open = {}
+  for _, l in ipairs(c.leaks(true)) do
+    if l[4] >= a[1] and l[4] <= a[2] and l[6] >= a[3] and l[6] <= a[4] then open[#open + 1] = l end
+  end
+  if pointless(open) then map.wait = s; return "ok" end
+  if c.log then c.log("Draining " .. count .. " blocks of water or lava") end
+  st = drink(s)
+  if st == "ok" then map.drained = true else map.fresh = s end
+  return st
+end
+
 -- "ok" = dry, or nothing more can be done | "more" = there is something to dig (the blocks put in) | a stop code
 function M.dry(context)
   c, map, nav, eyes = context, context.map, context.nav, context.eyes
@@ -288,34 +452,28 @@ function M.dry(context)
   M.source = nil -- the row above from which it comes
   M.open = 0 -- leaks that could not be closed
   if #list > 0 and c.times == 1 and c.log and not M.refused then c.log("Closing " .. #list .. " leaks") end
-  local st, open = "ok", #list
+  local st, open = "ok", list
   if not M.refused then st, open = stop(list) end
-  M.open = open
+  M.open = #open
   local closed = M.placed -- (what is stopped here may find another way in: look again)
-  if st == "none" then return "ok" elseif st ~= "ok" then return st end
-  local first, box = map.wet, not map.grown and map.wetBox or nil
-  map.grown = nil -- (set again by the next look that finds new stone: that has to be dug)
+  if st ~= "ok" and st ~= "none" then return st end
+  local box = not map.grown and map.wetBox or nil
+  map.grown, map.wait = nil, nil -- (grown: set again by the next look that finds new stone: that has to be dug)
   local now, wet = survey(box)
-  if wet > 0 and (c.times > 1 or not first) then
-    M.source = above(box)
-    if M.source or open > 0 then return map.grown and "more" or "ok" end
-    if closed > 0 and c.times == 1 then return "more" end -- (does it dry up now?)
-  end
-  if c.times > 1 then -- the sources are gone, what ran out of them needs a moment. What stays is a source that came back
-    local same = 0
-    while wet > 0 and same < 8 do
-      os.sleep(1)
-      st = c.house()
-      if st ~= "ok" then return st end
-      local n = wet
-      now, wet = survey(box)
-      same = wet == n and same + 1 or 0
-    end
-  end
   if wet == 0 then return (closed > 0 or map.grown) and "more" or "ok" end
-  local s, count = sources(now, c.times == 1 and first)
-  if count == 0 then return (c.times == 1 or map.grown) and "more" or "ok" end
-  map.wetBox = boxOf(s)
+  map.wetBox = map.wetBox or boxOf(now)
+  local s, count = sources(now, map.gone)
+  if count == 0 or c.times > 1 or map.unsure then -- every source is gone. What ran out of them needs a moment
+    M.source = above(box)
+    if M.source or #open > 0 then return map.grown and "more" or "ok" end
+    if closed > 0 and c.times == 1 then return "more" end
+    now, wet = settle(box, now, wet)
+    if not now then return wet end
+    if wet == 0 then return (closed > 0 or map.grown) and "more" or "ok" end
+    s, count = sources(now) -- it does not dry up: one of them has come back
+    if count == 0 or c.times > 2 then s, count = sources(now, nil, true) end
+  end
+  if pointless(open) then return "ok" end
   st = drink(s)
   return st == "ok" and "more" or st
 end

@@ -31,6 +31,7 @@ local FREE, BLOCK, UNSEEN, ROCK, OUT, LATER, ABOVE = 0, 1, 2, 3, 4, 5, 6
 
 local tools, nav, loot, eyes = nil, nil, nil, nil -- eyes: map functions; canLook: is there a working scanner?
 local canLook = false
+local lakes = {} -- layers left wet: where the lake was at the first look. Later on nobody can tell it from what has run in
 local tries, noStart, later = {}, {}, {} -- swings per block; starts nobody can get to; blocks given up (nil = second round)
 local map, layer, plan, lanes, up, quarry = nil, nil, nil, nil, false, false
 local items = 0               -- what the last swing brought in
@@ -51,7 +52,7 @@ M.quick = 0.7                 -- share of the swings in the last layer that brok
 M.lane, M.done = 0, 0         -- progress: finished lanes, finished slices of the next one
 
 function M.init(toolsMod, navMod, lootMod, houseFn, logFn)
-  tools, nav, loot, house, log = toolsMod, navMod, lootMod, houseFn, logFn
+  tools, nav, loot, house, log, lakes = toolsMod, navMod, lootMod, houseFn, logFn, {}
   nav.onDig = function(x, y, z) if map then M.free(x, y, z) end end
   nav.fill = function(side, kind)
     local slot, h = loot.filler(kind)
@@ -90,7 +91,9 @@ local function state(x, y, z)
 end
 
 -- Can the robot fly there? Over the pit, at the height of the dock, there is usually nothing in the way (nav.step looks).
+local avoid = nil -- function(x, y, z): fly around these places (water that would come back)
 local function open(x, y, z)
+  if avoid and avoid(x, y, z) then return false end
   local st = state(x, y, z)
   return st == FREE or st == ABOVE and y == 0 and not up, st == FREE
 end
@@ -396,7 +399,7 @@ end
 local ORDERS = { { "y", "x", "z" }, { "y", "z", "x" }, { "x", "z", "y" }, { "z", "x", "y" }, { "x", "y", "z" }, { "z", "y", "x" } }
 
 -- Straight there if one of the simple ways is free, else let the navigation find or dig a way
-local function walk(x, y, z)
+local function walk(x, y, z, only) -- only = give up instead of digging a way
   local p, t = nav.pos, { x = x, y = y, z = z }
   if p.x == x and p.y == y and p.z == z then return true end
   local best, turns = nil, 99
@@ -419,17 +422,23 @@ local function walk(x, y, z)
     for _, a in ipairs(best) do
       while p[a] ~= t[a] do
         local s = t[a] > p[a] and 1 or -1
-        if not stepTo(a == "x" and p.x + s or p.x, a == "y" and p.y + s or p.y, a == "z" and p.z + s or p.z) then return follow(x, y, z) or nav.goTo(x, y, z) end
+        if not stepTo(a == "x" and p.x + s or p.x, a == "y" and p.y + s or p.y, a == "z" and p.z + s or p.z) then return follow(x, y, z) or not only and nav.goTo(x, y, z) end
       end
     end
     return true
   end
-  return follow(x, y, z) or nav.goTo(x, y, z)
+  return follow(x, y, z) or not only and nav.goTo(x, y, z)
 end
 
-local function go(x, y, z) -- a few blocks are not worth breaking something outside the task on the way
+local function go(x, y, z, wet) -- a few blocks are not worth breaking something outside the task on the way. wet = see avoid
   nav.strict = not M.wider
-  local ok = walk(x, y, z)
+  local ok = false
+  if wet then
+    avoid = function(a, b, c) return (a ~= x or b ~= y or c ~= z) and wet(a, b, c) end
+    ok = walk(x, y, z, true)
+    avoid = nil
+  end
+  ok = ok or walk(x, y, z)
   nav.strict = false
   return ok
 end
@@ -509,7 +518,7 @@ local function takeAll(collect, anchor, limit)
   for _ = 1, 400 do
     local cells, p = collect(), nav.pos
     if #cells == 0 then break end
-    local best, bc, ba, bk, bMode = limit and limit * max(1, #cells / 12) or math.huge, nil, nil, nil, nil
+    local best, bc, ba, bk, bMode = limit and limit * max(1, #cells / 8) or math.huge, nil, nil, nil, nil
     local home = anchor and abs(p.x - anchor.x) + abs(p.y - anchor.y) + abs(p.z - anchor.z) or 0
     local fillers = {}
     local function canFill(kind)
@@ -767,7 +776,7 @@ local function bore(d, steps, lane)
       if nav.calibrateCompass() then return "again" end
     end
     local r = cut(d)
-    local last = n >= steps or r ~= "ok" or lane and not moreAhead(d)
+    local last = n >= steps or r ~= "ok" or map.fresh or lane and not moreAhead(d)
     if n - checked >= 6 or last and n > checked then lookBack(d, last); checked = n end
     local st = tidy(d, last)
     if st ~= "ok" then return st end
@@ -949,6 +958,18 @@ local function cellsOf(L, a, e)
   return out
 end
 
+-- Is a lake beside this run that has to wait? Dug now it would fill up: everything else comes first
+local function beside(L, a, e)
+  if not map.wait or map.through then return 0 end
+  for u = a - 1, e + 1 do
+    for c = -L.w - 1, L.w + 1 do
+      local x, z = laneCell(L, u, c)
+      if (eyes.get(map.wait, x, z) or 0) > 0 then return 5000 end
+    end
+  end
+  return 0
+end
+
 -- The cheapest next thing from here: a run of blocks along a lane, or a place that nobody has seen yet
 local function nextRun()
   local p, best, run, first = nav.pos, math.huge, nil, nil
@@ -975,6 +996,7 @@ local function nextRun()
         if s < 0 then n, unseen = n + 9, true else n = n + s end
       elseif a and u - e > GAP then
         local few, stuck = n <= (e - a + 1) * 3 and not unseen and L.w > 0, 0
+        local wet = beside(L, a, e)
         if not few then
           for back = 0, 1 do
             local su = back == 0 and max(L.lo + L.w, a - 1) or min(L.hi - L.w, e + 1)
@@ -982,13 +1004,13 @@ local function nextRun()
             local x, z = laneCell(L, su)
             if state(x, layer.walkY, z) == ROCK then su = back == 0 and max(L.lo + L.w, a) or min(L.hi - L.w, e) end
             local t = (d - nav.dir) % 4
-            local cost = (abs(su - pu) + side + deep) * MOVE + (t == 0 and 0 or t == 2 and 2 or 1) * TURN + i * LANE
+            local cost = (abs(su - pu) + side + deep) * MOVE + (t == 0 and 0 or t == 2 and 2 or 1) * TURN + i * LANE + wet
             if noStart[x .. ":" .. z .. ":" .. d] then stuck = stuck + 1
             elseif cost < best then best, run = cost, { lane = L, i = i, a = a, e = e, su = su, d = d, key = x .. ":" .. z .. ":" .. d } end
           end
         end
         if few or stuck == 2 then -- just a few blocks, or no way to either end: hit them from wherever it is possible
-          local cost = (abs(max(a, min(e, pu)) - pu) + max(0, side - 1) + deep) * MOVE + i * LANE
+          local cost = (abs(max(a, min(e, pu)) - pu) + max(0, side - 1) + deep) * MOVE + i * LANE + wet
           if cost < best then best, run = cost, { few = true, lane = L, i = i, a = a, e = e } end
         end
         a = nil
@@ -1067,13 +1089,25 @@ local function stopped(st)
   return ENDS[st] and st or nil
 end
 
+-- A room in the rock: the only way in is the shaft at the dock
+local function outside() return not up and (ctx.startY or 0) < 0 and nav.pos.y > layer.taskYMax end
+local function down()
+  if not outside() then return "ok" end
+  if nav.pos.y == 0 and not nav.atHome() then nav.moveToXZ(0, 0) end
+  return travel(nav.shaftMid(plan.bounds))
+end
+
 -- Water and lava (fluid.lua): "more" = there is something to dig again
 M.fluids = true
 M.flood = 0 -- leaks of the last layer that could not be closed: no blocks, or nothing there for them to hold on to
 M.source = nil -- the row in a layer above from which it still comes
+M.soaked = false -- it did not get dry
+M.back = false -- this layer has been dug before (main.lua goes back to leaks)
+local flooded, old = false, false -- the layer before was left wet; this one is not new
 local wetTimes, trips = 0, 0
 local function dry()
-  if not canLook or not M.fluids or wetTimes >= 6 then return "ok" end
+  if not canLook or not M.fluids then return "ok" end
+  if wetTimes >= 6 then M.soaked = true; return "ok" end
   local top = layer.taskYMax + 1
   local list = eyes.leaks(map, (up or top < 0) and top or nil, function(x, y, z) return state(x, y, z) == FREE end)
   if #list == 0 and not map.damp then return "ok" end
@@ -1083,10 +1117,41 @@ local function dry()
   for k, why in pairs(wetTimes == 1 and map.skip or {}) do -- what could not be taken in the water gets another chance
     if why ~= "bedrock" and why ~= "hard" and why ~= "deep" and why ~= "dock" then map.skip[k], tries[k], noStart = nil, nil, {} end
   end
-  local st = fluid.dry({ map = map, layer = layer, eyes = eyes, nav = nav, tools = tools, loot = loot, log = log, house = house, state = state, go = go, times = wetTimes, leaks = list })
+  local st = down()
+  if st == "ok" then st = fluid.dry({ map = map, layer = layer, eyes = eyes, nav = nav, tools = tools, loot = loot, log = log, house = house, state = state, go = go, times = wetTimes, leaks = list }) end
   M.flood, M.source, M.refused = fluid.open or 0, fluid.source, fluid.refused
   M.state = "DIGGING"
   if st ~= "ok" and st ~= "more" and trips < 20 then wetTimes, trips = wetTimes - 1, trips + 1 end -- (a trip home in between: go on with it)
+  return st
+end
+
+-- Fluids first: a lake is drained before anything is dug beside it, and a leak is closed after the run that has opened it
+local function wetFirst()
+  if not map.fresh and not map.ring and not map.wait then return "ok" end
+  if not M.fluids then map.fresh, map.ring = nil, nil; return "ok" end
+  if ctx.passIdx == 1 and outside() then return "ok" end -- the shaft from the dock comes first
+  local function leaks(all) -- all = also those that would not hold
+    local out = {}
+    for _, l in ipairs(map.ring or {}) do
+      if not l.done and (all or (l.n or 0) < 2) and state(l[4], l[5], l[6]) == FREE then out[#out + 1] = l end
+    end
+    return out
+  end
+  if not map.fresh then
+    local n = #leaks()
+    if M.refused or n == 0 or loot.plugs() < min(n, 16) then return "ok" end
+    map.fresh, map.wait = map.wait, nil
+  end
+  M.state = "FLUIDS"
+  local fluid = require("fluid")
+  local st = "moved"
+  for _ = 1, 20 do -- (after a trip home it goes on with it)
+    if st ~= "moved" or not map then break end
+    st = down()
+    if st ~= "ok" then break end
+    st = fluid.first({ map = map, eyes = eyes, nav = nav, tools = tools, loot = loot, log = log, house = house, state = state, go = go, leaks = leaks, flooded = flooded, old = old })
+  end
+  M.refused, M.state = fluid.refused, "DIGGING"
   return st
 end
 
@@ -1135,13 +1200,21 @@ function M.dig(L, planNow, context, isQuarry)
     return "again"
   end
   if up and ctx.passIdx == 1 and nav.atHome() and not M.wider and plan.aoe == 3 then nav.enter(plan.bounds, true); second = true end
-  swings, quick, wetTimes, trips, M.flood, M.source = 0, 0, 0, 0, 0, nil
+  flooded, old = M.flood > 0 or M.source ~= nil or M.soaked, M.back or (ctx.lane or 0) > 0
+  swings, quick, wetTimes, trips, M.flood, M.source, M.soaked = 0, 0, 0, 0, 0, nil, false
+  local lake = lakes[L.workMin]
+  if lake then map.wet, map.gone, map.known, map.fresh = lake.wet, lake.gone, true, lake.wet end
+  if canLook and M.fluids then -- water and lava right outside: known before a swing opens the way in
+    map.ring = eyes.leaks(map, nil, function() return true end)
+    if #map.ring == 0 then map.ring = nil end
+  end
   while true do
     local st = house()
     if stopped(st) then return stopped(st) end
     map.pop = POPS[map.need]
     -- Whatever happens, this ends: every decision digs something, shows something new, or counts towards the limit
     stall, was = nav.blocksDug == was and stall + 1 or 0, nav.blocksDug
+    if stall >= 2 then map.through = true end -- the dry side cannot be reached: past the lake then
     if stall == 6 then
       st = shut()
       if st then return st end
@@ -1150,6 +1223,13 @@ function M.dig(L, planNow, context, isQuarry)
       if log then log("No progress, going on with the next layer") end
       break
     end
+    if outside() and not map.shut then -- first of all down the shaft, whatever is to be done there
+      st = down()
+      if stopped(st) then return stopped(st) end
+      map.shut = st ~= "ok" and st ~= "moved"
+    end
+    st = wetFirst()
+    if stopped(st) then return stopped(st) end
     local run = nextRun()
     if not run and later and not final and secondChance() then run = nextRun() end
     if not run then -- everything is dug: is there water or lava? What it puts in there is dug next
@@ -1168,12 +1248,13 @@ function M.dig(L, planNow, context, isQuarry)
         if stopped(st) then return stopped(st) end
         if st == "ok" then nav.goToWork(x, z, plan, layer, ctx) end
       end
-      local rest = nil
+      local rest, before = nil, #cellsOf(run.lane, run.a, run.e)
       if st == "ok" then st, rest = takeAll(function() return cellsOf(run.lane, run.a, run.e) end, nil, final and 45 or not canLook and 60 or nil) end -- blind: only what is close
       if stopped(st) then return stopped(st) end
       if rest and #rest > 0 then
         if final then for i = 1, #rest do giveUp(rest[i][1], rest[i][2], rest[i][3], "deep") end else failed(run, "cannot get there") end
       end
+      if map and #cellsOf(run.lane, run.a, run.e) < before then stall = stall - 1 end -- (crossing off what is not worth it is progress too)
     else
       local x, z = laneCell(run.lane, run.su)
       st = house(x, layer.walkY, z)
@@ -1195,6 +1276,7 @@ function M.dig(L, planNow, context, isQuarry)
   end
   local st = shut()
   if st then return st end
+  lakes[L.workMin] = (M.flood > 0 or M.source or M.soaked) and map.wet and not final and { wet = map.wet, gone = map.gone } or nil
   if swings > 0 then M.quick = quick / swings end
   return final and "bottom" or "ok"
 end
@@ -1227,15 +1309,16 @@ function M.survey(task, det)
   if not lib or task.vertical == "up" or task.shift or tasks.isFlat(task) then return end
   if (task.startY or 0) < 0 then task.shift = 0; return end -- a room in the rock: a cave or a lake in it is no low ground
   local b = tasks.computeBounds(task)
-  local top, cols = (task.startY or 0) - 1, {}
+  local top, cols, wet = (task.startY or 0) - 1, {}, false
   for i = 0, 3 do
     for j = 0, 3 do
       local x = floor(b.minX + (b.maxX - b.minX) * (i + 0.5) / 4 + 0.5)
       local z = floor(b.minZ + (b.maxZ - b.minZ) * (j + 0.5) / 4 + 0.5)
       local c = lib.column(x, z, top, 18)
-      if c then cols[#cols + 1] = c end
+      if c then cols[#cols + 1], wet = c, wet or c.wet end
     end
   end
+  if wet then task.shift = 0; return end -- (a lake at the surface is no low ground either)
   local best, bs = math.huge, 0
   for s = 0, 2 do
     task.shift = s

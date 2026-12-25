@@ -155,15 +155,36 @@ function M.row(alongX, up, side, fn)
   return scanBox(alongX and a or side, alongX and b or side, up, up, alongX and side or a, alongX and side or b, function(x, _, z, h) fn(x, z, h ~= 0) end)
 end
 
+-- Is there a block dx, dy, dz away from the robot? (false = none, or too far away)
+function M.solid(dx, dy, dz)
+  local found = false
+  if max(abs(dx), abs(dy), abs(dz)) <= 31 then scanBox(dx, dx, dy, dy, dz, dz, function(_, _, _, h) found = h ~= 0 end) end
+  return found
+end
+
+-- Is there something beside the place dx, dy, dz away from the robot, or up to `deep` blocks below it?
+function M.hold(dx, dy, dz, deep)
+  local found = false
+  local px, py, pz = nav.pos.x + dx, nav.pos.y + dy, nav.pos.z + dz
+  scanBox(dx - 1, dx + 1, dy - 1, dy + 1, dz - 1, dz + 1, function(x, y, z, h)
+    if h ~= 0 and abs(x - px) + abs(y - py) + abs(z - pz) == 1 then found = true end
+  end)
+  if not found and deep > 0 then scanBox(dx, dx, dy - deep, dy - 1, dz, dz, function(_, _, _, h) if h ~= 0 then found = true end end) end
+  return found
+end
+
 -- The column (x, z) from row y down: { true = block, ... } for n rows, or nil when it is out of reach or not loaded by
 -- the server (such places look like air; loaded ones always show some ground within 32 blocks)
 function M.column(x, z, y, n)
   local wx, wz = toWorld(x - nav.pos.x, z - nav.pos.z)
   if max(abs(wx), abs(wz)) > 32 then return nil end
-  local data, out, any = M.geoScan(wx, wz, -32, 1, 1, 64), {}, false
+  local out, any, data, wet = {}, false, M.geoScan(wx, wz, -32, 1, 1, 64)
   for i = 1, data and 64 or 0 do if data[i] ~= 0 then any = true end end
   if not any then return nil end
-  for i = 1, n do out[i] = (data[y - i + 1 - nav.pos.y + 33] or 0) ~= 0 end
+  for i = 1, n do
+    local k = y - i + 1 - nav.pos.y + 33
+    out[i], out.wet = (data[k] or 0) ~= 0, out.wet or i < 4 and wet and wet[k] -- (wet = at the surface)
+  end
   return out
 end
 
@@ -270,9 +291,10 @@ function M.look(m, x0, x1, z0, z1)
       local r = P2[y - m.y0]
       m.damp = true
       if m.now then M.set(m.now, x, z, (M.get(m.now, x, z) or 0) + r) end
-      if M.get(m, x, z) == nil and floor(m.need / r) % 2 == 1 and not m.part[keyOf(x, y, z)] then
-        m.wet = m.wet or { z = {}, x0 = m.x0 }
+      if not m.known and M.get(m, x, z) == nil and floor(m.need / r) % 2 == 1 and not m.part[keyOf(x, y, z)] then
+        m.wet, m.fresh = m.wet or { z = {}, x0 = m.x0 }, m.fresh or { z = {}, x0 = m.x0 } -- (fresh = not drained yet)
         M.set(m.wet, x, z, (M.get(m.wet, x, z) or 0) + r)
+        M.set(m.fresh, x, z, (M.get(m.fresh, x, z) or 0) + r)
       end
     end
     local bit = note(m, x, y, z, h, near)
@@ -306,7 +328,7 @@ function M.leaks(m, top, free)
   if top == y1 + 1 then
     for x = b.minX, b.maxX, 8 do for z = b.minZ, b.maxZ, 8 do
       M.box(m, x, min(b.maxX, x + 7), top, top, z, min(b.maxZ, z + 7), function(cx, y, cz, _, wet)
-        if wet and free(cx, y - 1, cz) then out[#out + 1] = { cx, y, cz, cx, y - 1, cz, "up" } end
+        if wet and free(cx, y - 1, cz) and not (cx == 0 and cz == 0 and y <= 0) then out[#out + 1] = { cx, y, cz, cx, y - 1, cz, "up" } end -- (0, 0: the way home)
       end)
     end end
   end
@@ -328,6 +350,9 @@ function M.lift(m, rows)
   end
   for _, row in pairs(m.z) do shift(row) end
   for _, row in pairs(m.wet and m.wet.z or {}) do shift(row) end
+  for _, row in pairs(m.fresh and m.fresh.z or {}) do shift(row) end
+  for _, row in pairs(m.gone and m.gone.z or {}) do shift(row) end
+  for _, row in pairs(m.wait and m.wait.z or {}) do shift(row) end
   m.dug = FULL - (P2[max(0, m.rows - rows)] - 1)
   m.need = FULL - m.dug
 end

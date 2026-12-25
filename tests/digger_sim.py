@@ -191,6 +191,10 @@ def stress():
     add("fluids: no geolyzer", **{**fl, "seed": 935, "geo": False, "loose": True, **lake})
     add("fluids: little RAM", **{**fl, "seed": 936, "mem": 70000, "wets": True, **lake})
     shaft = dict(w=4, l=4, depth=17, speed=None, slots=16, seed=61, energy=60000, lakes=[["water", 0, -1, 0, 9, 5, 9]])
+    for i, k in enumerate(("water", "lava")): # hardly any blocks on board and a lake across the border, right where the robot starts
+        few = dict(fl, wets=True, speed=34, nav=True, charger=[-20, 0, 2], items=[["minecraft:cobblestone", 2]])
+        add(f"fluids: 2 blocks, {k} at the start", **{**few, "seed": 940 + i, "lakes": [[k, 2, -2, 3, 5, 2, 4]]})
+        add(f"fluids: 2 blocks, {k} in the way", **{**few, "seed": 942 + i, "yaw": 1, "lakes": [[k, 12, -6, 8, 6, 3, 5, 2]]})
     add("fluids: shaft in the sea", **shaft)
     add("fluids: shaft in the sea, 2 stacks on board", **{**shaft, "wets": True, "items": [["minecraft:cobblestone", 64]] * 2})
     # A remote charger: the robot flies there when the battery is low, not every time it empties its slots
@@ -201,6 +205,18 @@ def stress():
     for i, (n, o) in enumerate(out[::2]): add(f"{n}, fast", **{**o, "speed": (34, 18, 45)[i % 3]})
     for i, t in enumerate(["normal", "wild", "plain", "nether"] * 2): add(f"unknown speed {t} #{i}", w=16 - i, l=11 + i, depth=22, terrain=t, yaw=i % 4, speed=(34, 45)[i // 4], plain=True, seed=740 + i)
     for i in range(4): add(f"no geo, Navigation Upgrade, fast, yaw{i}", w=12, l=15, depth=22, geo=False, nav=True, loose=True, yaw=i, speed=(34, 18)[i % 2], seed=750 + i)
+    for c in range(2000, 10000, 500): add(f"power cut over a ravine, {c}", w=12, l=16, depth=34, ravine=22, seed=522 if c % 1000 else 520, yaw=2, speed=(None, 34)[c // 500 % 4 // 2], crashAt=c) # was the last move done or refused?
+    # found with random jobs (0.7.9)
+    add("room, lake at the shaft", w=9, l=23, depth=16, terrain="caves", seed=69298, yaw=2, slots=48, speed=34, energy=20000, origin="bot_right", lakes=[["water", 3, -8, -3, 4, 1, 6, 3]], springs=[["water", 7, -7, -3], ["water", 2, -3, -21]], mode="room", h=4, startY=-4, settle=True, wets=True)
+    add("room, lava edge", w=9, l=18, depth=21, terrain="many", seed=75162, yaw=1, slots=32, speed=34, energy=20000, origin="bot_left", lakes=[["lava", 0, -7, 14, 1, 3, 3, 3], ["water", 9, -12, 11, 6, 5, 4, 2], ["lava", 3, -12, 19, 1, 5, 2, 0]], springs=[["lava", 5, -13, -1], ["water", 6, -11, 13], ["lava", 1, -4, -1]], mode="room", h=4, startY=-5, settle=True, wets=True)
+    add("room, trip home in the water", w=25, l=23, depth=17, terrain="pure", seed=58940, yaw=0, slots=32, speed=18, energy=20000, origin="top_right", lakes=[["water", -17, -8, -20, 2, 1, 3, 2], ["water", -5, -7, -10, 3, 5, 3, 0], ["water", -23, -7, -9, 7, 1, 7, 0]], springs=[["water", -7, -6, -23], ["water", -4, -11, -12]], mode="room", h=8, startY=-2, settle=True, wets=True)
+    add("room, shaft past a lake", w=11, l=19, depth=22, terrain="mods", seed=55928, yaw=1, slots=48, speed=34, energy=35000, origin="top_left", lakes=[["water", -7, -6, 7, 7, 2, 6, 3]], nav=True, charger=[-26, 0, 3], mode="room", h=3, startY=-3, settle=True, wets=True)
+    add("lake below an open leak", w=20, l=11, depth=19, terrain="many", seed=39605, yaw=2, slots=32, speed=45, energy=60000, origin="bot_left", lakes=[["water", -1, -7, 5, 6, 3, 7, 3], ["water", 4, -7, 9, 5, 3, 6, 3], ["water", 8, -5, 7, 1, 2, 7, 0]], springs=[["water", 14, -10, 7], ["water", 17, -3, 11], ["water", -1, -5, 2]], settle=True, wets=True)
+    add("room, corner of the shaft stays, lake", w=18, l=20, depth=25, terrain="caves", seed=57840, yaw=1, slots=32, speed=18, energy=35000, origin="bot_left", lakes=[["water", 19, -7, 9, 4, 4, 7, 3], ["water", 5, -7, 19, 1, 1, 3, 2], ["water", 13, -3, 0, 2, 4, 5, 0]], mode="room", h=6, startY=-4, settle=True)
+    add("room, corner of the shaft stays #0", w=20, l=8, depth=30, terrain="many", seed=66075, yaw=3, slots=32, energy=50000, origin="top_right", mode="room", h=8, startY=-7)
+    add("room, corner of the shaft stays #1", w=12, l=17, depth=30, terrain="caves", seed=63390, yaw=2, slots=48, speed=34, energy=50000, origin="bot_right", mode="room", h=7, startY=-7)
+    add("room, corner of the shaft stays #2", w=15, l=8, depth=30, terrain="caves", seed=7097, yaw=3, slots=32, speed=45, energy=20000, origin="top_left", mode="room", h=5, startY=-7)
+    add("room, corner of the shaft stays #3", w=12, l=16, depth=30, terrain="normal", seed=24958, yaw=1, slots=16, speed=18, energy=20000, origin="top_left", mode="room", h=8, startY=-5)
     return out
 
 def r_tools(o): return o.get("tools", ["hammer", "excavator"])
@@ -231,7 +247,8 @@ def problems(o, r):
     if o.get("centred") and r.get("offLow", 0) > 3 + r.get("front", 0) * (0.12 if o.get("speed") else 0.05): bad.append(f"TOO HIGH IN FRONT OF THE WALL {r['offLow']} of {r['front']}")
     if o.get("frugal") and any(int(f[:-1]) >= 40 for f in (r.get("flights") or "").split()): bad.append("FLEW TO THE CHARGER WITH " + r["flights"])
     if "CHEST FULL" in str(r["log"]) and not o.get("chestMax") and not o.get("junkHome") and o.get("back") != "all": bad.append("SAID CHEST FULL")
-    if o.get("wets") and r["wet"]: bad.append(f"WET {r['wet']}, {r['springs']} sources, e.g. {r.get('wetAt')}")
+    if o.get("wets") and (r.get("duped") or 0) > 14: bad.append(f"DUPED {r['duped']}")  # new sources where there was no water
+    if o.get("wets") and r["wet"] and not ((o.get("startY") or 0) < 0 and not r["springs"]): bad.append(f"WET {r['wet']}, {r['springs']} sources, e.g. {r.get('wetAt')}")  # (a trickle down the shaft into a room is allowed, a source is not)
     if o.get("away") and r.get("lowestE", 0) < 150: bad.append(f"ONLY {r.get('lowestE')} ENERGY LEFT")
     if o.get("wear") and not r.get("newTools"): bad.append("NEVER ASKED FOR A NEW EXCAVATOR")
     if r.get("behind", 0) > 8 and not o.get("loose") and not o.get("ravine") and not o.get("crashAt"): bad.append(f"LEFT {r['behind']} BEHIND UNTIL THE CLEANUP")
@@ -267,7 +284,7 @@ if __name__ == "__main__":
             futs = [(n, o, sub[n]) for n, o in cases]
             for n, o, f in futs:
                 r = f.result(); bad = problems(o, r)
-                if bad and r.get("cutWhileRefused"): print(f"known limit: {n}: power cut exactly during a refused move over a cave -> {bad[0]}"); continue
+                if bad and r.get("cutWhileRefused") and not r["geo"]: print(f"known limit: {n}: power cut exactly during a refused move over a cave -> {bad[0]}"); continue
                 if bad: fails += 1; print(fmt(n, r)[:150] + "\n    -> " + "; ".join(bad) + "\n       " + str(r["log"][1:4]))
         print(f"{len(cases) - fails}/{len(cases)} scenarios passed"); raise SystemExit(fails > 0)
     with cf.ProcessPoolExecutor(6) as ex:

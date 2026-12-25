@@ -333,6 +333,8 @@ local function slope(f, x, y, z, n, from) -- steps to the next edge
   end
   return best
 end
+local LAKE = {} -- sources of the untouched world
+for k, v in pairs(world) do if v == "water" or v == "lava" then LAKE[k] = true end end
 local function flow(x, y, z, slow)
   local f, l = fluidAt(x, y, z)
   if not f or f == "robot" then return end
@@ -358,7 +360,10 @@ local function flow(x, y, z, slow)
     if new ~= l then
       l = new
       if new < 0 then put(x, y, z, false) else
-        put(x, y, z, new == 0 and f or f .. new); if new == 0 then S.reborn = (S.reborn or 0) + 1 end
+        put(x, y, z, new == 0 and f or f .. new); if new == 0 then
+          S.reborn = (S.reborn or 0) + 1
+          if not LAKE[key(x, y, z)] then S.duped = (S.duped or 0) + 1; LAKE[key(x, y, z)] = true end -- (a source where there was none)
+        end
       end
     end
   end
@@ -394,6 +399,15 @@ local function flowAll() -- everything that is due by now
     S.ticks, fqMin = now, math.huge
     for t in pairs(FQ) do if t < fqMin then fqMin = t end end
   end
+end
+if P.settle then -- let the water of a random world come to rest before the robot starts
+  local all = {}
+  for k, v in pairs(world) do if BLOCKS[v] and BLOCKS[v].fluid then all[#all + 1] = k end end
+  table.sort(all)
+  for _, k in ipairs(all) do wake(k % 1024 - 512, math.floor(k / 1048576) - 512, math.floor(k / 1024) % 1024 - 512) end
+  for _ = 1, 400 do if fqMin == math.huge then break end; S.ticks = S.ticks + 5; flowAll() end
+  S.ticks, S.reborn, S.duped, LAKE = 0, 0, 0, {}
+  for k, v in pairs(world) do if v == "water" or v == "lava" then LAKE[k] = true end end
 end
 FLOW = flowAll
 
@@ -703,7 +717,7 @@ local geo = {
     local dx, dy, dz = offs(side)
     local k = get(R.x + dx, R.y + dy, R.z + dz)
     if not k then return { name = "minecraft:air", hardness = 0 } end
-    return { name = BLOCKS[k].name, hardness = BLOCKS[k].h, harvestTool = BLOCKS[k].tool, metadata = 0 }
+    return { name = BLOCKS[k].name, hardness = BLOCKS[k].h, harvestTool = BLOCKS[k].tool, metadata = BLOCKS[k].level or 0 }
   end,
 }
 local ic = {

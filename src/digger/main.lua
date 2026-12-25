@@ -561,7 +561,9 @@ local function runTask(task)
       tries[at] = (tries[at] or 0) + 1
       local n = wet[at]
       if n > 0 then addLog("P" .. at .. ": back to close leaks") end
+      miner.back = true
       local r = miner.dig(tasks.planPass(task, at, plan.aoe), plan, navCtx(task), isQuarry)
+      miner.back = false
       if r ~= "ok" and r ~= "again" and r ~= "bottom" then return r end
       if r ~= "again" then note(at, n) end
       if tries[at] >= 3 then wet[at] = nil end
@@ -583,6 +585,7 @@ local function runTask(task)
     plan = tasks.buildScanPlan(task, det, nav.pos.x, nav.pos.z, nav.dir, job.laneIdx > 0 and job.planKey or nil, bad)
     job.planKey = plan.key
     passInfo = tasks.planPass(task, job.passIdx, plan.aoe)
+    job.top = passInfo and not up and passInfo.workMax or nil -- everything above is dug (nav.compareWalls)
     curPlan, curPassInfo = plan, passInfo
     if not passInfo then return finish("Task complete") end
     addLog(string.format("P%d Y%d %d lanes%s", job.passIdx, passInfo.walkY, plan.laneCount, nav.eyes() and " GEO" or " BLIND"))
@@ -933,7 +936,7 @@ local function main()
       else clearCheckpoint() end
     else
       local c = ui.modal("RESUME TASK", { tasks.formatSummary(activeTask), string.format("Pos X:%d Y:%d Z:%d P%d", sp.x, sp.y, sp.z, saved.passIdx or 1), "HERE=spot | HOME=dock" }, { "HERE", "HOME", "DISCARD" }, cfg.autoResumeSec)
-      if c == 1 then job = saved; nav.setPose(sp.x, sp.y, sp.z, sp.dir); nav.settle(sp.moving); nav.setCompassYaw(saved.yaw); if not tools.eastSure then tools.eastWest, tools.eastSure = saved.east, saved.eastSure == true end; nav.compareWalls(tasks.computeBounds(activeTask), (activeTask.startY or 0) - 1); charger.verifyPose(job); nav.blocksDug = job.blocksDug or 0; runQueue(false)
+      if c == 1 then job = saved; nav.setPose(sp.x, sp.y, sp.z, sp.dir); nav.settle(sp.moving); nav.setCompassYaw(saved.yaw); if not tools.eastSure then tools.eastWest, tools.eastSure = saved.east, saved.eastSure == true end; nav.compareWalls(tasks.computeBounds(activeTask), (activeTask.startY or 0) - 1, saved.top and saved.top + 1); charger.verifyPose(job); nav.blocksDug = job.blocksDug or 0; runQueue(false)
       elseif c == 2 then job = saved; nav.setPose(0, 0, 0, 0); job.atHome = true; charger.prepare(job, true); nav.blocksDug = job.blocksDug or 0; runQueue(false)
       else clearCheckpoint() end
     end

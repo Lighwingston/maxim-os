@@ -389,45 +389,68 @@ local step = M.step
 
 -- After a power cut in the middle of a move: did the robot get there? Then the place it came from is free. If there is a
 -- block, the move was refused, and it still stands one block further back. (A block that fell in behind it: see below)
+-- With a block right ahead, or nothing around it at all, nobody can tell from here: compareWalls() looks further.
 function M.settle(moving)
   local d = ({ { DX[M.dir], 0, DZ[M.dir] }, { -DX[M.dir], 0, -DZ[M.dir] }, { 0, 1, 0 }, { 0, -1, 0 } })[moving or 0]
   if not d then return end
   local function solid(detect) local s, what = detect(); return s and what ~= "entity" end
-  local front, behind
-  if moving >= 3 then
-    front, behind = solid(robot.detectUp), solid(robot.detectDown)
-    if moving == 4 then front, behind = behind, front end
-  else
-    front = solid(robot.detect); robot.turnRight(); robot.turnRight()
-    behind = solid(robot.detect); robot.turnRight(); robot.turnRight()
-    if moving == 2 then front, behind = behind, front end
-  end
-  M.unsure = moving < 3 and not front and not behind and d or nil -- (over a cave the flight limit refuses moves as well)
-  if behind and (front or moving ~= 4) then M.pos.x, M.pos.y, M.pos.z = M.pos.x - d[1], M.pos.y - d[2], M.pos.z - d[3] end -- (going down, sand may have followed)
+  local over, under, around = solid(robot.detectUp), solid(robot.detectDown), {}
+  for t = 0, 3 do around[t] = solid(robot.detect); robot.turnRight() end
+  local front, behind = around[0], around[2]
+  if moving == 2 then front, behind = behind, front elseif moving == 3 then front, behind = over, under elseif moving == 4 then front, behind = under, over end
+  local touched = over or under or around[0] or around[1] or around[2] or around[3]
+  M.unsure, M.bumped = nil, front
+  if behind and (front or moving ~= 4) then M.pos.x, M.pos.y, M.pos.z = M.pos.x - d[1], M.pos.y - d[2], M.pos.z - d[3] -- (going down, sand may have followed)
+  elseif front or not touched and moving ~= 4 then M.unsure = d end
   posed()
 end
 
--- Nothing around that tells? Then the walls do: in the finished layer above everything inside the task is free, and what
--- stands next to it is not. Do they fit better one block further back? (Up to 9 rows over the whole width: a ravine is open
--- at both ends)
-function M.compareWalls(b, top)
+-- Without a block ahead, a move is refused only if nothing touches the robot, before and after it, and no ground is within
+-- 8 blocks below. If that does not settle it, the chest at the dock does (a block, and air on top): is it where it should be, or one off? Else the finished layers
+-- (lowest row = done, highest = top): everything inside the task is free there, what stands next to it is not, and right
+-- below them the rock begins. (Up to 9 rows over the whole width: a ravine is open at both ends)
+function M.compareWalls(b, top, done)
   local d, eyes = M.unsure, M.eyes()
   M.unsure = nil
-  if not d or not eyes or M.pos.y + 3 > top then return end
-  local alongX, bad = d[1] ~= 0, { 0, 0 }
-  local lo, hi = alongX and b.minX or b.minZ, alongX and b.maxX or b.maxZ
-  local first, last, own = alongX and b.minZ or b.minX, alongX and b.maxZ or b.maxX, alongX and M.pos.z or M.pos.x
-  for other = first, last, math.max(1, math.floor((last - first) / 8)) do
-    if math.abs(other - own) < 32 then
-      eyes.row(alongX, 3, other - own, function(x, z, solid)
-        for i = 1, 2 do
-          local c = (alongX and x or z) - (i - 1) * (d[1] + d[3])
-          if c >= lo and c <= hi and solid or (c == lo - 1 or c == hi + 1) and not solid then bad[i] = bad[i] + 1 end
-        end
-      end)
+  if not d or not eyes then return end
+  local function back() M.pos.x, M.pos.y, M.pos.z = M.pos.x - d[1], M.pos.y - d[2], M.pos.z - d[3]; posed() end
+  if not M.bumped and (eyes.hold(0, 0, 0, 8) or eyes.hold(d[1], d[2], d[3], 0)) then return end
+  local at = ({ front = { 1, 0 }, right = { 0, 1 }, back = { -1, 0 }, left = { 0, -1 } })[cfg.chestSide or "back"]
+  if at then
+    local x, y, z = at[1] - M.pos.x, -M.pos.y, at[2] - M.pos.z
+    local function fits(dx, dy, dz) return (eyes.solid(dx, dy, dz) and 1 or 0) - (eyes.solid(dx, dy + 1, dz) and 1 or 0) end
+    local here, off = fits(x, y, z), fits(x + d[1], y + d[2], z + d[3])
+    if here ~= off then
+      if off > here then back() end
+      return
     end
   end
-  if bad[2] < bad[1] then M.pos.x, M.pos.z = M.pos.x - d[1], M.pos.z - d[3]; posed() end
+  if not done or done > top then return end
+  local lift, alongX, bad = d[2] ~= 0, d[1] ~= 0, { 0, 0 }
+  local lo, hi = alongX and b.minX or b.minZ, alongX and b.maxX or b.maxZ
+  local first, last, own = alongX and b.minZ or b.minX, alongX and b.maxZ or b.maxX, alongX and M.pos.z or M.pos.x
+  local row = (lift and done or math.min(done + 1, top)) - M.pos.y
+  if row > 30 then return end
+  for other = first, last, math.max(1, math.floor((last - first) / (lift and 4 or 8))) do
+    if math.abs(other - own) < 32 then
+      for i = 1, 2 do
+        if lift or i == 1 then
+          eyes.row(alongX, lift and row + i - 1 or row, other - own, function(x, z, solid)
+            local c = alongX and x or z
+            if lift then
+              if solid and c >= lo and c <= hi then bad[i] = bad[i] + 1 end
+              return
+            end
+            for k = 1, 2 do
+              if c >= lo and c <= hi and solid or (c == lo - 1 or c == hi + 1) and not solid then bad[k] = bad[k] + 1 end
+              c = c - (d[1] + d[3])
+            end
+          end)
+        end
+      end
+    end
+  end
+  if bad[2] < bad[1] then back() end
 end
 
 -- One raw move for the autopilot: never digs, never bridges. side = "front" | "up" | "down"
@@ -754,6 +777,21 @@ function M.returnHome(plan, ctx)
     ok = walkHome(plan, ctx)
   end
   mayBridge = false
+  if not ok and (ctx.startY or 0) < 0 and M.pos.y < 0 then -- some of the shaft (3x3) stayed under the dock: up past it
+    local x, z = M.shaftMid(plan.bounds)
+    local ways = { { M.pos.x, M.pos.z }, { x, 0 }, { 0, z }, { x, z }, { 0, 0 } }
+    for _ = M.pos.y, -1 do
+      local up = false
+      for i = 1, #ways do
+        if M.moveToXZ(ways[i][1], ways[i][2]) and step(sides.up) then
+          up, ways[1] = true, ways[i]
+          break
+        end
+      end
+      if not up then break end
+    end
+    ok = M.pos.y == 0 and M.moveToXZ(0, 0)
+  end
   return ok
 end
 
@@ -775,9 +813,13 @@ function M.goToWork(x, z, plan, layer, ctx)
     local ok, err = M.moveToY(lvl)
     M.strict = false
     if err == "edge" then -- a block in the corner under the dock that only a 3x3 swing out of the task could take: fly over it
-      if M.moveToY(0) and (M.moveToXZ(x, z) or M.moveToXZ(x, z, "z")) then return true end
-      M.moveToXZ(0, 0)
-      ok, err = M.moveToY(lvl)
+      if ctx.startY < 0 and not up then -- (a room: down the middle of the shaft)
+        ok = M.moveToY(0) and M.moveToXZ(M.shaftMid(plan.bounds)) and M.moveToY(lvl)
+      else
+        if M.moveToY(0) and (M.moveToXZ(x, z) or M.moveToXZ(x, z, "z")) then return true end
+        M.moveToXZ(0, 0)
+        ok, err = M.moveToY(lvl)
+      end
     end
     if not ok then return false, err end
   end
