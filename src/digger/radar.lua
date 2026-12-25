@@ -148,6 +148,12 @@ local function scanBox(x0, x1, y0, y1, z0, z1, fn)
   return true
 end
 
+-- 64 blocks in a row through the robot along x or z, `up` rows higher and `side` to the side: fn(x, z, solid) in job coordinates
+function M.row(alongX, up, side, fn)
+  local a, b = -31, 31
+  return scanBox(alongX and a or side, alongX and b or side, up, up, alongX and side or a, alongX and side or b, function(x, _, z, h) fn(x, z, h ~= 0) end)
+end
+
 -- The column (x, z) from row y down: { true = block, ... } for n rows, or nil when it is out of reach or not loaded by
 -- the server (such places look like air; loaded ones always show some ground within 32 blocks)
 function M.column(x, z, y, n)

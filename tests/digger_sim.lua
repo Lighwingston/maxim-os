@@ -45,9 +45,19 @@ local BLOCKS = {
   leaves  = { name = "minecraft:leaves", h = 0.2, mat = "leaves", drop = false },   -- suits neither hammer nor excavator, drops nothing
   locked  = { name = "modgeo:ward_stone", h = 5, mat = "rock", tool = "pickaxe", lvl = 9 }, -- no tool can break it
 }
+-- P.terrain = "many": a modded world, where every wall is made of several kinds of stone and a dozen ores
+local MANY_STONES = { "granite", "diorite", "andesite", "marble", "limestone", "basalt", "slate" }
+local MANY_ORES = { "coal", "iron", "copper", "tin", "lead", "silver", "nickel", "gold", "redstone", "lapis", "uranium", "ruby", "quartz" }
+for _, n in ipairs({ "diorite", "andesite", "limestone", "basalt", "slate" }) do BLOCKS[n] = { name = "chisel:" .. n, h = 1.5, tool = "pickaxe", drop = "chisel:" .. n } end
+for _, n in ipairs({ "tin", "lead", "silver", "nickel", "gold", "redstone", "lapis", "uranium", "quartz" }) do BLOCKS[n] = { name = "ore:" .. n .. "_ore", h = 3, tool = "pickaxe", drop = "ore:" .. n .. "_ore" } end
+BLOCKS.chest = { name = "minecraft:chest", h = 2.5, tool = "axe", mat = "wood", dock = true } -- breaking one of these is a failure
+BLOCKS.steelchest = { name = "ironchest:iron_chest", h = 3, tool = "pickaxe", dock = true }
+BLOCKS.charger = { name = "opencomputers:charger", h = 2, tool = "pickaxe", dock = true }
 BLOCKS.filler = { name = "minecraft:cobblestone", h = 2, tool = "pickaxe" } -- placed by the robot itself for bridging
 for _, bl in pairs(BLOCKS) do bl.mat = bl.mat or (bl.tool == "shovel" and "ground") or "rock" end
-local USEFUL = { ["minecraft:iron_ore"] = true, ["minecraft:coal"] = true, ["thermalfoundation:ore"] = true, ["modgeo:ruby"] = true, ["minecraft:obsidian"] = true }
+local USEFUL = {}
+for _, n in ipairs({ "tin", "lead", "silver", "nickel", "gold", "redstone", "lapis", "uranium", "quartz" }) do USEFUL["ore:" .. n .. "_ore"] = true end
+for n in pairs({ ["minecraft:iron_ore"] = true, ["minecraft:coal"] = true, ["thermalfoundation:ore"] = true, ["modgeo:ruby"] = true, ["minecraft:obsidian"] = true }) do USEFUL[n] = true end
 local seed = P.seed or 1
 local function rnd() seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 end
 local function ri(a, b) return a + math.floor(rnd() * (b - a + 1)) end
@@ -60,7 +70,7 @@ local depth = P.depth
 local function set(x, y, z, k) world[key(x, y, z)] = k end
 local function get(x, y, z)
   local v = world[key(x, y, z)]
-  if v == nil then return (y < 0 and y >= -depth - 6) and "stone" or nil end
+  if v == nil then return (y < 0 and y >= -depth - (P.void and 0 or 6)) and "stone" or nil end
   return v or nil
 end
 for x = b.minX - PAD, b.maxX + PAD do
@@ -81,6 +91,10 @@ if P.solidUp then -- dock carved into a mountain
   for x = b.minX - PAD, b.maxX + PAD do for z = b.minZ - PAD, b.maxZ + PAD do for y = 0, P.solidUp do set(x, y, z, rnd() < 0.05 and "dirt" or "stone") end end end
   set(0, 0, 0, false)
 end
+if P.sunk then -- dock in a hole, one block deep
+  for x = -2, 2 do for z = -2, 2 do if x ~= 0 or z ~= 0 then set(x, 0, z, "stone") end end end
+end
+for _, c in ipairs(P.open or {}) do set(c[1], c[2], c[3], false) end
 local function blob(k, r, n)
   for _ = 1, n do
     local cx, cy, cz = ri(b.minX - 3, b.maxX + 3), -ri(6, math.max(7, depth - 6)), ri(b.minZ - 3, b.maxZ + 3)
@@ -98,6 +112,11 @@ local vol = (b.maxX - b.minX + 7) * (b.maxZ - b.minZ + 7) * depth
 if P.terrain == "normal" or P.terrain == "caves" then
   blob("granite", 2.5, math.floor(vol / 2500)); blob("dirt", 1.9, math.floor(vol / 4500)); blob("gravel", 1.9, math.floor(vol / 4500))
   blob("coal", 1.2, math.floor(vol / 900)); blob("iron", 1.1, math.floor(vol / 900)); blob("copper", 1.1, math.floor(vol / 1200))
+end
+if P.terrain == "many" then
+  for _, k in ipairs(MANY_STONES) do blob(k, 2.6, math.floor(vol / 1300)) end
+  blob("dirt", 2.2, math.floor(vol / 1800)); blob("gravel", 2.2, math.floor(vol / 2200))
+  for _, k in ipairs(MANY_ORES) do blob(k, 1.1, math.floor(vol / 2600)) end
 end
 if P.terrain == "caves" then
   blob(false, 3.2, math.floor(vol / 4000)); blob("water", 1.4, math.floor(vol / 9000)); blob("obsidian", 1.0, math.floor(vol / 9000))
@@ -172,7 +191,8 @@ for _, w in ipairs(P.walls or {}) do -- boxes above ground the autopilot has to 
   for x = w[1], w[4] do for y = w[2], w[5] do for z = w[3], w[6] do set(x, y, z, "stone") end end end
 end
 local CH = P.charger -- remote charger: the dock itself gives no power then
-if P.chest ~= false then set(-1, 0, 0, "obsidian") end -- dock chest behind the robot
+if P.chest ~= false then set(-1, 0, 0, (P.seed or 1) % 2 == 0 and "chest" or "steelchest") end -- dock chest behind the robot
+if P.dockCharger then set(P.dockCharger[1], P.dockCharger[2], P.dockCharger[3], "charger") end
 
 -------------------------------------------------------------------------------
 -- Robot state
@@ -253,9 +273,14 @@ function comp.move(side)
     S.tries = (S.tries or 0) + 1
     if S.tries % P.mob < 26 and S.tries > P.mob then tick(1); return nil, "entity" end
   end
-  if not passable(k) then S.blockedMoves = S.blockedMoves + 1; S.refusing = true; tick(10, 0.2); S.refusing = nil; return nil, "solid" end
+  local function refuse() -- P.crashRefused = n: the power goes out during the n-th refused move
+    S.refusals = (S.refusals or 0) + 1; S.refusing = true
+    if S.refusals == P.crashRefused and not S.rebooted then P.crashAt = S.ticks end
+    tick(10, 0.2); S.refusing = nil
+  end
+  if not passable(k) then S.blockedMoves = S.blockedMoves + 1; refuse(); return nil, "solid" end
   if dy >= 0 and not (adj(R.x, R.y, R.z) or adj(nx, ny, nz) or near(R.x, R.y, R.z)) then
-    S.hoverFail = S.hoverFail + 1; S.refusing = true; tick(10, 0.2); S.refusing = nil; return nil, "impossible move"
+    S.hoverFail = S.hoverFail + 1; refuse(); return nil, "impossible move"
   end
   R.x, R.y, R.z = nx, ny, nz
   use("eMove", 15 * (P.cost or 1)); S.moves = S.moves + 1; tick(10, 0.2)
@@ -281,6 +306,7 @@ local function store(item)
     end
   end
   S.lost = S.lost + 1
+  if USEFUL[item] then S.lostUseful = (S.lostUseful or 0) + 1 end
 end
 -- Things lying around: { x, y, z (exact), item, n, born }. P.back = "merge": a new drop swallows what lies closer than
 -- 0.75 blocks (up to P.stackMax per stack) and the robot picks up the new one. P.back = "all": everything within 2 blocks.
@@ -315,6 +341,7 @@ local function pick(item, x, y, z)
 end
 local function breakAt(x, y, z)
   local k = get(x, y, z)
+  if BLOCKS[k].dock then S.dockBroken = (S.dockBroken or 0) + 1 end
   if x < b.minX or x > b.maxX or z < b.minZ or z > b.maxZ or y < P.yMin or y > P.yMax then
     local shaft = y < 0 and y > P.yMax and math.abs(x) <= 2 and math.abs(z) <= 2 and x >= b.minX and x <= b.maxX and z >= b.minZ and z <= b.maxZ -- 3x3 way down from the dock
     if not shaft and not (x == 0 and z == 0 and y < 0 and y > P.yMax) then
@@ -429,6 +456,10 @@ function comp.drop(side)
     local f = home and (good and "chestUseful" or st.item == "modgeo:oil_bed" and "chestUnknown" or "chestJunk") or (good and "thrownUseful" or "thrownJunk")
     if P.noThrow and not home then S.refused = (S.refused or 0) + 1; slots[R.sel] = st; tick(12); return true end -- a server that forbids it gives the items back
     S[f] = (S[f] or 0) + st.n
+    if not home and S.throwAt ~= S.swings then -- how many swings since it last threw something?
+      if S.throwAt then S.clears = (S.clears or 0) + 1; if S.swings - S.throwAt <= 4 then S.hasty = (S.hasty or 0) + 1 end end
+      S.throwAt = S.swings
+    end
     if not home then S.thrown = (S.thrown or 0) + 1; throw(st.item, st.n, side) end
     tick(12); return true
   end
@@ -499,7 +530,13 @@ local ic = {
     end
     return { name = st.item, label = st.item, size = st.n, damage = 0, maxDamage = 0 }
   end,
-  getInventorySize = function() call(); return 54 end,
+  getInventorySize = function(side)
+    call()
+    local dx, dy, dz = offs(side)
+    local k = get(R.x + dx, R.y + dy, R.z + dz)
+    if k == "chest" or k == "steelchest" or P.chest == false and side == 3 and R.d == 2 then return 54 end
+    return nil, "no inventory"
+  end,
 }
 
 -- Navigation Upgrade: the dock is at world 1000,64,-200, +X looks to world direction P.yaw
@@ -562,6 +599,7 @@ function ui.modal(title, lines)
   S.log[#S.log + 1] = "[modal] " .. title .. " " .. table.concat(lines or {}, " / ")
   if title == "JOB ABORTED" or title == "TASKS COMPLETE" then finished = true end
   if title == "RESUME TASK" and P.lateTools and not equipped then giveTools() end
+  if title == "WALLED IN" then S.walledIn = true; return P.startOut and 3 or 1 end
   if title:find("PICKAXE") or title:find("TOOL") and P.lateTools then S.asked = true; return P.wider and 2 or 1 end
   if title == "TOOL ALERT" and P.wear then TOOLS.excavator.damage = nil; S.newTools = (S.newTools or 0) + 1; return 1 end
   if title == "RETURN BLOCKED" or title == "CHEST MISSING" or title == "TOOL ALERT" or title == "NO ROUTE TO CHARGER" or title == "CHEST FULL" then return 2 end
@@ -659,7 +697,7 @@ local left, leftOre, total = 0, 0, 0; local hist = {}
 local yLo = P.yMin
 for x = b.minX, b.maxX do for z = b.minZ, b.maxZ do for y = P.checkLo or yLo, P.yMax do
   local k = get(x, y, z)
-  if k and not passable(k) and k ~= "bedrock" and k ~= "locked" and k ~= "filler" and not (OWN and OWN[x .. "," .. y .. "," .. z]) then
+  if k and not passable(k) and k ~= "bedrock" and k ~= "locked" and k ~= "filler" and not BLOCKS[k].dock and not (OWN and OWN[x .. "," .. y .. "," .. z]) then
     left = left + 1; local hk = k .. "@" .. y; hist[hk] = (hist[hk] or 0) + 1; if y == P.checkLo then S.floor = (S.floor or 0) + 1 end
     if S.sample == nil then S.sample = x .. "," .. y .. "," .. z .. "=" .. k end
     if k == "iron" or k == "coal" or k == "copper" then leftOre = leftOre + 1 end

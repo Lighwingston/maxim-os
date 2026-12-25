@@ -156,14 +156,15 @@ local function saveCheckpoint()
   job.pose, job.atHome = nav.getPose(), nav.atHome()
   job.blocksDug = nav.blocksDug
   job.yaw = nav.compassYaw()
+  job.east, job.eastSure = tools.eastWest, tools.eastSure
   job.moveCost = nav.moveCost
   stateStore.save(cfg.statePath, job)
 end
 
-nav.onPose = function(x, y, z, dir)
+nav.onPose = function(x, y, z, dir, moving)
   if job.active then
     mood() -- before the position is written: the robot must not wait between the two
-    stateStore.logPose(cfg.statePath, x, y, z, dir)
+    stateStore.logPose(cfg.statePath, x, y, z, dir, moving)
   end
 end
 
@@ -209,7 +210,7 @@ local function drawTelemetry(task, plan, passInfo, st)
 end
 
 local function navCtx(task)
-  return { passIdx = job.passIdx, startY = task.startY or 0, vertical = task.vertical or "down", lane = job.laneIdx }
+  return { passIdx = job.passIdx, startY = task.startY or 0, vertical = task.vertical or "down", lane = job.laneIdx, kept = task.kept }
 end
 
 -- Error dialog: red light, alarm until somebody answers
@@ -367,6 +368,7 @@ local function enterHoldLoop(task, plan, passInfo)
 end
 
 local warnedBlind = false
+local WAY = 0.4 -- seconds per block of the way home and back
 local STOP = { abort = "aborted", pause = "paused", stuck = "stuck" }
 
 local function runTask(task)
@@ -374,7 +376,7 @@ local function runTask(task)
   local isQuarry, up = task.mode == "quarry", task.vertical == "up"
   local ctx = navCtx(task)
   local plan, passInfo = nil, nil
-  local lastDraw, stepCnt = 0, 0
+  local lastDraw, lastSent, stepCnt = 0, 0, 0
 
   -- "moved" = everything is fine, but the robot is at the dock now
   local function service(reason)
@@ -387,12 +389,16 @@ local function runTask(task)
   -- Inventory / battery / tool check: "ok" or a stop code
   -- tx, ty, tz: where the robot wants to go next, so it leaves early enough for the way home from there
   local function checkService(tx, ty, tz)
-    local free, full = nav.freeSlots(), math.max(3, cfg.minFreeSlots) -- (three kinds of ore in one swing need three slots)
+    local free, full = loot.watch(tools.swings), math.max(2, cfg.minFreeSlots) -- (a swing rarely brings more than two new kinds)
     if task.trashJunk and free <= full then
       local mode = loot.mode
       loot.makeRoom(tools.swings)
       if loot.mode ~= mode then addLog(loot.mode == "dock" and "Junk comes back: to the dock" or "Junk cannot be thrown: to the chest") end
       free = nav.freeSlots()
+      -- Ores fill the slots, and the rest is thrown out stack by stack after every swing? As soon as that has cost more time
+      -- than the way to the chest and back, go there. (a throw 0.6 s, a step 0.5 s)
+      local p = nav.pos
+      if loot.useful >= 4 and loot.waste * 0.6 > (math.abs(p.x) + math.abs(p.y) + math.abs(p.z)) * WAY + 8 + loot.useful * 0.6 then return service("Inventory full") end
     end
     if nav.needsLowEnergyReturn(tx, ty, tz) then return service("Low battery") end
     if free <= full then return service("Inventory full") end
@@ -403,14 +409,17 @@ local function runTask(task)
     return "ok"
   end
 
-  -- Everything that is not digging, throttled: polling keys costs a tick, so it runs every 3rd step (~2.5 s)
+  -- Everything that is not digging costs time as well, so it is done rarely: keys every 6th step (~4 s, none gets lost),
+  -- the screen every 10 s (the base PC still hears from the robot every 5 s), saving every 32 steps (the position is
+  -- logged with every move)
   local function housekeeping(tx, ty, tz)
     stepCnt = stepCnt + 1
     job.laneIdx, job.stepIdx = miner.lane, miner.done
-    if stepCnt % 16 == 0 then saveCheckpoint() end
+    if stepCnt % 32 == 0 then saveCheckpoint() end
     local now = computer.uptime()
-    if now - lastDraw >= 5 then drawTelemetry(task, plan, passInfo, miner.state); lastDraw = now end
-    if stepCnt % 3 == 0 then
+    if now - lastDraw >= 10 then drawTelemetry(task, plan, passInfo, miner.state); lastDraw, lastSent = now, now
+    elseif now - lastSent >= 5 then curStateLabel = miner.state; sendTelem(curStateLabel, false); lastSent = now end
+    if stepCnt % 6 == 0 then
       local key = ui.waitKey(0)
       local rc = popRemoteCmd()
       if rc then
@@ -462,7 +471,10 @@ local function runTask(task)
     else task.wider = true end
   end
   miner.wider = task.wider == true
+  task.kept = task.kept or nav.dockBlocks(size, up, nav.atHome()) -- (saved with the task)
+  nav.keep(task.kept)
 
+  local empty = 0 -- layers in a row in which there was nothing to dig
   while true do
     miner.survey(task, det)
     local bad = tools.eastWest and { [tools.eastWest == 0 and "x" or "z"] = miner.quick } -- fast tools dig best to the north and south
@@ -473,10 +485,20 @@ local function runTask(task)
     if not passInfo then addLog("Task complete"); return "done" end
     addLog(string.format("P%d Y%d %d lanes%s", job.passIdx, passInfo.walkY, plan.laneCount, nav.eyes() and " GEO" or " BLIND"))
     sound.note()
+    local dug = nav.blocksDug
     local r = miner.dig(passInfo, plan, navCtx(task), isQuarry)
     passInfo = miner.layer() or passInfo -- (one row higher over bedrock)
     if STOP[r] then return STOP[r] end
+    if r == "shut" then
+      if not goHome(task, plan) then return "stuck" end
+      local c = alarmModal("WALLED IN", { "The robot cannot start: every 3x3 swing here would break blocks outside the area.", "Dig 2 blocks free: " .. nav.wayIn(plan.bounds) .. ". Or put a normal pickaxe in." }, { "ABORT", "RETRY", "DIG ANYWAY" }, 60)
+      if c == 1 then return "aborted" end
+      if c == 3 then nav.breakIn(plan.bounds, up) end
+      tools.inspectEquipped(); tools.scanInventory(); miner.reset()
+    end
     if r == "bottom" then addLog("Bedrock reached"); return "done" end
+    empty = nav.blocksDug == dug and empty + 1 or 0
+    if r == "ok" and isQuarry and (miner.overVoid(tasks.planPass(task, job.passIdx + 1, plan.aoe)) or empty > 9) then addLog("Void below: floor stays"); return "done" end
     if r == "ok" then job.passIdx, job.laneIdx, job.stepIdx = job.passIdx + 1, 0, 0 end -- else: once more, after a trip to the charger
     saveCheckpoint(); computer.freeMemory(); os.sleep(0)
   end
@@ -781,11 +803,11 @@ local function main()
     local sp = saved.pose or { x = 0, y = 0, z = 0, dir = 0 }
     if saved.atHome then
       if ui.modal("RESUME TASK", { tasks.formatSummary(activeTask), string.format("At Home. P%d L%d", saved.passIdx or 1, (saved.laneIdx or 0) + 1) }, { "RESUME", "DISCARD" }, cfg.autoResumeSec) == 1 then
-        job = saved; nav.setPose(0, 0, 0, sp.dir); charger.verifyPose(job, true); nav.blocksDug = job.blocksDug or 0; runQueue(false)
+        job = saved; nav.setPose(0, 0, 0, sp.dir); nav.settle(sp.moving); job.atHome = nav.atHome(); charger.verifyPose(job, true); nav.blocksDug = job.blocksDug or 0; runQueue(false)
       else clearCheckpoint() end
     else
       local c = ui.modal("RESUME TASK", { tasks.formatSummary(activeTask), string.format("Pos X:%d Y:%d Z:%d P%d", sp.x, sp.y, sp.z, saved.passIdx or 1), "HERE=spot | HOME=dock" }, { "HERE", "HOME", "DISCARD" }, cfg.autoResumeSec)
-      if c == 1 then job = saved; nav.setPose(sp.x, sp.y, sp.z, sp.dir); nav.setCompassYaw(saved.yaw); charger.verifyPose(job); nav.blocksDug = job.blocksDug or 0; runQueue(false)
+      if c == 1 then job = saved; nav.setPose(sp.x, sp.y, sp.z, sp.dir); nav.settle(sp.moving); nav.setCompassYaw(saved.yaw); if not tools.eastSure then tools.eastWest, tools.eastSure = saved.east, saved.eastSure == true end; nav.compareWalls(tasks.computeBounds(activeTask), (activeTask.startY or 0) - 1); charger.verifyPose(job); nav.blocksDug = job.blocksDug or 0; runQueue(false)
       elseif c == 2 then job = saved; nav.setPose(0, 0, 0, 0); job.atHome = true; charger.prepare(job, true); nav.blocksDug = job.blocksDug or 0; runQueue(false)
       else clearCheckpoint() end
     end

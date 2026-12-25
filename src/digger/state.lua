@@ -21,14 +21,14 @@ local function closeJournal()
   if journal then pcall(journal.close, journal); journal = nil end
 end
 
-function M.logPose(path, x, y, z, dir)
+function M.logPose(path, x, y, z, dir, moving)
   if not journal or journalPath ~= path then
     closeJournal()
     journal, journalPath = io.open(path .. ".pose", "w"), path
     if not journal then return false end
   end
   return pcall(function()
-    journal:write(string.format("%d %d %d %d;\n", x, y, z, dir))
+    journal:write(string.format("%d %d %d %d %d;\n", x, y, z, dir, moving or 0))
     journal:flush()
   end)
 end
@@ -38,9 +38,9 @@ local function lastPose(path)
   if not f then return nil end
   local text = f:read("*a") or ""
   f:close()
-  local x, y, z, d
-  for a, b, c, e in text:gmatch("(%-?%d+) (%-?%d+) (%-?%d+) (%d);") do x, y, z, d = a, b, c, e end
-  return x and { x = tonumber(x), y = tonumber(y), z = tonumber(z), dir = tonumber(d) } or nil
+  local x, y, z, d, m
+  for a, b, c, e, f in text:gmatch("(%-?%d+) (%-?%d+) (%-?%d+) (%d) ?(%d?);") do x, y, z, d, m = a, b, c, e, f end
+  return x and { x = tonumber(x), y = tonumber(y), z = tonumber(z), dir = tonumber(d), moving = tonumber(m) } or nil -- (moving: nav.settle)
 end
 
 function M.save(path, data)
@@ -69,7 +69,7 @@ function M.save(path, data)
   end
   if data.pose then
     closeJournal() -- start a new, short journal
-    M.logPose(path, data.pose.x, data.pose.y, data.pose.z, data.pose.dir)
+    M.logPose(path, data.pose.x, data.pose.y, data.pose.z, data.pose.dir, data.pose.moving)
   end
   return true
 end

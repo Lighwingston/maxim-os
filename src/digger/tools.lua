@@ -44,6 +44,9 @@ local toolSlots = {}        -- slot -> { kind, aoe, name, label, damage, maxDama
 local once = {}             -- tool kind -> { breaks this hardness at once, needs longer for this one, the same by the time a swing took }
 M.swings = 0
 M.heading = function() return 0 end -- the direction the robot faces (nav.lua)
+M.eastSure = false          -- true: from the compass. false: guessed from the number of items, so do not rely on it at the border
+M.edges = 0                 -- swings that were not made because they would have reached out of the task
+M.fence = function() return true, true, true end -- nav.lua: would a 3x3 swing to this side reach out of the task? | lengthwise? | is its middle outside?
 M.eastWest = nil            -- robot directions 0/2 (0) or 1/3 (1) are the world's east and west (nil = not known yet)
 
 local STONE_PATTERNS = {
@@ -139,6 +142,12 @@ function M.toolKindForBlock(info)
 end
 
 function M.blockKey(info) return string.lower(info.name) .. "@" .. math.floor(tonumber(info.metadata) or 0) end
+
+-- Is it certain which tool this block needs? (vanilla, or proven by a swing)
+local function isSure(info)
+  local name = string.lower(info.name or "")
+  return isCertain(info, name) or name:find("leaves", 1, true) ~= nil or learned[M.blockKey(info)] ~= nil
+end
 
 local function loadLearned()
   local f = io.open(LEARN_PATH, "r")
@@ -594,6 +603,29 @@ function M.atOnce(kind, h)
   return o and o[1] and h <= o[1] + 0.05 or nil
 end
 
+-- Without a compass: a lengthwise cut takes 8 blocks at most (the robot itself stands in the ninth place). So 9 items from
+-- blocks that break at once mean that d is north or south. Three times the same (clay drops 4) is certain.
+-- Three times 6 where 9 should come in: the guess was wrong.
+local proofs, proofDir, against = 0, nil, 0
+function M.proveEast(d, got)
+  if M.eastSure or M.shifted or M.slow or got ~= 9 and got ~= 6 or currentUniversal or currentAoe ~= 3 or not M.atOnce(currentType) then return end
+  if got == 6 then
+    against = M.eastWest and M.eastWest ~= d % 2 and against + 1 or 0
+    if against >= 3 then M.eastWest, against = d % 2, 0 end
+    return
+  end
+  against = 0
+  if proofDir ~= d % 2 then proofs, proofDir = 0, d % 2 end
+  proofs = proofs + 1
+  if proofs >= 3 then M.eastWest, M.eastSure = (d + 1) % 2, true end
+end
+
+-- "Forward" is another direction now (d = by how many quarter turns)
+function M.turned(d)
+  proofs = 0
+  if M.eastWest then M.eastWest = (M.eastWest + d) % 2 end
+end
+
 -- What a swing in direction d has shown: long = it took less than the 3x3. The number of items may be right by chance, so three
 -- swings in a row have to say the same before anything changes.
 function M.learnCut(d, kind, h, long)
@@ -602,16 +634,18 @@ function M.learnCut(d, kind, h, long)
   if long and M.eastWest and M.eastWest ~= d % 2 then return end
   local o = once[kind] or {}
   once[kind] = o
-  local v = o.votes or 0 -- > 0: this many swings said less, < 0: across; o.at = the hardness they were about
+  -- Votes of this axis: v > 0: so many swings said less, < 0: across; at = the hardness they were about. (Counted for each
+  -- axis: the long lanes of a snake must not wipe out what its few steps to the side have shown)
+  local e = o[d % 2 + 4] or { v = 0, at = h }
+  o[d % 2 + 4] = e
   if M.thin(d, kind, h) == long then -- as expected. Is it a contradiction to those votes?
-    if v > 0 and not long and h <= o.at or v < 0 and long and h >= o.at then o.votes = 0 end
+    if e.v > 0 and not long and h <= e.at or e.v < 0 and long and h >= e.at then e.v = 0 end
     return
   end
-  if long and v <= 0 or not long and v >= 0 then v, o.at = 0, h end
-  v, o.at = v + (long and 1 or -1), long and math.max(o.at, h) or math.min(o.at, h)
-  o.votes = v
-  if math.abs(v) < 3 then return end
-  o.votes = 0
+  if long and e.v <= 0 or not long and e.v >= 0 then e.v, e.at = 0, h end
+  e.v, e.at = e.v + (long and 1 or -1), long and math.max(e.at, h) or math.min(e.at, h)
+  if math.abs(e.v) < 3 then return end
+  e.v = 0
   if long then
     M.eastWest, o[1], o[2], o[3] = d % 2, math.max(o[1] or 0, h), o[2] and o[2] > h and o[2] or nil, o[3] and o[3] > h and o[3] or nil
   elseif M.eastWest == d % 2 then
@@ -621,10 +655,21 @@ function M.learnCut(d, kind, h, long)
 end
 
 -- One swing. h = hardness the scanner saw there (nil = unknown: use the tool in the hand), sure = its kind is certain.
--- single = take only this one block. Returns
+-- single = take only this one block. Every swing of the robot goes through here, and none ever breaks a block outside the
+-- task: where the 3x3 would reach out of it (M.fence) only the middle block is taken, or nothing ("edge"). Returns
 --   "dug", items, suited (false = wrong tool: only the centre broke; nil = cannot tell), hardness | "air" | "entity"
 --   "bedrock" | "hard" (our tools cannot break it) | "edge" (single: only a 3x3 tool on board for it)
 function M.strike(side, h, sure, single)
+  local r, got, suited, hard = M.swing(side, h, sure, single)
+  if r == "edge" then M.edges = M.edges + 1 end
+  return r, got, suited, hard
+end
+
+function M.swing(side, h, sure, single)
+  local across, long, all = M.fence(side)
+  if all then return "edge" end
+  single = single or across
+  M.single = single -- (for the bookkeeping)
   local info, kind = nil, nil
   if h and sure then kind = M.kindOf(h, 0.05) end
   if kind and single and not M.hasKind(kind, minDur, 1) then kind = nil end -- hammer on dirt = one block, but on stone 3x3: be sure
@@ -639,12 +684,16 @@ function M.strike(side, h, sure, single)
       h = info.hardness
     end
   elseif h then kind = M.kindOf(h, 0.05) end
-  local shift = side == sides.front and M.eastWest and M.heading() % 2 == M.eastWest -- never lengthwise
-  if single and (kind == "soft" or kind == "stone" or not kind) then -- (not kind: no scanner)
-    if kind and M.atOnce(kind, h) and M.equipKind(kind, minDur) then shift = true -- broken before the robot lets go of Shift
-    elseif kind and M.hasKind(kind, minDur, 1) then M.equipKind(kind, minDur, 1)
+  -- Never lengthwise to the east or west. Where is east, nobody knows? Then not where it would reach out of the task.
+  local shift = side == sides.front and (M.eastWest and M.heading() % 2 == M.eastWest or not M.eastSure and long)
+  M.shifted = shift
+  if single then
+    if kind and M.hasKind(kind, minDur, 1) then M.equipKind(kind, minDur, 1)
     elseif M.hasKind("stone", minDur, 1) then M.equipKind("stone", minDur, 1)
-    elseif kind ~= "soft" or not M.equipKind("stone", minDur) or currentUniversal then return "edge", kind end -- (hammer on dirt: one block)
+    elseif info and M.atOnce(kind, h) and M.equipKind(kind, minDur) then shift = true -- broken before the robot lets go of Shift
+    elseif not info or kind == "stone" or not isSure(info) then return "edge", kind
+    elseif kind ~= "soft" then M.prepare(kind, minDur) -- (leaves, logs: a tool that does not suit takes one block)
+    elseif not M.equipKind("stone", minDur) or currentUniversal then return "edge", kind end -- the hammer on dirt: one block
   elseif kind then M.prepare(kind, minDur) end
 
   for attempt = 1, 3 do

@@ -37,6 +37,9 @@ local items = 0               -- what the last swing brought in
 local calm, full = 0, 0       -- swings in a row that met one kind of ground only / that were completely filled
 local above = {}              -- blocks that stayed in the layer before (bedrock, ...): not everything up there is free
 local final = false           -- bedrock: this is the last layer
+local claims = {}             -- blocks whose kind is only what they say themselves: a swing that shows otherwise counts more
+local entering = false        -- the way in was found just now: do not look for it again
+local ENDS = { again = true, abort = true, pause = true, stuck = true } -- codes that end a layer: everything else only means that a place cannot be reached
 local compass = 3             -- tries to find the scanner's direction in the pit
 local mixed = false            -- things on the ground come in with the new drops: more than 9 items prove nothing
 local swings, quick = 0, 0     -- in this layer: all 3x3 swings, and those that broke the block at once
@@ -51,6 +54,13 @@ M.lane, M.done = 0, 0         -- progress: finished lanes, finished slices of th
 function M.init(toolsMod, navMod, lootMod, houseFn, logFn)
   tools, nav, loot, house, log = toolsMod, navMod, lootMod, houseFn, logFn
   nav.onDig = function(x, y, z) if map then M.free(x, y, z) end end
+  nav.fill = function(side, kind)
+    local slot, h = loot.filler(kind)
+    if not slot then return end
+    local placed = tools.place(side, slot)
+    loot.used(slot, placed)
+    if placed then tools.strike(side, h, true) end
+  end
 end
 
 -- Forget the map (RAM for the route planner). The layer is looked at anew afterwards.
@@ -73,7 +83,7 @@ local function state(x, y, z)
   local v = eyes.get(map, x, z)
   local need = floor(map.need / bit) % 2 == 1
   if v == nil then
-    if floor(map.dug / bit) % 2 == 1 or map.part[eyes.keyOf(x, y, z)] then return FREE end
+    if floor(map.dug / bit) % 2 == 1 or map.part[eyes.keyOf(x, y, z)] then return map.skip[eyes.keyOf(x, y, z)] and ROCK or FREE end
     return need and UNSEEN or LATER
   end
   if floor(v / bit) % 2 == 0 then return map.skip[eyes.keyOf(x, y, z)] and ROCK or FREE end
@@ -151,7 +161,8 @@ local function doubt(k)
     M.free(k % 512 - 256, floor(k / 262144) - 512, floor(k / 512) % 512 - 256)
     return
   end
-  map.fixed[k] = not map.fixed[k] and (kindAt(k) == "soft" and "stone" or "soft") or "none"
+  map.fixed[k] = (not map.fixed[k] or claims[k]) and (kindAt(k) == "soft" and "stone" or "soft") or "none"
+  claims[k] = nil
   map.kind[k], map.near[k], map.sure[k] = map.fixed[k], nil, nil
 end
 
@@ -174,8 +185,9 @@ end
 
 -- What did this swing at the front really take? The number of items tells. nil = no idea, look
 local function seenAxis(d, x, y, z, kind, h, got, own)
-  if tools.slow or tools.eastWest and d % 2 ~= tools.eastWest then return d end
-  local less = tools.eastWest and "one" or (d + 1) % 4 -- (without a compass there is no Shift: lengthwise)
+  local rim = tools.shifted and d % 2 ~= tools.eastWest -- Shift only because of the border: says nothing about east
+  if tools.slow or tools.eastWest and d % 2 ~= tools.eastWest and not rim then return d end
+  local less = (tools.eastWest or rim) and "one" or (d + 1) % 4 -- (without a compass and without Shift: lengthwise)
   local function range(axis) -- items that this plane must and may give
     local lo, hi = own, own
     plane(x, y, z, axis, function(cx, cy, cz)
@@ -188,14 +200,18 @@ local function seenAxis(d, x, y, z, kind, h, got, own)
     end)
     return lo, hi
   end
-  local guess, long = tools.thin(d, kind, h), nil
+  local guess, long = nil, nil
+  if rim then guess = tools.atOnce(kind, h) else guess = tools.thin(d, kind, h) end
   local alo, ahi = range(d)
   local llo, lhi = range(less)
   local a, l = got >= alo and got <= ahi, got >= llo and got <= lhi
-  if not tools.eastWest and own == 1 and ahi > lhi + 1 then -- where is east? Exactly 9 or exactly 6 items tell
+  if (rim or not tools.eastWest) and own == 1 and ahi > lhi + 1 then -- where is east? Exactly 9 or exactly 6 items tell
     if got == ahi then a, l = true, false elseif got == lhi then a, l = false, true end
   end
-  if a ~= l then long = l; tools.learnCut(d, kind, h, l) end
+  if a ~= l then
+    long = l
+    if not rim then tools.learnCut(d, kind, h, l) end
+  end
   if canLook and (long == nil and guess == nil or long ~= nil and long ~= (guess or false)) then return nil end
   if long == nil and guess == nil and ahi ~= lhi then long = got == lhi end
   if long == nil then long = guess end
@@ -258,7 +274,9 @@ local function hit(side, single, filler)
   local before = not canLook and tools.counts() or nil
   local r, got, suited, h = tools.strike(side, filler or map.near[k], filler or map.sure[k], single)
   if r == "edge" then -- not possible, but now it is known what this is
-    if type(got) == "string" and got ~= kind and kind ~= "tough" then map.kind[k], map.fixed[k], r = got, got, "ok" end
+    if type(got) == "string" and got ~= kind and kind ~= "tough" and not map.fixed[k] then
+      map.kind[k], map.fixed[k], claims[k], r = got, got, true, "ok"
+    end
     return r
   end
   if filler and r == "dug" then got = max(0, got - 1) end
@@ -272,6 +290,7 @@ local function hit(side, single, filler)
     return "look"
   end
   nav.blocksDug = nav.blocksDug + max(filler and 0 or 1, min(9, got))
+  single = single or tools.single -- (at the rim of the task: only the middle)
   if single or suited == false or tools.getCurrentAoe() ~= 3 then
     M.free(x, y, z)
     if before and got <= 2 then tools.adapt(before, suited == false) end
@@ -284,6 +303,7 @@ local function hit(side, single, filler)
   local fast = tools.atOnce(kind, filler or h)
   if fast ~= nil then swings, quick = swings + 1, quick + (fast and 1 or 0) end
   if side == sides.front then
+    if not filler then tools.proveEast(axis, got) end
     axis = seenAxis(axis, x, y, z, kind, filler or h, got, filler and 0 or 1)
     if not axis then M.free(x, y, z); calm, full = 0, 0; return "look" end
   end
@@ -424,16 +444,22 @@ local function fillerFor(kind)
   return slot, h
 end
 
--- Does a 3x3 swing at the front stay inside the task? sure = the kind of the middle block is certain
--- Returns yes or no | only lengthwise it would not (without a compass)
-local function fits(d, kind, h, sure)
+-- Would this 3x3 take the chest or the charger at the dock along?
+local function atDock(x, y, z, axis)
+  for _, c in ipairs(ctx.kept or {}) do
+    local dx, dy, dz = abs(c[1] - x), abs(c[2] - y), abs(c[3] - z)
+    if dx < 2 and dy < 2 and dz < 2 and (axis == "y" and dy or axis ~= "y" and (axis % 2 == 0 and dx or dz)) == 0 then return true end
+  end
+  return false
+end
+
+-- Does a 3x3 swing at the front stay inside the task?
+local function fits(d)
+  if atDock(nav.pos.x + DX[d], nav.pos.y, nav.pos.z + DZ[d], d) then return false end
   if M.wider then return true end
-  local x, y, z, ok = nav.pos.x + DX[d], nav.pos.y, nav.pos.z + DZ[d], true
-  local function rim(cx, cy, cz) local s = state(cx, cy, cz); if s == OUT or s == ABOVE then ok = false end end
-  plane(x, y, z, d, rim)
-  local across = ok
-  if not tools.eastWest and tools.thin(d, kind, h, sure ~= true) ~= false then plane(x, y, z, d + 1, rim) end
-  return ok, across and not ok
+  local ok = true
+  plane(nav.pos.x + DX[d], nav.pos.y, nav.pos.z + DZ[d], d, function(cx, cy, cz) local s = state(cx, cy, cz); if s == OUT or s == ABOVE then ok = false end end)
+  return ok
 end
 
 -- Put a filler block of this kind there and hit it: the 3x3 around it is taken without a step.
@@ -441,7 +467,8 @@ end
 local function patch(side, kind)
   if tools.aoeFor(kind) ~= 3 then return nil end
   local slot, h = fillerFor(kind)
-  if not slot or side == sides.front and (not fits(nav.dir, kind, h, true) or not tools.eastWest and tools.thin(nav.dir, kind, h) ~= false) then return nil end
+  if not slot or side == sides.front and (not fits(nav.dir) or not tools.eastWest and tools.thin(nav.dir, kind, h) ~= false) then return nil end
+  if side ~= sides.front then nav.arrived() end
   local placed = tools.place(side, slot)
   loot.used(slot, placed)
   if not placed then return nil end
@@ -482,7 +509,7 @@ local function takeAll(collect, anchor, limit)
   for _ = 1, 400 do
     local cells, p = collect(), nav.pos
     if #cells == 0 then break end
-    local best, bc, ba, bk, bMode = limit and limit * max(1, #cells / 24) or math.huge, nil, nil, nil, nil
+    local best, bc, ba, bk, bMode = limit and limit * max(1, #cells / 12) or math.huge, nil, nil, nil, nil
     local home = anchor and abs(p.x - anchor.x) + abs(p.y - anchor.y) + abs(p.z - anchor.z) or 0
     local fillers = {}
     local function canFill(kind)
@@ -506,14 +533,13 @@ local function takeAll(collect, anchor, limit)
       hits = hits or count(x, y, z, a[5], kind, mode == "fill" and canFill(kind) or nil)
       if hits > 0 and cost / hits < best then best, bc, ba, bk, bMode = cost / hits, { x, y, z, c }, a, kind, mode end
     end
-    local function spans(a, kind, h, unsure) -- does the 3x3 reach further in x, z, y than its middle?
+    local function spans(a) -- does the 3x3 reach further in x, z, y than its middle?
       if a[5] == "y" then return true, true, false end
-      if not tools.eastWest and tools.thin(a[5], kind, h, unsure) ~= false then return true, true, true end
       return a[5] % 2 == 1, a[5] % 2 == 0, true
     end
-    local function inside(x, y, z, a, kind, h, unsure) -- the 3x3 around it stays in the task
-      local sx, sz, sy = spans(a, kind, h, unsure)
-      return (not sx or x > b.minX and x < b.maxX) and (not sz or z > b.minZ and z < b.maxZ) and (not sy or y > layer.taskYMin and y < layer.taskYMax)
+    local function inside(x, y, z, a) -- the 3x3 around it stays in the task
+      local sx, sz, sy = spans(a)
+      return not atDock(x, y, z, a[5]) and (not sx or x > b.minX and x < b.maxX) and (not sz or z > b.minZ and z < b.maxZ) and (not sy or y > layer.taskYMin and y < layer.taskYMax)
     end
     local kinds = {}
     for i = 1, #cells do
@@ -526,7 +552,7 @@ local function takeAll(collect, anchor, limit)
         local a = ADJ[j]
         if aoe == 1 then -- leaves, logs, very hard blocks: hit directly. At the rim the block is identified first
           local x, y, z = c[1], c[2], c[3]
-          if M.wider or inside(x, y, z, a, kind, kind == "tough" and 50 or map.near[eyes.keyOf(x, y, z)], true) then try(c, kind, a, x, y, z, "hit", kind == "tough" and 1 + count(x, y, z, a[5], "stone") or 1)
+          if M.wider or inside(x, y, z, a) then try(c, kind, a, x, y, z, "hit", kind == "tough" and 1 + count(x, y, z, a[5], "stone") or 1)
           elseif kind ~= "tough" or tools.canSingle("stone") then try(c, kind, a, x, y, z, "single", 1) end
         elseif layer.peel and a[5] ~= "y" and aoe == 3 then -- (a swing at a wall would cut the floor)
         elseif aoe ~= 3 then
@@ -535,15 +561,15 @@ local function takeAll(collect, anchor, limit)
         else
           local x, y, z = c[1], c[2], c[3]
           local k = eyes.keyOf(x, y, z)
-          local sx, sz, sy = spans(a, kind, map.near[k], map.sure[k] ~= true)
+          local sx, sz, sy = spans(a)
           if sx then x = clamp(x, b.minX + 1, b.maxX - 1) end
           if sy and not layer.peel then y = clamp(y, layer.taskYMin + 1, layer.taskYMax - 1) end
           if sz then z = clamp(z, b.minZ + 1, b.maxZ - 1) end
           local st = state(x, y, z)
           local k2 = eyes.keyOf(x, y, z)
           if (st == BLOCK or st == UNSEEN) and same(kind, kindAt(k2)) then
-            if M.wider or k2 == k or inside(x, y, z, a, kind, map.near[k2], map.sure[k2] ~= true) then try(c, kind, a, x, y, z, "hit") end
-          elseif st == FREE and canFill(kind) and not noFill[eyes.keyOf(x, y, z)] and inside(x, y, z, a, kind, canFill(kind)) then try(c, kind, a, x, y, z, "fill")
+            if M.wider or k2 == k or inside(x, y, z, a) then try(c, kind, a, x, y, z, "hit") end
+          elseif st == FREE and canFill(kind) and not noFill[eyes.keyOf(x, y, z)] and inside(x, y, z, a) then try(c, kind, a, x, y, z, "fill")
           end
           if lonely and (tools.canSingle(kind) or not map.sure[eyes.keyOf(c[1], c[2], c[3])]) then try(c, kind, a, c[1], c[2], c[3], "single", 1) end
         end
@@ -554,7 +580,7 @@ local function takeAll(collect, anchor, limit)
       for j = 1, 6 do
         local a = ADJ[j]
         local x, y, z = p.x - a[1], p.y - a[2], p.z - a[3]
-        if state(x, y, z) == FREE and not noFill[eyes.keyOf(x, y, z)] and canFill(kind) and inside(x, y, z, a, kind, canFill(kind)) then try(c, kind, a, x, y, z, "fill") end
+        if state(x, y, z) == FREE and not noFill[eyes.keyOf(x, y, z)] and canFill(kind) and inside(x, y, z, a) then try(c, kind, a, x, y, z, "fill") end
       end
     end
     if not bc then
@@ -665,7 +691,7 @@ local function restBlind(d)
   if all then plane(x, y, z, d, function(cx, cy, cz) M.free(cx, cy, cz) end) end
 end
 
--- Open the slice in front of the robot. Returns "ok" | "rock" | "leave" (it cannot be cut from here: tidy() takes it)
+-- Open the slice in front of the robot. Returns "ok" | "rock"
 local function cut(d)
   if layer.peel then return "ok" end -- flying one row above the blocks: tidy() digs straight down
   local x, y, z = nav.pos.x + DX[d], nav.pos.y, nav.pos.z + DZ[d]
@@ -679,9 +705,7 @@ local function cut(d)
     local st = state(x, y, z)
     if st == ROCK then return "rock" end
     if st ~= BLOCK and st ~= UNSEEN then break end
-    local inside, long = fits(d, kindAt(k), map.near[k], map.sure[k])
-    if plan.aoe == 3 and long then return "leave" end
-    edge = plan.aoe ~= 3 or not inside
+    edge = plan.aoe ~= 3 or not fits(d)
     local r = hit(sides.front, edge and not M.wider)
     if r == "edge" then giveUp(x, y, z, r); return "rock" end -- no tool on board that takes just this one
     if r == "rock" or edge and r == "ok" then return r end
@@ -721,10 +745,6 @@ local function bore(d, steps, lane)
     local st = tidy(d, last)
     if st ~= "ok" then return st end
     if r == "rock" and n < steps then return "rock" end
-    if r == "leave" and n < steps and not lane then
-      if state(nav.pos.x + DX[d], nav.pos.y, nav.pos.z + DZ[d]) ~= FREE then return "blocked" end
-      last = false
-    end
     if last then return "done" end
     nav.face(d)
     local x, z = nav.pos.x + DX[d], nav.pos.z + DZ[d]
@@ -855,7 +875,7 @@ local function travel(x, z)
       end
     end
     if r == "done" then return "ok" end
-    if r ~= "rock" and r ~= "blocked" and r ~= "hover" and r ~= "hover_limit" and r ~= "hard" and r ~= "bedrock" then return r end
+    if r == "moved" or ENDS[r] then return r end
     if r == "rock" and quarry and bedrockSeen() then return r end
     first, other = other, first
     if try == 2 then
@@ -1016,23 +1036,27 @@ end
 
 -- A stop code that ends the layer, or nil: a trip home ("moved") only does when the map had to go for the charger trip
 local function stopped(st)
-  if st == "again" then return st end
   if st == "moved" then return not map and "again" or nil end
-  return st ~= "ok" and st or nil
+  return ENDS[st] and st or nil
 end
 
--- Dig one layer. Returns "ok" (done), "bottom" (done, and there is bedrock below), "again" (start it once more) or a
--- stop code.
+-- Dig one layer. Returns "ok" (done), "bottom" (done, and there is bedrock below), "again" (start it once more), "shut" (the
+-- dock is walled in, no swing stays inside the task) or a stop code.
 function M.dig(L, planNow, context, isQuarry)
   eyes = require("radar")
   canLook = nav.eyes() ~= nil
   layer, plan, ctx, quarry, up = L, planNow, context, isQuarry, context.vertical == "up"
-  final, tries, noStart, later = false, {}, {}, {}
+  final, tries, noStart, later, claims = false, {}, {}, {}, {}
   above = map and map.skip or {}
   map = eyes.newMap(plan.bounds, L)
   map.part, map.pop = {}, POPS[map.need]
   nav.map = canLook and map or nil
   nav.setZone(plan.bounds, L, quarry, up)
+  nav.anywhere = M.wider
+  for _, c in ipairs(ctx.kept or {}) do -- chest and charger at the dock
+    M.free(c[1], c[2], c[3])
+    map.skip[eyes.keyOf(c[1], c[2], c[3])] = "dock"
+  end
   lanes = {}
   for i = 1, plan.segCount do
     local sg = plan.segments[i]
@@ -1048,6 +1072,19 @@ function M.dig(L, planNow, context, isQuarry)
     end
   end
   local stall, was = 0, nav.blocksDug
+  local dug0, edge0, second = was, tools.edges, entering
+  entering = false
+  -- Is the dock walled in, so that every swing from there would reach out of the task? "shut" | "again" (found a way in) | nil
+  local function shut()
+    if ctx.passIdx ~= 1 or M.wider or final or nav.blocksDug - dug0 > 17 or tools.edges == edge0 then return nil end
+    local n = 0
+    for _, why in pairs(map.skip) do if why ~= "bedrock" and why ~= "rock" and why ~= "hard" and why ~= "dock" then n = n + 1 end end
+    if n <= nav.blocksDug - dug0 then return nil end
+    if second or not nav.goTo(0, 0, 0) or not nav.enter(plan.bounds, up) then return "shut" end
+    entering = true
+    return "again"
+  end
+  if up and ctx.passIdx == 1 and nav.atHome() and not M.wider and plan.aoe == 3 then nav.enter(plan.bounds, true); second = true end
   swings, quick = 0, 0
   while true do
     local st = house()
@@ -1055,6 +1092,10 @@ function M.dig(L, planNow, context, isQuarry)
     map.pop = POPS[map.need]
     -- Whatever happens, this ends: every decision digs something, shows something new, or counts towards the limit
     stall, was = nav.blocksDug == was and stall + 1 or 0, nav.blocksDug
+    if stall == 6 then
+      st = shut()
+      if st then return st end
+    end
     if stall > STALL then
       if log then log("No progress, going on with the next layer") end
       break
@@ -1095,16 +1136,38 @@ function M.dig(L, planNow, context, isQuarry)
         -- Bedrock right in the way? One row higher.
         if not (bedrockSeen() and lift(1) and nav.moveToY(layer.walkY)) then failed(run, r) end
       elseif r == "bottom" then return r
-      elseif r == "blocked" or r == "hover" or r == "hover_limit" or r == "hard" or r == "bedrock" or r == "energy" then failed(run, r)
-      elseif r ~= "done" and stopped(r) then return stopped(r) end
+      elseif stopped(r) then return stopped(r)
+      elseif r ~= "done" and r ~= "ok" and r ~= "moved" then failed(run, r) end
     end
-    os.sleep(0)
+    if nav.blocksDug == was then os.sleep(0) end -- (otherwise it has waited often enough)
   end
+  local st = shut()
+  if st then return st end
   if swings > 0 then M.quick = quick / swings end
   return final and "bottom" or "ok"
 end
 
 -------------------------------------------------------------------------------
+-- A world without bedrock (End islands): is there only void below this layer? Then it has to stay as the floor: without
+-- one the robot has nothing to hold on to and never gets home. Is there nothing 26 blocks straight down, then nine columns
+-- are looked at; most of them have to be empty.
+function M.overVoid(L)
+  local lib = nav.eyes()
+  if not lib or not L or nav.pos.y - L.yMin > 6 then return false end
+  local b, void, ground = plan.bounds, 0, 0
+  local function look(x, z)
+    local c = lib.column(x, z, L.yMin - 1, 26)
+    for y = 1, c and 26 or 0 do if c[y] then ground = ground + 1; return end end
+    if c then void = void + 1 end
+  end
+  look(nav.pos.x, nav.pos.z)
+  if ground > 0 then return false end
+  for i = 0, 2 do
+    for j = 0, 2 do look(floor(b.minX + (b.maxX - b.minX) * i / 2 + 0.5), floor(b.minZ + (b.maxZ - b.minZ) * j / 2 + 0.5)) end
+  end
+  return void > ground
+end
+
 -- Where does the ground start? A few columns are looked at from the dock. The layers begin where fewest slices have to be
 -- visited: with flat ground one row below the dock, one row lower, so that the robot stands in the middle of the wall.
 function M.survey(task, det)
