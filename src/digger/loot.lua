@@ -38,6 +38,7 @@ local reported = {}
 
 function M.init(config, toolsMod, unknownFn)
   cfg, tools, onUnknown = config, toolsMod, unknownFn
+  tools.oneEach = function(slot, was) return M.counts(slot, was) end
   invSize = robot.inventorySize() or 16
   verdicts, reported = {}, {}
 end
@@ -94,6 +95,15 @@ function M.classify(stack)
   return M.types[t] and (t == "other" and "unknown" or "useful") or "junk"
 end
 
+-- Does a block always give exactly one of this item? Stone, soil and ore blocks do; gems, dusts, coal or clay do not.
+local function oneEach(stack)
+  local name, label = string.lower(stack.name or ""), string.lower(stack.label or "")
+  local text, t = (name:match(":(.+)$") or name) .. " " .. label, typeOf(stack, name, label)
+  if t == "stone" or t == "soil" then return not text:find("ball", 1, true) end
+  for w in text:gmatch("%a+") do if w == "ore" or w == "ores" then return not text:find("dust", 1, true) end end
+  return PLANT_WORDS[text:match("%a+")] == true
+end
+
 local function look(slot, ic)
   if not verdicts[slot] then
     local ok, stack = pcall(ic.getStackInInternalSlot, slot)
@@ -103,9 +113,16 @@ local function look(slot, ic)
       reported[stack.name] = true
       if onUnknown then onUnknown(stack.label or stack.name) end
     end
-    verdicts[slot] = { stack.name, v == "junk" }
+    verdicts[slot] = { stack.name, v == "junk", oneEach(stack) }
   end
   return verdicts[slot]
+end
+-- For tools.lua: is what has just come into this slot one item per block? was = how many there were before
+function M.counts(slot, was)
+  if not component.isAvailable("inventory_controller") then return true end
+  if (was or 0) == 0 then verdicts[slot] = nil end
+  local v = look(slot, component.inventory_controller)
+  return not v or v[3]
 end
 local function isJunk(slot, ic) local v = look(slot, ic); return v and v[2] or false end
 

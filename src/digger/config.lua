@@ -28,7 +28,7 @@ return {
   -- Persistent state file path on robot HDD
   statePath = "/maxim/digger_state.lua",
 
-  -- What goes into the chest is set on the robot: SYSTEM > KEEP LIST. These two lists work as well: item id or displayed
+  -- What goes into the chest is set on the robot: WHITELIST in the main menu. These two lists work as well: item id or displayed
   -- name; keepItems wins over trashItems. Example: ["chisel:marble2"] = true
   keepItems = {},
   trashItems = {

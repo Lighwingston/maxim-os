@@ -96,21 +96,25 @@ local function addLog(msg)
   if #logs > 6 then table.remove(logs, 1) end
 end
 
--- Light and alarm follow the state: yellow = normal, red = low charge or an error.
--- Low charge also beeps like an alarm clock: every 3 s on a job, every 20 s in the menu, silent while charging.
+-- Light and alarm follow the state: yellow = normal, red = an error, blinking red = low charge.
+-- Low charge also beeps: pi-pi every 2 s on the way home and to the charger, every 20 s in the menu, silent while charging.
 local RED = { STUCK = true, ["NO CHEST"] = true, ["CHEST FULL"] = true, ["TOOL LOW"] = true, ["NO POWER"] = true, ["NO ROUTE"] = true }
 local lastDug = nil -- blocks dug at the last low battery
 local lowUntil, lastAlarm = nil, 0 -- lowUntil = battery % that ends the low charge alarm
 local function alarm()
   if not lowUntil or curStateLabel == "CHARGING" then return end
   local now = computer.uptime()
-  if now - lastAlarm >= (job.active and 3 or 20) then lastAlarm = now; sound.lowBattery() end
+  if now - lastAlarm >= (job.active and 2 or 20) then lastAlarm = now; sound.lowBattery() end
 end
+local blinkAt, dark = 0, false
 local function mood()
   local pct = ui.batteryPct()
   if pct <= (cfg.lowEnergyPct or 18) then lowUntil = lowUntil or pct + 15
   elseif lowUntil and pct >= lowUntil then lowUntil = nil end
-  ui.light(lowUntil ~= nil or RED[curStateLabel])
+  if lowUntil and curStateLabel ~= "CHARGING" then
+    if computer.uptime() - blinkAt >= 0.7 then blinkAt, dark = computer.uptime(), not dark end
+    ui.light(true, dark)
+  else ui.light(lowUntil ~= nil or RED[curStateLabel]) end
   alarm()
 end
 
@@ -213,37 +217,73 @@ local function navCtx(task)
   return { passIdx = job.passIdx, startY = task.startY or 0, vertical = task.vertical or "down", lane = job.laneIdx, kept = task.kept }
 end
 
--- Error dialog: red light, alarm until somebody answers
+-- Waiting costs energy as well, a whole night of it more than a battery holds. So wherever the robot waits it asks here:
+-- nearly empty and nobody charges it? Then it saves everything and switches itself off. Switched on again it goes on.
+local offPct, lastSeenE = nil, 0
+local function guard()
+  local pct, e = ui.batteryPct(), computer.energy()
+  offPct = offPct or math.max(1, math.min(5, pct - 2)) -- (switched on with less: a little later)
+  local rising = e > lastSeenE
+  lastSeenE = e
+  if pct > offPct or rising then return end
+  addLog("Battery nearly empty: switched off")
+  if job.active then saveCheckpoint() end
+  sendTelem("SWITCHED OFF", true); sound.alert(); os.sleep(0.5)
+  computer.shutdown()
+end
+
+local chargeTrip
+-- Error dialog: red light, alarm until somebody answers. Nobody does? At the dock the robot flies to its charger in time
+-- and asks again when it is back; the base PC hears from it all the while.
 local function alarmModal(title, lines, buttons, countdown)
-  sound.alert(); ui.light(true)
-  return ui.modal(title, lines, buttons, countdown, { danger = true, every = sound.alert })
+  local tried = title == "NO ROUTE TO CHARGER"
+  while true do
+    sound.alert(); ui.light(true)
+    local r = ui.modal(title, lines, buttons, countdown, { danger = true, every = sound.alert, stop = function()
+      sendTelem(curStateLabel, false)
+      if not tried and nav.atHome() and charger.ready(job) and computer.energy() <= math.max(computer.maxEnergy() * 0.25, nav.reserve * 1.05) then return true end
+      guard()
+    end })
+    if r ~= 0 then return r end
+    local st = curStateLabel
+    tried = chargeTrip(true) ~= "ok"
+    curStateLabel = st
+  end
 end
 
 -- Walk to the dock; never pretend to be there. Blocked paths are retried and reported instead of dumping in the pit.
 local function goHome(task, plan)
+  local wait = 20
   while not nav.returnHome(plan, navCtx(task)) do
     addLog(string.format("Way home blocked %d,%d,%d", nav.pos.x, nav.pos.y, nav.pos.z))
     drawTelemetry(task, plan, nil, "STUCK")
     saveCheckpoint()
-    if alarmModal("RETURN BLOCKED", { string.format("At X:%d Y:%d Z:%d", nav.pos.x, nav.pos.y, nav.pos.z), "Clear the way, or install a Hover Upgrade." }, { "RETRY", "STOP HERE" }, 20) == 2 then
+    if alarmModal("RETURN BLOCKED", { string.format("At X:%d Y:%d Z:%d", nav.pos.x, nav.pos.y, nav.pos.z), "Clear the way, or install a Hover Upgrade." }, { "RETRY", "STOP HERE" }, ui.batteryPct() > 10 and wait or nil) == 2 then
       return false
     end
+    wait = math.min(600, wait * 2) -- every try costs energy
   end
   job.atHome = true
   return true
 end
 
--- Remote charger trip from the dock. Returns "ok" or a stop code.
-local function chargeTrip()
-  local yaw = nav.compassYaw()
-  miner.reset(); nav.releaseRadar() -- RAM for the route planner
-  local res = charger.trip(job)
-  nav.setCompassYaw(yaw)
-  nav.reserve = charger.reserve(job)
-  if res ~= "noroute" then return res end
-  curStateLabel = "NO ROUTE"
-  if alarmModal("NO ROUTE TO CHARGER", { "The robot is back at the dock.", "Clear a way, or charge it here." }, { "RETRY", "ABORT" }, 60) == 2 then return "abort" end
-  return ui.batteryPct() < cfg.fullEnergyPct and chargeTrip() or "ok"
+-- Remote charger trip from the dock. Returns "ok" or a stop code (once = no questions: "noroute" when it did not work).
+-- It tries again by itself, but less and less often, and only as long as there is enough energy for the way.
+function chargeTrip(once)
+  local wait = 60
+  while true do
+    local yaw = nav.compassYaw()
+    miner.reset(); nav.releaseRadar() -- RAM for the route planner
+    local res = charger.trip(job)
+    nav.setCompassYaw(yaw)
+    nav.reserve = charger.reserve(job)
+    if res ~= "noroute" or once then return res end
+    drawTelemetry(job.queue[job.activeIdx] or job.queue[#job.queue], curPlan, curPassInfo, "NO ROUTE")
+    local enough = computer.energy() > nav.reserve / 2
+    if alarmModal("NO ROUTE TO CHARGER", { "The robot is back at the dock.", enough and "Clear a way, or charge it here." or "Not enough energy for another try: charge it here." }, { "RETRY", "ABORT" }, enough and wait or nil) == 2 then return "abort" end
+    if ui.batteryPct() >= cfg.fullEnergyPct then return "ok" end
+    wait = math.min(900, wait * 2)
+  end
 end
 
 -- Junk does not go into the chest: it stays on board until the robot is full (loot.lua)
@@ -262,6 +302,7 @@ local function junkAtDock(task)
   nav.face(0)
   loot.mode = "chest" -- walls all around
 end
+local FULL = math.max(2, cfg.minFreeSlots or 2) -- so few slots free = full (a swing rarely brings more than two new kinds)
 local function countOf(set) local n = 0; for _ in pairs(set) do n = n + 1 end return n end
 
 -- Home, empty the inventory, charge, check the tools. Ends at the dock: the miner picks the nearest work from there.
@@ -313,6 +354,7 @@ local function performHomeService(task, plan, passInfo, reason)
   while topUp and ui.batteryPct() < cfg.fullEnergyPct do
     local dead = computer.uptime() - grew > 15
     drawTelemetry(task, plan, passInfo, dead and "NO POWER" or "CHARGING")
+    if dead then guard() end
     if dead and computer.uptime() - grew > 60 then grew = computer.uptime() - 15; addLog("No power at the dock!"); sound.alert() end
     local k = ui.waitKey(1.0)
     local rc = popRemoteCmd()
@@ -327,21 +369,21 @@ local function performHomeService(task, plan, passInfo, reason)
   local worn = tools.worn
   if worn and tools.hasKind(worn, cfg.minToolDurability) then worn = nil end
   if worn or not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then
-    addLog(worn and "Excavator worn out" or "Tool low/missing")
+    addLog(worn and (worn == "soft" and "Excavator" or "Hammer") .. " worn out" or "Tool low/missing")
     drawTelemetry(task, plan, passInfo, "TOOL LOW")
-    if alarmModal("TOOL ALERT", { worn and "The excavator/shovel is worn out." or "Tool critical or missing.", "Replace tool, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
+    if alarmModal("TOOL ALERT", { worn and "The " .. (worn == "soft" and "excavator/shovel" or "hammer/pickaxe") .. " is worn out." or "Tool critical or missing.", "Replace tool, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
       return "abort"
     end
     tools.inspectEquipped(); tools.scanInventory(); tools.ensureHealthy(cfg.minToolDurability, plan.aoe)
   end
 
   tools.worn = nil
-  if nav.freeSlots() < cfg.minFreeSlots then
+  while nav.freeSlots() <= FULL do -- (the same limit that sends it home, or it would come straight back for ever)
     drawTelemetry(task, plan, passInfo, "CHEST FULL")
     if alarmModal("CHEST FULL", { "Dump chest appears full.", "Empty chest, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then
       return "abort"
     end
-    nav.dumpToChest()
+    nav.dumpToChest(junk)
   end
 
   if lowUntil then sound.charged() else sound.back() end
@@ -364,6 +406,8 @@ local function enterHoldLoop(task, plan, passInfo)
     if hk == "space" or hk == "enter" then return nil end
     if hk == "p" or hk == "h" then return hk end
     sendTelem("HOLD", false)
+    if not nav.atHome() and nav.needsLowEnergyReturn() then return "low" end
+    guard()
   end
 end
 
@@ -376,7 +420,7 @@ local function runTask(task)
   local isQuarry, up = task.mode == "quarry", task.vertical == "up"
   local ctx = navCtx(task)
   local plan, passInfo = nil, nil
-  local lastDraw, lastSent, stepCnt = 0, 0, 0
+  local lastDraw, lastSent, stepCnt, holding = 0, 0, 0, false
 
   -- "moved" = everything is fine, but the robot is at the dock now
   local function service(reason)
@@ -389,8 +433,8 @@ local function runTask(task)
   -- Inventory / battery / tool check: "ok" or a stop code
   -- tx, ty, tz: where the robot wants to go next, so it leaves early enough for the way home from there
   local function checkService(tx, ty, tz)
-    local free, full = loot.watch(tools.swings), math.max(2, cfg.minFreeSlots) -- (a swing rarely brings more than two new kinds)
-    if task.trashJunk and free <= full then
+    local free = loot.watch(tools.swings)
+    if task.trashJunk and free <= FULL then
       local mode = loot.mode
       loot.makeRoom(tools.swings)
       if loot.mode ~= mode then addLog(loot.mode == "dock" and "Junk comes back: to the dock" or "Junk cannot be thrown: to the chest") end
@@ -401,7 +445,7 @@ local function runTask(task)
       if loot.useful >= 4 and loot.waste * 0.6 > (math.abs(p.x) + math.abs(p.y) + math.abs(p.z)) * WAY + 8 + loot.useful * 0.6 then return service("Inventory full") end
     end
     if nav.needsLowEnergyReturn(tx, ty, tz) then return service("Low battery") end
-    if free <= full then return service("Inventory full") end
+    if free <= FULL then return service("Inventory full") end
     if tools.worn then return service("Tool low") end
     if tools.checkDue() then
       if not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then return service("Tool low") end
@@ -419,8 +463,8 @@ local function runTask(task)
     local now = computer.uptime()
     if now - lastDraw >= 10 then drawTelemetry(task, plan, passInfo, miner.state); lastDraw, lastSent = now, now
     elseif now - lastSent >= 5 then curStateLabel = miner.state; sendTelem(curStateLabel, false); lastSent = now end
-    if stepCnt % 6 == 0 then
-      local key = ui.waitKey(0)
+    if stepCnt % 6 == 0 or holding then
+      local key = holding and "space" or ui.waitKey(0)
       local rc = popRemoteCmd()
       if rc then
         if rc.cmd == "HOLD" then key = "space"
@@ -430,7 +474,11 @@ local function runTask(task)
           return service("Remote dump")
         end
       end
-      if key == "space" then key = enterHoldLoop(task, plan, passInfo) end
+      if key == "space" then
+        key = enterHoldLoop(task, plan, passInfo)
+        holding = key == "low" -- charged, it goes on waiting at the dock
+        if holding then return service("Low battery") end
+      end
       if key == "p" or key == "h" then return key == "p" and "pause" or "abort" end
     end
     return checkService(tx, ty, tz)
@@ -509,7 +557,7 @@ local function waitPausedModal()
   local w, h = ui.size()
   local bw, bh = math.min(w - 4, 44), 8
   local bx, by = math.floor((w - bw) / 2) + 1, math.floor((h - bh) / 2) + 1
-  local sel = 1
+  local sel, tried = 1, false
   while true do
     ui.box(bx, by, bw, bh, "JOB PAUSED")
     ui.text(bx + 2, by + 2, "Parked at Home (0,0,0).", false, bw - 4)
@@ -531,6 +579,8 @@ local function waitPausedModal()
     elseif k == "enter" or k == "space" then return (sel == 1) and "resume" or "menu"
     elseif k == "q" or k == "back" then return "menu" end
     sendTelem("PAUSED", false)
+    if not tried and nav.atHome() and charger.ready(job) and ui.batteryPct() <= 25 then tried = chargeTrip(true) ~= "ok" end
+    guard()
   end
 end
 
@@ -542,6 +592,7 @@ local function runQueue(isFresh)
   nav.moveCost = job.moveCost or nav.moveCost
   nav.thrift, lastDug = 1, nil
   nav.reserve = charger.reserve(job)
+  if nav.reserve > computer.maxEnergy() * 0.65 and not job.trip then addLog("Charger too far for this battery"); job.world, nav.reserve = nil, 0 end
   job.active = true; saveCheckpoint(); sound.taskStart()
   if job.trip then
     loadCharger() -- power was lost on the way to or from the charger
@@ -589,19 +640,31 @@ local function runQueue(isFresh)
   job.passIdx = math.max(2, job.passIdx)
   local home = goHome(lastTask, curPlan or tasks.buildScanPlan(lastTask, tools.getMaxAoe()))
   nav.releaseRadar()
-  if home then junkAtDock(lastTask); nav.dumpToChest(junkSlots(lastTask)); loot.reset(); clearCheckpoint() end
+  if home then
+    junkAtDock(lastTask); nav.dumpToChest(junkSlots(lastTask)); loot.reset()
+    if ui.batteryPct() < 50 and charger.ready(job) then chargeTrip(true) end -- it may have to wait long for the next job
+    clearCheckpoint()
+  end
   curPlan, curPassInfo = nil, nil; sendTelem("COMPLETE", true); sound.complete()
   ui.modal("TASKS COMPLETE", { "Cleared: " .. nav.blocksDug, "Trips: " .. job.trips }, { "OK" }, 6)
   sendTelem("IDLE", true)
 end
 
 local KEEP_PATH = "/maxim/digger_keep.lua" -- what goes into the chest (loot.lua, keep.lua)
+-- Which items go into the chest. Returns true when COMPLEX wants something.
+local function showWhitelist()
+  computer.freeMemory()
+  local res = require("keep").screen(ui, sound, loot, function() return stateStore.save(KEEP_PATH, { types = loot.types, ids = loot.ids }) end, function() sendTelem("IDLE", false) end)
+  package.loaded["keep"] = nil
+  return res ~= nil
+end
+
 local function showToolsScreen()
   local sel = 1
   while true do
     ensureRemoteLoaded(true)
     local isPaired = remote and remote.isPaired()
-    local actions = { isPaired and ("UNPAIR (" .. remote.baseName() .. ")") or "CONNECT TO COMPLEX", "RESCAN TOOLS", "SWAP TOOL", "KEEP LIST", "DUMP TO CHEST", "CHARGER", "CHECK UPDATE" }
+    local actions = { isPaired and ("UNPAIR (" .. remote.baseName() .. ")") or "CONNECT TO COMPLEX", "RESCAN TOOLS", "SWAP TOOL", "ITEM WHITELIST", "DUMP TO CHEST", "CHARGER", "CHECK UPDATE" }
     local w, h = ui.size()
     ui.header("SYSTEM & LINK", string.format("BAT:%3d%%", ui.batteryPct()))
     ui.box(1, 2, w, h - 3, "HARDWARE")
@@ -633,11 +696,7 @@ local function showToolsScreen()
         else remote.runPairing() end
       elseif sel == 2 then tools.inspectEquipped(); tools.scanInventory()
       elseif sel == 3 then tools.swapAlternate(cfg.minToolDurability)
-      elseif sel == 4 then
-        computer.freeMemory()
-        local res = require("keep").screen(ui, sound, loot, function() return stateStore.save(KEEP_PATH, { types = loot.types, ids = loot.ids }) end, function() sendTelem("IDLE", false) end)
-        package.loaded["keep"] = nil
-        if res then return end
+      elseif sel == 4 then if showWhitelist() then return end
       elseif sel == 5 then nav.dumpToChest()
       elseif sel == 6 then loadCharger(); charger.screen()
       elseif sel == 7 then checkMediaUpdate(true) end
@@ -679,7 +738,7 @@ end
 local function mainMenu()
   local draft = tasks.newTask({ mode = "quarry", width = 16, length = 16, height = 6, startY = 0, vertical = "down", origin = "bot_left", aoeMode = "auto", stepY = 3 })
   local sel, btnSel = 1, 1
-  local BUTTONS = { "START", "+QUEUE", "QUEUE", "SYSTEM" }
+  local BUTTONS = { "START", "+QUEUE", "QUEUE", "WHITELIST", "SYSTEM" }
 
   local function adjust(fk, d)
     if (d == 1 or d == -1) and (fk == "width" or fk == "length" or fk == "height" or fk == "startY") then d = d * ui.step() end
@@ -723,7 +782,7 @@ local function mainMenu()
     table.insert(fields, { key = "startY", label = "Start Y",    val = string.format("< %3d >", draft.startY) })
     table.insert(fields, { key = "origin", label = "Origin",     val = "< " .. tasks.originLabel(draft.origin) .. " >" })
     table.insert(fields, { key = "aoe",    label = "Tool AoE",   val = (draft.aoeMode == "auto") and string.format("< AUTO (%dx%d) >", det, det) or ("< " .. string.upper(draft.aoeMode) .. " >") })
-    table.insert(fields, { key = "trash",  label = "Keep Loot",  val = draft.trashJunk and (loot.isDefault() and "< ORES ONLY >" or "< KEEP LIST >") or "< EVERYTHING >" })
+    table.insert(fields, { key = "trash",  label = "Keep Loot",  val = draft.trashJunk and (loot.isDefault() and "< ORES ONLY >" or "< WHITELIST >") or "< EVERYTHING >" })
 
     local actionRow = #fields + 1
     if sel > actionRow then sel = actionRow end
@@ -736,14 +795,15 @@ local function mainMenu()
     for i = 1, #BUTTONS do
       local txt = "[" .. ((BUTTONS[i] == "QUEUE") and ("Q:" .. #job.queue) or BUTTONS[i]) .. "]"
       ui.text(bx, btnY, txt, sel == actionRow and btnSel == i)
-      bx = bx + #txt + 2
+      bx = bx + #txt + 1
     end
 
     local b = tasks.computeBounds(draft)
-    ui.footer(string.format("X:%d..%d Z:%d..%d | %s", b.minX, b.maxX, b.minZ, b.maxZ, tools.statusText()), "[Arrows]Edit [Shift]x10 [Ent]OK")
+    ui.footer(string.format("X:%d..%d Z:%d..%d | %s", b.minX, b.maxX, b.minZ, b.maxZ, tools.statusText()), fields[sel] and fields[sel].key == "trash" and "[Enter] ITEM WHITELIST" or "[Arrows]Edit [Shift]x10 [Ent]OK")
     sendTelem("IDLE", false)
 
     local k = ui.waitKey(2.0)
+    if not k then guard() end
     if k == "media_added" then os.sleep(0.3); checkMediaUpdate(false)
     elseif k == "up" then sel = (sel - 2) % actionRow + 1
     elseif k == "down" then sel = sel % actionRow + 1
@@ -753,7 +813,8 @@ local function mainMenu()
       local fk, d = fields[sel].key, (k == "[") and -8 or 8
       if fk == "width" or fk == "length" or fk == "height" then adjust(fk, d) elseif fk == "startY" then adjust(fk, (k == "[") and -3 or 3) end
     elseif k == "enter" or k == "space" then
-      if sel < actionRow then sel, btnSel = actionRow, 1
+      if sel < actionRow and fields[sel].key == "trash" then showWhitelist()
+      elseif sel < actionRow then sel, btnSel = actionRow, 1
       else
         sound.confirm()
         if btnSel == 1 then
@@ -762,7 +823,8 @@ local function mainMenu()
           runQueue("local")
         elseif btnSel == 2 then table.insert(job.queue, tasks.newTask(draft))
         elseif btnSel == 3 then showQueueScreen()
-        elseif btnSel == 4 then showToolsScreen() end
+        elseif btnSel == 4 then showWhitelist()
+        else showToolsScreen() end
       end
     elseif k == "q" then
       if ui.modal("EXIT", { "Return to OpenOS shell?" }, { "YES", "NO" }) == 1 then return end
@@ -781,7 +843,7 @@ local function main()
   loot.setKeep(stateStore.load(KEEP_PATH))
   nav.onPlace = loot.used
   chargerHooks = {
-    log = addLog, save = saveCheckpoint, popCmd = popRemoteCmd,
+    log = addLog, save = saveCheckpoint, popCmd = popRemoteCmd, guard = guard,
     draw = function(st)
       local t = job.active and job.queue[job.activeIdx] or nil
       if t then drawTelemetry(t, curPlan, curPassInfo, st) else sendTelem(st, false) end

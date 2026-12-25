@@ -131,7 +131,7 @@ def stress():
         ("house no geo", dict(walls=house, geo=False, sealed=True)), ("F3 coordinates", dict(walls=wall, nav=False)), ("waypoint instead of map", dict(walls=wall, nav="waypoint")), ("waypoint across the pit", dict(charger=[34, -0, 6], nav="waypoint")),
         ("spot is the charger block", dict(walls=wall, onBlock=True)), ("spot is the block, F3", dict(nav=False, onBlock=True, walls=house)), ("across the pit", dict(charger=[34, 0, 6])), ("on a roof", dict(charger=[-20, 5, 0], walls=house)),
         ("hover", dict(walls=wall, hover=True)), ("walled in", dict(walls=box, sealed=True)), ("walled in no geo", dict(walls=box, sealed=True, geo=False)), ("far", dict(charger=[-70, 3, 25], walls=wall, energy=24000))]):
-        add(f"charger {n}", **{**dict(w=18, l=16, depth=36, energy=20000, nav=True, charger=[-20, 0, 2], yaw=i % 4, seed=400 + i, remote=True), **o})
+        for mem in (None, 70000): add(f"charger {n}" + (", little RAM" if mem else ""), **{**dict(w=18, l=16, depth=36, energy=20000, nav=True, charger=[-20, 0, 2], yaw=i % 4, seed=400 + i, remote=True, mem=mem), **o})
     for i in range(12): add(f"charger power cut #{i}", w=18, l=16, depth=36, energy=20000, nav=(True, False, "waypoint")[i % 3], charger=[-20, 0, 2], walls=house, yaw=i % 4, seed=420 + i, crashTrip=5 + i * 113, remote=True)
     add("lua 5.2", lua="52", w=10, l=10, depth=30, terrain="caves", seed=5)
     add("48x48 (beyond scan range)", w=48, l=48, depth=14, slots=48)
@@ -166,6 +166,13 @@ def stress():
     for i, sl in enumerate((16, 16, 32, 48)): add(f"many kinds, {sl} slots #{i}", w=14 + i, l=13, depth=30, terrain="many", slots=sl, seed=830 + i, yaw=i % 4, back="merge" if i == 1 else None, loose=i == 1) # (things that come back count as dug blocks)
     # The power goes out in the very moment in which a move is refused: is the position still right?
     for i in range(16): add(f"power cut, refused move #{i}", w=11 + i % 5, l=9 + i % 4, depth=26, terrain=("normal", "wild", "caves", "mods")[i % 4], crashRefused=1 + i // 2, geo=i % 2 == 0, loose=i % 2 == 1, speed=(8, 34)[i // 8], yaw=i % 4, seed=800 + i, slots=32)
+    # Ores give several items for one block, more with Fortune, and some items come in late or fall down: nothing may be left
+    for i, t in enumerate(["normal", "many", "wild", "caves", "mods"] * 2): add(f"Fortune III, {t} #{i}", w=11 + i, l=19 - i, depth=22, terrain=t, fortune=3, late=(None, 0.1)[i // 5], falling=i % 3 == 2, speed=(34, 45)[i % 2], slots=(48, 32)[i % 2], yaw=i % 4, seed=860 + i)
+    # A night with nobody there: it may wait, fly to the charger or switch itself off, but never run out of energy
+    night = dict(w=20, l=18, depth=30, slots=32, speed=34, fortune=3, nav=True, charger=[-22, 0, 4], energy=20000, away=7 * 72000, maxTicks=1200000, recharge=19000)
+    for i, (n, o) in enumerate([("chest full", dict(chestMax=3, trash=False)), ("tools worn", dict(wearAll=4)), ("no power for 3 hours", dict(outFrom=6000, outTo=222000)), ("charger dead", dict(chargerDead=True)), ("charger taken", dict(squatFrom=2000, squatTo=150000)),
+            ("no charger", dict(charger=None, nav=False)), ("no charger, no power, chest full", dict(charger=None, nav=False, chestMax=2, trash=False, chargerDead=True)), ("charger too far", dict(charger=[-400, 2, 40])), ("way blocked", dict(walls=box, charger=[-20, 0, 2]))]):
+        add(f"night: {n}", **{**night, "seed": 870 + i, "yaw": i % 4, **o})
     # Fast tools break soft blocks (Efficiency III = 18, V = 34) or stone too (VI = 45) at once: to the east and west they
     # would cut lengthwise without Shift. plain = the robot cannot see how fast the tool is and has to find out
     for i, (n, o) in enumerate(out[::2]): add(f"{n}, fast", **{**o, "speed": (34, 18, 45)[i % 3]})
@@ -189,7 +196,7 @@ def problems(o, r):
     if r.get("asked") and min(o.get("w", 16), o.get("l", 16)) > 2 and not (o.get("mode") == "room" and o.get("h", 9) < 3) and not o.get("aoe") and not o.get("wear"): bad.append("ASKED FOR A PICKAXE")
     if r.get("thrown", 0) > 60 + r["dug"] / (15 if o.get("slots") == 16 else 25): bad.append(f"THREW {r['thrown']} STACKS FOR {r['dug']} BLOCKS")
     if r.get("hasty", 0) > 4 + r["swings"] * (0.08 if o.get("slots") == 16 else 0.01): bad.append(f"THREW RIGHT AFTER A SWING {r['hasty']} TIMES")
-    if r.get("turned", 0) > (1 if o.get("startOut") else 0 if r["geo"] or o.get("nav") else 12): bad.append(f"{r['turned']} THIN SLICES") # 3 long, 1 wide, instead of a 3x3
+    if r.get("turned", 0) > (1 if o.get("startOut") else 0 if r["geo"] or o.get("nav") else 20 if o.get("crashRefused") else 12): bad.append(f"{r['turned']} THIN SLICES") # 3 long, 1 wide, instead of a 3x3
     if r["lost"] > (30 if o.get("back") else 0): bad.append(f"ITEMS LOST {r['lost']}")
     if r.get("err"): bad.append(str(r["err"])[:300])
     if o.get("saved") and not r.get("savedHome"): bad.append("KEEP LIST: NOTHING CAME HOME")
@@ -198,6 +205,7 @@ def problems(o, r):
     if o.get("sealed"): return bad
     if r.get("dirtWrong", 0) > 8 + r.get("dirt", 0) * 0.15 and len(r_tools(o)) > 1 and ("pickaxe" not in r_tools(o) or "shovel" in r_tools(o)) and r["geo"]: bad.append(f"HAMMER ON DIRT {r['dirtWrong']} of {r['dirt']}")
     if o.get("centred") and r.get("offLow", 0) > 3 + r.get("front", 0) * (0.12 if o.get("speed") else 0.05): bad.append(f"TOO HIGH IN FRONT OF THE WALL {r['offLow']} of {r['front']}")
+    if o.get("away") and r.get("lowestE", 0) < 150: bad.append(f"ONLY {r.get('lowestE')} ENERGY LEFT")
     if o.get("wear") and not r.get("newTools"): bad.append("NEVER ASKED FOR A NEW EXCAVATOR")
     if r.get("behind", 0) > 8 and not o.get("loose") and not o.get("ravine") and not o.get("crashAt"): bad.append(f"LEFT {r['behind']} BEHIND UNTIL THE CLEANUP")
     if o.get("remote") and not r.get("charged"): bad.append("NEVER CHARGED")

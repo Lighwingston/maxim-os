@@ -50,14 +50,18 @@ local MANY_STONES = { "granite", "diorite", "andesite", "marble", "limestone", "
 local MANY_ORES = { "coal", "iron", "copper", "tin", "lead", "silver", "nickel", "gold", "redstone", "lapis", "uranium", "ruby", "quartz" }
 for _, n in ipairs({ "diorite", "andesite", "limestone", "basalt", "slate" }) do BLOCKS[n] = { name = "chisel:" .. n, h = 1.5, tool = "pickaxe", drop = "chisel:" .. n } end
 for _, n in ipairs({ "tin", "lead", "silver", "nickel", "gold", "redstone", "lapis", "uranium", "quartz" }) do BLOCKS[n] = { name = "ore:" .. n .. "_ore", h = 3, tool = "pickaxe", drop = "ore:" .. n .. "_ore" } end
+BLOCKS.redstone.drop, BLOCKS.lapis.drop, BLOCKS.quartz.drop = "minecraft:redstone", "minecraft:dye", "minecraft:quartz"
 BLOCKS.chest = { name = "minecraft:chest", h = 2.5, tool = "axe", mat = "wood", dock = true } -- breaking one of these is a failure
 BLOCKS.steelchest = { name = "ironchest:iron_chest", h = 3, tool = "pickaxe", dock = true }
 BLOCKS.charger = { name = "opencomputers:charger", h = 2, tool = "pickaxe", dock = true }
 BLOCKS.filler = { name = "minecraft:cobblestone", h = 2, tool = "pickaxe" } -- placed by the robot itself for bridging
 for _, bl in pairs(BLOCKS) do bl.mat = bl.mat or (bl.tool == "shovel" and "ground") or "rock" end
+-- What one block really gives (from, to), before Fortune (P.fortune = its level, like Block.quantityDroppedWithBonus)
+for n, d in pairs({ redstone = { 4, 5 }, lapis = { 4, 8 }, coal = { 1, 1, true }, quartz = { 1, 2, true }, ruby = { 1, 1, true } }) do BLOCKS[n].per = d; d[3] = true end
+BLOCKS.clay = { name = "minecraft:clay", h = 0.6, tool = "shovel", mat = "ground", drop = "minecraft:clay_ball", per = { 4, 4 } }
 local USEFUL = {}
 for _, n in ipairs({ "tin", "lead", "silver", "nickel", "gold", "redstone", "lapis", "uranium", "quartz" }) do USEFUL["ore:" .. n .. "_ore"] = true end
-for n in pairs({ ["minecraft:iron_ore"] = true, ["minecraft:coal"] = true, ["thermalfoundation:ore"] = true, ["modgeo:ruby"] = true, ["minecraft:obsidian"] = true }) do USEFUL[n] = true end
+for n in pairs({ ["minecraft:iron_ore"] = true, ["minecraft:coal"] = true, ["minecraft:redstone"] = true, ["minecraft:dye"] = true, ["minecraft:quartz"] = true, ["thermalfoundation:ore"] = true, ["modgeo:ruby"] = true, ["minecraft:obsidian"] = true }) do USEFUL[n] = true end
 local seed = P.seed or 1
 local function rnd() seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 end
 local function ri(a, b) return a + math.floor(rnd() * (b - a + 1)) end
@@ -244,13 +248,39 @@ local function tick(n, rate)
   if S.crashed or (P.crashAt and not S.rebooted and S.ticks >= P.crashAt) then S.cutWhileRefused = S.cutWhileRefused or S.refusing; S.crashed = true; error("SIM: power cut", 0) end
   use("eIdle", 0.25 * n * (rate or 1))
   local off = math.abs(R.x - (CH and CH[1] or 0)) + math.abs(R.y - (CH and CH[2] or 0)) + math.abs(R.z - (CH and CH[3] or 0))
-  if off == (P.onBlock and 1 or 0) and not P.chargerDead then
+  if off == (P.onBlock and 1 or 0) and not P.chargerDead and not (P.outFrom and S.ticks > P.outFrom and S.ticks < P.outTo) then
     if CH and energy < maxE * 0.9 then S.charged = true end
     energy = math.min(maxE, energy + 100 * n) end
+  S.lowestE = math.min(S.lowestE or energy, energy)
+  if P.squatFrom and CH then set(CH[1], CH[2], CH[3], S.ticks > P.squatFrom and S.ticks < P.squatTo and not (R.x == CH[1] and R.y == CH[2] and R.z == CH[3]) and "iron" or false) end -- another robot stands on the charger
   if energy <= 0 then error("SIM: robot ran out of energy at " .. R.x .. "," .. R.y .. "," .. R.z, 0) end
   if S.ticks > MAX_TICKS then error("SIM: tick limit", 0) end
 end
-local function call() S.calls = S.calls + 1; tick(1) end
+local late
+local function call() S.calls = S.calls + 1; tick(1); if late then late() end end
+-- Blocks the robot has walked past (1 block to the side, its own row +-1) and left standing when it is 6 steps away:
+-- S.passed = how many, S.passedEnd = of these within 3 blocks of the border the lane ran against
+local near, passed = {}, {}
+local function watchPassed()
+  if not P.watch then return end
+  for k, c in pairs(near) do
+    if not get(c[1], c[2], c[3]) then near[k] = nil
+    elseif math.abs(c[1] - R.x) + math.abs(c[3] - R.z) > 6 or R.y < c[2] - 1 then
+      near[k] = nil
+      if not passed[k] then
+        passed[k] = true; S.passed = (S.passed or 0) + 1
+        if math.min(c[1] - b.minX, b.maxX - c[1], c[3] - b.minZ, b.maxZ - c[3]) < 3 then S.passedEnd = (S.passedEnd or 0) + 1 end
+        if P.watch == 2 then SIMSAY("PASSED " .. c[1] .. "," .. c[2] .. "," .. c[3] .. "=" .. get(c[1], c[2], c[3])) end
+      end
+    end
+  end
+  for x = R.x - 1, R.x + 1 do for z = R.z - 1, R.z + 1 do for y = R.y - 1, R.y + 1 do
+    if x >= b.minX and x <= b.maxX and z >= b.minZ and z <= b.maxZ and y >= P.yMin and y <= P.yMax then
+      local k = get(x, y, z)
+      if k and k ~= "bedrock" and k ~= "locked" and k ~= "water" and not BLOCKS[k].dock then near[key(x, y, z)] = { x, y, z } end
+    end
+  end end end
+end
 local function passable(k) return k == nil or BLOCKS[k].fluid == true end
 local function solidAt(x, y, z) return not passable(get(x, y, z)) end
 local function offs(side)
@@ -283,7 +313,7 @@ function comp.move(side)
     S.hoverFail = S.hoverFail + 1; refuse(); return nil, "impossible move"
   end
   R.x, R.y, R.z = nx, ny, nz
-  use("eMove", 15 * (P.cost or 1)); S.moves = S.moves + 1; tick(10, 0.2)
+  use("eMove", 15 * (P.cost or 1)); S.moves = S.moves + 1; tick(10, 0.2); watchPassed(); late()
   return true
 end
 function comp.turn(cw) R.d = (R.d + (cw and 1 or 3)) % 4; use("eTurn", 2.5); S.turns = S.turns + 1; tick(10, 0.2); return true end
@@ -339,6 +369,8 @@ local function pick(item, x, y, z)
     end
   end
 end
+local LATE = nil
+function late() if LATE then local l = LATE; LATE = nil; for _, i in ipairs(l) do for _ = 1, i[2] do store(i[1]) end end end end
 local function breakAt(x, y, z)
   local k = get(x, y, z)
   if BLOCKS[k].dock then S.dockBroken = (S.dockBroken or 0) + 1 end
@@ -355,7 +387,14 @@ local function breakAt(x, y, z)
     end
   end
   set(x, y, z, false); S.dug = S.dug + 1; energy = energy - 0.05; S.eUsed = S.eUsed + 0.05
-  if BLOCKS[k].drop ~= false then store(BLOCKS[k].drop or BLOCKS[k].name); pick(BLOCKS[k].drop or BLOCKS[k].name, x, y, z) end
+  if BLOCKS[k].drop ~= false then
+    local d, n = BLOCKS[k].per, 1
+    if d and P.one ~= true then n = ri(d[1], d[2]); if d[3] and P.fortune then n = n * (math.max(0, ri(0, P.fortune + 1) - 1) + 1) end end
+    local it = BLOCKS[k].drop or BLOCKS[k].name
+    if P.late and rnd() < P.late then LATE = LATE or {}; LATE[#LATE + 1] = { it, n } -- P.late: this part of the drops comes in only after the swing
+    else for _ = 1, n do store(it) end end
+    pick(BLOCKS[k].drop or BLOCKS[k].name, x, y, z)
+  end
 end
 local function digSpeed(bl) return equipped and equipped.mats[bl.mat] and equipped.speed or 1 end
 local function effective(bl) return equipped ~= nil and equipped.mats[bl.mat] == true and (bl.lvl or 0) <= 3 end
@@ -365,6 +404,7 @@ local function canHarvest(bl)
   return effective(bl)
 end
 function comp.swing(side, _, sneaky)
+  late()
   local dx, dy, dz = offs(side)
   local x, y, z = R.x + dx, R.y + dy, R.z + dz
   local k = get(x, y, z)
@@ -379,6 +419,10 @@ function comp.swing(side, _, sneaky)
   if bl.tool == "shovel" and bl.mat == "ground" then
     S.dirt = (S.dirt or 0) + 1
     if not matches then S.dirtWrong = (S.dirtWrong or 0) + 1 end
+  end
+  if P.wearAll and equipped then
+    equipped.damage = (equipped.damage or 100) + P.wearAll
+    if equipped.damage >= 3000 then S.toolBroke = true; equipped.damage = 3000 end
   end
   if P.wear and equipped == TOOLS.excavator then equipped.damage = math.min(3000, (equipped.damage or 100) + P.wear) end
   S.swings = S.swings + 1
@@ -446,6 +490,10 @@ function comp.inventorySize() call(); return P.slots end
 function comp.durability() call(); if not equipped then return nil, "no tool equipped" end; return equipped.damage and 1 - equipped.damage / 3000 or 0.9 end
 function comp.drop(side)
   local st = slots[R.sel]
+  if st and P.chestMax and R.x == 0 and R.y == 0 and R.z == 0 and side == 3 and R.d == 2 then -- the chest holds only so many stacks
+    if (S.chestItems or 0) >= P.chestMax * 64 then tick(1); return false end
+    S.chestItems = (S.chestItems or 0) + st.n
+  end
   if st and not st.tool then
     slots[R.sel] = nil
     local home, good = R.x == 0 and R.y == 0 and R.z == 0 and side == 3 and R.d == 2, USEFUL[st.item] -- (the chest is behind the dock)
@@ -563,15 +611,19 @@ if P.geo then comps.geolyzer = geo end
 if P.nav then comps.navigation = navUp end
 local component = setmetatable({ isAvailable = function(n) return comps[n] ~= nil end }, { __index = comps })
 local computer = {
+  shutdown = function() S.off = (S.off or 0) + 1; S.offAt = R.x .. "," .. R.y .. "," .. R.z .. " with " .. math.floor(energy); S.crashed = true; error("SIM: switched off", 0) end,
   uptime = function() return S.ticks / 20 end, energy = function() return energy end, maxEnergy = function() return maxE end,
-  freeMemory = function() return 200000 end, address = function() return "sim" end, beep = function(f, d) assert(f >= 20 and f <= 2000, "beep frequency"); S.beeps = (S.beeps or 0) + 1; tick(1 + math.ceil(d * 20)) end,
+  freeMemory = function() return P.mem or 200000 end, address = function() return "sim" end, beep = function(f, d) assert(f >= 20 and f <= 2000, "beep frequency"); S.beeps = (S.beeps or 0) + 1; tick(1 + math.ceil(d * 20)) end,
 }
 local ui = { size = function() return 50, 16 end, header = function() tick(2) end, batteryPct = function() return math.floor(energy / maxE * 100) end }
 for _, n in ipairs({ "init", "text", "dimText", "box", "hline", "menuRow", "progressBar", "footer", "setBuildLabel", "setMessageHandler", "cleanup", "clear", "badge" }) do
   ui[n] = function() return true end
 end
-function ui.light(red) red = red and true or false; if S.red ~= red then S.red = red; tick(3); S.log[#S.log + 1] = red and "[RED]" or "[YELLOW]" end end
-local phase, phaseAt = "INIT", 0
+function ui.light(red, dark)
+  if dark ~= S.dark then S.dark = dark; tick(3); if dark then S.blinks = (S.blinks or 0) + 1 end end
+  red = red and true or false; if S.red ~= red then S.red, S.redAt, S.redBlinks = red, S.ticks, S.blinks or 0; tick(3); S.log[#S.log + 1] = red and "[RED]" or "[YELLOW]" end
+end
+local phase, phaseAt, blinksAt = "INIT", 0, 0
 S.phases = {}
 function ui.text(_, _, str) -- telemetry line "Tool : ... St:<STATE>" tells which phase the time belongs to
   local st = tostring(str):match("St:(.+)$")
@@ -585,8 +637,12 @@ function ui.text(_, _, str) -- telemetry line "Tool : ... St:<STATE>" tells whic
         if k and k ~= "bedrock" and k ~= "locked" and not passable(k) and y <= P.yMax and y > P.yMin + 5 then S.behind = (S.behind or 0) + 1 end
       end end end
     end
+    if (phase == "TO CHARGER" or phase == "TO HOME") and S.red then
+      local t, n = S.ticks - math.max(phaseAt, S.redAt), (S.blinks or 0) - math.max(blinksAt, S.redBlinks)
+      if t > 120 and n < t / 60 then S.err = "LOW CHARGE WITHOUT BLINKING in " .. phase .. ": " .. n .. " in " .. t end
+    end
     S.phases[phase] = (S.phases[phase] or 0) + S.ticks - phaseAt
-    phase, phaseAt = st, S.ticks
+    phase, phaseAt, blinksAt = st, S.ticks, S.blinks or 0
   end
 end
 local seenLog = {}
@@ -595,12 +651,31 @@ function ui.dimText(_, _, str) -- robot's own log lines
   if str:sub(1, 2) == "> " and not seenLog[str] then seenLog[str] = true; S.log[#S.log + 1] = str:sub(3) .. " @" .. R.x .. "," .. R.y .. "," .. R.z end
 end
 local finished, resumed = false, false
-function ui.modal(title, lines)
-  S.log[#S.log + 1] = "[modal] " .. title .. " " .. table.concat(lines or {}, " / ")
+local awayDone = false
+local function newTools() if P.wearAll then for _, t in pairs(TOOLS) do t.damage = nil end end end
+local ASKS = { ["RETURN BLOCKED"] = true, ["CHEST MISSING"] = true, ["TOOL ALERT"] = true, ["NO ROUTE TO CHARGER"] = true, ["CHEST FULL"] = true, ["NOT ENOUGH ENERGY"] = true, ["JOB ABORTED"] = true }
+local function comeBack()
+  awayDone = true; energy = math.max(energy, P.recharge or 0)
+  for _, w in ipairs(P.walls or {}) do for x = w[1], w[4] do for y = w[2], w[5] do for z = w[3], w[6] do set(x, y, z, false) end end end end
+  P.chestMax = nil; P.chargerDead = nil; if P.squatFrom then set(CH[1], CH[2], CH[3], false); P.squatFrom = nil end; for _, t in pairs(TOOLS) do t.damage = nil end end
+function ui.modal(title, lines, buttons, countdown, opts)
+  if #S.log < 400 then S.log[#S.log + 1] = "[modal] " .. title .. " " .. table.concat(lines or {}, " / ") end
+  if P.away and ASKS[title] and not awayDone then -- P.away = the player sleeps until this tick, then he puts everything right
+    local till = countdown and S.ticks + countdown * 20 or math.huge
+    S.waits = (S.waits or 0) + 1
+    if title == "JOB ABORTED" then S.gaveUp = true end
+    while S.ticks < P.away and S.ticks < till do
+      tick(100, 0.2)
+      if opts and opts.stop and opts.stop() then return 0 end
+    end
+    if S.ticks >= P.away then comeBack() end
+    if title ~= "JOB ABORTED" then return 1 end
+  end
   if title == "JOB ABORTED" or title == "TASKS COMPLETE" then finished = true end
   if title == "RESUME TASK" and P.lateTools and not equipped then giveTools() end
   if title == "WALLED IN" then S.walledIn = true; return P.startOut and 3 or 1 end
   if title:find("PICKAXE") or title:find("TOOL") and P.lateTools then S.asked = true; return P.wider and 2 or 1 end
+  if title == "TOOL ALERT" and P.wearAll then newTools(); S.newTools = (S.newTools or 0) + 1; return 1 end
   if title == "TOOL ALERT" and P.wear then TOOLS.excavator.damage = nil; S.newTools = (S.newTools or 0) + 1; return 1 end
   if title == "RETURN BLOCKED" or title == "CHEST MISSING" or title == "TOOL ALERT" or title == "NO ROUTE TO CHARGER" or title == "CHEST FULL" then return 2 end
   return 1
@@ -614,6 +689,7 @@ function ui.waitKey(t)
   if S.keySent and P.key ~= "h" and pulls > P.keyAt and t and t >= 0.5 and not S.keyDone then S.keyDone = true; return "enter" end
   return nil
 end
+SIMSAY = function(t) S.say = (S.say or "") .. "\n   " .. t .. " at " .. R.x .. "," .. R.y .. "," .. R.z .. " dir " .. R.d .. " t " .. math.floor(S.ticks / 20) end
 local env = setmetatable({}, { __index = _G })
 env.os = setmetatable({ sleep = function(t) tick(math.max(1, math.floor((t or 0) * 20)), 0.1) end }, { __index = os })
 -- Mock disk (open/write/close are direct = free, remove/rename cost a tick)
@@ -679,6 +755,7 @@ local mainFn = assert(load(P.files.main, "@main", "t", env))
 local ok, err = pcall(mainFn)
 if S.crashed then -- reboot: fresh modules, same world and disk, auto-resume
   S.crashed, S.rebooted, S.err = false, true, nil
+  if S.off and P.away then S.ticks = math.max(S.ticks, P.away); comeBack(); energy = math.max(energy, P.recharge or 0) end -- the player finds it switched off
   if not disk["/maxim/digger_state.lua"] and not disk["/maxim/digger_state.lua.tmp"] then finished = true end -- the job was already done: it waits in the menu
   S.crashPose = R.x .. "," .. R.y .. "," .. R.z
   S.believed = nv.pos.x .. "," .. nv.pos.y .. "," .. nv.pos.z; S.log[#S.log + 1] = "[POWER CUT] at " .. S.crashPose
@@ -705,6 +782,7 @@ for x = b.minX, b.maxX do for z = b.minZ, b.maxZ do for y = P.checkLo or yLo, P.
 end end end
 local hs = {}; for k, n in pairs(hist) do hs[#hs + 1] = k .. "x" .. n end; table.sort(hs); S.hist = table.concat(hs, " ")
 S.left, S.leftOre = left, leftOre
+S.missed = env.package.loaded.miner and env.package.loaded.miner.missed
 S.noStone = true -- nothing on board that could be put into the middle of a stone 3x3
 for i = 1, P.slots do
   local st = slots[i]
@@ -717,5 +795,5 @@ if P.profile then
 end
 S.poseOk = (nv.pos.x == R.x and nv.pos.y == R.y and nv.pos.z == R.z and nv.dir == R.d)
 S.home = (R.x == 0 and R.y == 0 and R.z == 0)
-S.bat = math.floor(energy)
+S.bat, S.at = math.floor(energy), R.x .. "," .. R.y .. "," .. R.z
 return S

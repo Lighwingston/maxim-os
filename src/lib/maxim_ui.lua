@@ -34,12 +34,13 @@ local THEME_COLOR = {
 M.BRAND_YELLOW = 0xF5B800 -- one corporate yellow for screens and robot lights
 M.ALERT_RED = 0xFF0000    -- robot light: low charge or an error
 
--- Robot light: yellow = normal, red = alert. Costs 0.1 s, so only real changes are sent.
+-- Robot light: yellow = normal, red = alert, dark = the dark half of a blink. Costs 0.1 s, so only real changes are sent.
 local lightNow = nil
-function M.light(alert)
-  if lightNow == (alert and true or false) or not component.isAvailable("robot") then return end
-  lightNow = alert and true or false
-  pcall(component.robot.setLightColor, alert and M.ALERT_RED or M.BRAND_YELLOW)
+function M.light(alert, dark)
+  local color = dark and 0x000000 or alert and M.ALERT_RED or M.BRAND_YELLOW
+  if lightNow == color or not component.isAvailable("robot") then return end
+  lightNow = color
+  pcall(component.robot.setLightColor, color)
 end
 
 M.keySound = nil -- function(): soft blip when moving through a menu
@@ -373,7 +374,8 @@ function M.modal(title, lines, buttons, countdownSec, opts)
   local boxW = math.min(screenW - 4, 48)
   lines = wrap(lines, boxW - (isDanger and 8 or 4))
   if countdownSec and #lines > 0 and #lines[#lines] > boxW - 10 then lines[#lines + 1] = "" end -- room for "(10s)"
-  local nextCall = computer.uptime() + 3
+  local opened = computer.uptime()
+  local nextCall = opened + 3
   local boxH = math.min(screenH - 2, #lines + 6)
   local bx = math.floor((screenW - boxW) / 2) + 1
   local by = math.floor((screenH - boxH) / 2) + 1
@@ -416,7 +418,8 @@ function M.modal(title, lines, buttons, countdownSec, opts)
     end
 
     local key, tx, ty = M.waitKey(deadline and 0.25 or opts.every and 1 or nil)
-    if opts.every and computer.uptime() >= nextCall then opts.every(); nextCall = computer.uptime() + 3 end
+    if opts.every and computer.uptime() >= nextCall then opts.every(); nextCall = computer.uptime() + (computer.uptime() - opened < 120 and 3 or 30) end -- (nobody there: less often)
+    if opts.stop and opts.stop() then return 0 end
     if key == "touch" and ty == btnY then
       for i = 1, #btnRanges do
         if tx >= btnRanges[i].x1 and tx <= btnRanges[i].x2 then return i end

@@ -124,7 +124,8 @@ end
 local function keyOf(x, y, z) return (x + 32768) + (z + 32768) * 65536 + y * 4294967296 end
 
 -- A* from s to goal; returns a list of directions (0..5), plus true if the goal is reached by it.
-local function plan(trip, sx, sy, sz, sdir)
+-- far = no cell nearer to the goal was found: then go to where the search got to.
+local function plan(trip, sx, sy, sz, sdir, far)
   local gx, gy, gz = trip.x, trip.y, trip.z
   local solid, noLift, extra, visits, bumps = trip.solid, trip.noLift, trip.extra, trip.visits, trip.bumps
   local limit = math.max(400, math.min(4000, math.floor((computer.freeMemory() - 30000) / 130)))
@@ -169,6 +170,7 @@ local function plan(trip, sx, sy, sz, sdir)
   info[start] = sdir
   push(h(sx, sy, sz) * 1.001, start)
   local nodes, bestK, bestH, found = 0, start, h(sx, sy, sz), false
+  local lastK = start
   while n > 0 do
     local f, k = pop()
     local y = math.floor(k / 4294967296)
@@ -182,7 +184,7 @@ local function plan(trip, sx, sy, sz, sdir)
     if f <= g + hh * 1.001 + 0.01 then -- not outdated
       if k == goal then found, bestK = true, k; break end
       if hh < bestH then bestK, bestH = k, hh end
-      nodes = nodes + 1
+      lastK, nodes = k, nodes + 1
       if nodes > limit then break end
       if nodes % 200 == 0 then os.sleep(0) end
       for d = 0, 5 do
@@ -203,6 +205,7 @@ local function plan(trip, sx, sy, sz, sdir)
       end
     end
   end
+  if bestK == start and far and n > 0 then bestK = lastK end
   if bestK == start then return nil end
   local path, k = {}, bestK
   while k ~= start do
@@ -331,6 +334,12 @@ function M.go(drive, x, y, z, beside)
     end
     trim(trip, px, py, pz)
     local path, complete = plan(trip, px, py, pz, dir)
+    -- Right in front of a big wall no cell is nearer than this one, and the RAM ends before the way around it is found: forget
+    -- the dear directions, else go to where the search got to and look on from there (cells walked over get dearer)
+    if not path then
+      for d = 0, 5 do trip.bumps[d] = 0 end
+      path, complete = plan(trip, px, py, pz, dir, true)
+    end
     if not path and trip.old then -- the map of earlier trips may be outdated: try once with a fresh one
       trip.solid, trip.count, trip.old, trip.lx = {}, 0, false, nil
       path, complete = plan(trip, px, py, pz, dir)

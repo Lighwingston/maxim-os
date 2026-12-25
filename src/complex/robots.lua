@@ -37,7 +37,7 @@ end
 local function getAlertInfo(unit, online)
   local t = unit.telem or {}
   local st = online and (t.st or "IDLE") or "OFFLINE"
-  if not online then return "OFFLINE", "UNIT SIGNAL LOST", true end
+  if not online then return "OFFLINE", t.st == "SWITCHED OFF" and "BATTERY EMPTY: SWITCHED ITSELF OFF" or "UNIT SIGNAL LOST", true end
   if st == "NO CHEST" or st == "NO CHEST!" then return "ALERT", "DOCK CONTAINER MISSING", true end
   if st == "CHEST FULL" or st == "CHEST FULL!" then return "ALERT", "DOCK CONTAINER FULL", true end
   if st == "TOOL LOW" or st == "TOOL LOW!" then return "ALERT", "TOOL CRITICAL / MISSING", true end

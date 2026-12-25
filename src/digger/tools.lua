@@ -228,6 +228,7 @@ function M.prepare(kind, minDurability)
     M.worn = M.wornOut("soft") and "soft" or M.worn
     return M.equipKind("stone", minDurability) -- no shovel/excavator on board: anything else still digs, only slower
   end
+  if kind == "stone" and M.wornOut("stone") then M.worn = "stone" end
   return false
 end
 
@@ -446,8 +447,9 @@ function M.canSingle(kind)
   return kind == "soft" and not currentUniversal and M.hasKind("stone", minDur)
 end
 
--- Is a tool of this kind on board, but only worn out ones? (call after equipKind failed)
+-- Is a tool of this kind on board, but only worn out ones?
 function M.wornOut(kind)
+  if M.breaks(kind) or findToolSlot(kind, minDur) then return false end
   for slot, info in pairs(toolSlots) do if info.kind == kind and robot.count(slot) > 0 then return true end end
   return false
 end
@@ -570,6 +572,27 @@ function M.items()
   return n
 end
 
+-- What came in since the last call of gain(0): the number of blocks that surely stand behind it. Stone, dirt or ore blocks
+-- come one by one, but one block of redstone, coal or clay may give 1 to 30 items: those count as one block, and
+-- M.vague says that the number is only the least it can have been.
+M.oneEach = nil -- function(slot, was): does this item come exactly one per block? (loot.lua)
+M.vague = false
+local held = {}
+local function gain(start)
+  local n = 0
+  M.vague = false
+  for slot = 1, invSize do
+    local c = robot.count(slot)
+    local more = c - (held[slot] or 0)
+    if not start and more > 0 then
+      if M.oneEach and not M.oneEach(slot, held[slot]) then M.vague = true; more = 1 end
+    end
+    n = n + more
+    held[slot] = c
+  end
+  return n
+end
+
 local SWING = { [sides.front] = robot.swing, [sides.up] = robot.swingUp, [sides.down] = robot.swingDown }
 M.onLearn = nil -- function(info, kind): a mod block turned out to need another tool
 function M.setMinDurability(d) minDur = d or minDur end
@@ -661,6 +684,7 @@ end
 --   "bedrock" | "hard" (our tools cannot break it) | "edge" (single: only a 3x3 tool on board for it)
 function M.strike(side, h, sure, single)
   local r, got, suited, hard = M.swing(side, h, sure, single)
+  if r == "hard" and M.worn then r = "entity" end -- nothing wrong with the block: wait, a new tool is fetched right away
   if r == "edge" then M.edges = M.edges + 1 end
   return r, got, suited, hard
 end
@@ -697,11 +721,12 @@ function M.swing(side, h, sure, single)
   elseif kind then M.prepare(kind, minDur) end
 
   for attempt = 1, 3 do
-    local n0, t0 = M.items(), computer.uptime()
+    gain(true)
+    local t0 = computer.uptime()
     local ok, what = SWING[side](nil, shift)
     if ok then
       if what == "entity" then os.sleep(0.2); return "entity" end
-      local dt, got, suited = computer.uptime() - t0, M.items() - n0, nil
+      local dt, got, suited = computer.uptime() - t0, gain(), nil
       M.slow = dt >= 0.24 -- certainly not broken at once
       used, M.swings = used + math.max(1, got), M.swings + 1
       if h and (kind == "soft" or kind == "stone") then suited = M.judge({ hardness = h }, dt) end
@@ -739,6 +764,7 @@ function M.swing(side, h, sure, single)
       if not kind or M.breaks(kind) or not M.equipKind(kind, minDur) then if not M.swapAlternate(minDur) then break end end
     elseif not M.swapAlternate(minDur) then break end
   end
+  if currentType ~= "stone" and M.wornOut("stone") then M.worn = "stone" end
   return "hard"
 end
 

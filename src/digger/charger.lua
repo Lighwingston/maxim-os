@@ -14,7 +14,8 @@ local DIR_OF = { E = 0, S = 1, W = 2, N = 3 }
 
 local cfg, ui, sound, nav, hooks = nil, nil, nil, nil, nil
 
--- hooks: log(msg), draw(state), save(), popCmd() -> remote command or nil, avoid(x, z) -> true over the pit
+-- hooks: log(msg), draw(state), save(), popCmd() -> remote command or nil, avoid(x, z) -> true over the pit, guard() = switch
+-- the robot off before the battery is empty
 function M.init(config, uiMod, soundMod, navMod, hookTable)
   cfg, ui, sound, nav, hooks = config, uiMod, soundMod, navMod, hookTable
 end
@@ -143,13 +144,15 @@ function M.verifyPose(job, atDock)
   end
 end
 
-local function drive(job, state, outbound)
-  local n, e0 = 0, outbound and nav.atHome() and computer.energy() or nil
-  -- Point of no return: is there just enough left for the way back to the dock?
+local function drive(job, state, outbound, fromCharger)
+  local n, e0 = 0, (fromCharger or outbound and nav.atHome()) and computer.energy() or nil
+  local x0, y0, z0 = 0, 0, 0
+  if fromCharger then x0, y0, z0 = nav.pos.x, nav.pos.y, nav.pos.z end
+  -- Point of no return: is there just enough left for the way back to where it started?
   local function turnBack(stepsLeft)
     local e, p = computer.energy(), nav.pos
     if job.chargeCost and stepsLeft * autopilot.STEP_ENERGY * 1.4 + 500 < e then return false end -- known route, close
-    local back = (math.abs(p.x) + math.abs(p.y) + math.abs(p.z)) * autopilot.STEP_ENERGY * 1.4
+    local back = (math.abs(p.x - x0) + math.abs(p.y - y0) + math.abs(p.z - z0)) * autopilot.STEP_ENERGY * 1.4
     if e0 then back = math.min(back, (e0 - e) * 1.1) end
     return e < back + 600
   end
@@ -170,37 +173,47 @@ local function drive(job, state, outbound)
       if n % 4 ~= 0 then return nil end
       if job.test then M.drawTest(job, state, stepsLeft) else hooks.draw(state) end
       local k, rc = ui.waitKey(0), hooks.popCmd()
-      if not outbound then return nil end
+      if not outbound then return fromCharger and turnBack(stepsLeft) and "not found in time" or nil end
       if k == "h" or (rc and rc.cmd == "ABORT") then return "abort" end
       if turnBack(stepsLeft) then return "not found in time" end
     end,
   }
 end
 
-local function flyHome(job, fromCharger)
-  job.trip = "back"; hooks.save()
-  local w = job.world
-  local ok, a = autopilot.go(drive(job, "FROM CHARGER", false), w.x, w.y, w.z)
-  if not ok then return false, a end
-  if fromCharger then job.chargeCost = math.max(job.chargeCost or 0, a.energy) end
-  nav.face(0)
-  job.trip = nil; job.atHome = true; hooks.save()
-  return true
+-- The robot could only get next to the saved spot, and that works as well (the spot was the charger itself): keep it.
+local function keepPlace(job, a)
+  local t = target(job)
+  local x, y, z = toWorld(job.world, nav.pos.x, nav.pos.y, nav.pos.z)
+  local dx, dy, dz, new = x - t[1], y - t[2], z - t[3], {}
+  for f, c in pairs(M.place()) do new[f] = { c[1] + dx, c[2] + dy, c[3] + dz } end
+  autopilot.savePlace(PLACE, new)
+  a.beside = nil
 end
 
-local function chargeUp()
-  local best, since, warned = computer.energy(), computer.uptime(), false
+-- a = the stats of the flight. a.beside: something stands on the spot. The charger itself? Then there is power next to it as
+-- well. Another robot? Then wait until it has gone.
+local function chargeUp(job, a)
+  local best, since, warned, pause = computer.energy(), computer.uptime(), false, 45
   while ui.batteryPct() < cfg.fullEnergyPct do
     hooks.draw(warned and "NO POWER" or "CHARGING")
     local k, rc = ui.waitKey(1.0), hooks.popCmd()
     if k == "h" or (rc and rc.cmd == "ABORT") then return "abort" end
     if k == "p" or (rc and rc.cmd == "PAUSE") then return "pause" end
-    if computer.energy() > best then best, since, warned = computer.energy(), computer.uptime(), false
+    if computer.energy() > best then
+      best, since, warned = computer.energy(), computer.uptime(), false
+      if a.beside then keepPlace(job, a) end
     elseif computer.uptime() - since > 15 then -- no power or no redstone signal: keep waiting, but say so
-      if not warned then hooks.log("Charger gives no power"); hooks.draw("NO POWER") end
-      warned, since = true, computer.uptime() + 45
+      if not warned then hooks.log(a.beside and "Charger is taken: waiting" or "Charger gives no power"); hooks.draw("NO POWER") end
+      warned, since, pause = true, computer.uptime() + pause, math.min(300, pause * 1.5)
       sound.alert()
+      if a.beside then
+        local t = target(job)
+        local ok, b = autopilot.go(drive(job, "TO CHARGER", true), t[1], t[2], t[3], true)
+        if ok then a.beside = b.beside end
+      end
+      best = computer.energy()
     end
+    if warned then hooks.guard() end
   end
   sound.charged()
   return "ok"
@@ -214,14 +227,26 @@ local function flyOut(job)
   local ok, a = autopilot.go(drive(job, "TO CHARGER", true), t[1], t[2], t[3], true)
   if not ok then return false, a end
   if fromDock and a.energy > 0 then job.chargeCost = a.energy end
-  if a.beside then -- the saved spot is a block (the charger itself?): from now on the free cell next to it is the place
-    local x, y, z = toWorld(job.world, nav.pos.x, nav.pos.y, nav.pos.z)
-    local dx, dy, dz, new = x - t[1], y - t[2], z - t[3], {}
-    for f, c in pairs(M.place()) do new[f] = { c[1] + dx, c[2] + dy, c[3] + dz } end
-    autopilot.savePlace(PLACE, new)
-  end
   hooks.log("At charger, " .. a.steps .. " steps"); sound.arrived()
   return true, a
+end
+
+local function flyHome(job, fromCharger)
+  job.trip = "back"; hooks.save()
+  local w, t = job.world, target(job)
+  local ok, a
+  for try = 1, 3 do -- did not get home? Back to the charger: there is power there, and by now it knows more of the way
+    ok, a = autopilot.go(drive(job, "FROM CHARGER", false, fromCharger), w.x, w.y, w.z)
+    if ok or not fromCharger then break end
+    hooks.log("Way back: " .. tostring(a))
+    if not autopilot.go(drive(job, "TO CHARGER", false), t[1], t[2], t[3], true) or try == 3 then break end
+    if chargeUp(job, {}) ~= "ok" then break end
+  end
+  if not ok then return false, a end
+  if fromCharger then job.chargeCost = math.max(job.chargeCost or 0, a.energy) end
+  nav.face(0)
+  job.trip = nil; job.atHome = true; hooks.save()
+  return true
 end
 
 -- Fly out, charge, fly back. Starts anywhere (also in the middle of an interrupted trip).
@@ -232,7 +257,7 @@ function M.trip(job)
     hooks.draw("TO CHARGER")
     local ok, a = flyOut(job)
     if ok then
-      res, charged = chargeUp(), true
+      res, charged = chargeUp(job, a), true
     else
       hooks.log("Charger: " .. a)
       res = (a == "abort") and "abort" or "noroute"
@@ -273,6 +298,7 @@ local function testFlight()
     M.drawTest(job, "CHECKING POWER", 0)
     os.sleep(2)
     local power = computer.energy() > e0
+    if power and why.beside then keepPlace(job, why) end
     if not power then sound.alert(); ui.light(true) end
     lines = { "Arrived in " .. why.steps .. " steps.", power and "The charger works." or "It gives NO power. It needs a redstone signal and must touch the robot." }
   else

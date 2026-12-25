@@ -41,7 +41,6 @@ local claims = {}             -- blocks whose kind is only what they say themsel
 local entering = false        -- the way in was found just now: do not look for it again
 local ENDS = { again = true, abort = true, pause = true, stuck = true } -- codes that end a layer: everything else only means that a place cannot be reached
 local compass = 3             -- tries to find the scanner's direction in the pit
-local mixed = false            -- things on the ground come in with the new drops: more than 9 items prove nothing
 local swings, quick = 0, 0     -- in this layer: all 3x3 swings, and those that broke the block at once
 local ctx = nil               -- what the navigation has to know about the task
 local house = nil             -- function(x, y, z): service, keys, telemetry -> "ok" or a stop code
@@ -298,6 +297,7 @@ local function hit(side, single, filler)
     calm = 0
     return "look"
   end
+  if tools.vague and canLook then M.free(x, y, z); return "look" end -- ore that gives several items: the number proves nothing
   -- 3x3: everything of the same kind is gone, if as many items came in
   if not kind or got > 1 then kind = tools.getCurrentType() end
   local fast = tools.atOnce(kind, filler or h)
@@ -307,8 +307,7 @@ local function hit(side, single, filler)
     axis = seenAxis(axis, x, y, z, kind, filler or h, got, filler and 0 or 1)
     if not axis then M.free(x, y, z); calm, full = 0, 0; return "look" end
   end
-  mixed = mixed or got > 40
-  if mixed and got > 9 and canLook then M.free(x, y, z); return "look" end
+  if got > 9 and canLook then M.free(x, y, z); return "look" end -- things from the ground came in too
   local gone, unseen, other, more, sure = {}, 0, 0, 0, true -- more = blocks of other layers (or outside) may come in too
   plane(x, y, z, axis, function(cx, cy, cz)
     local st, middle = state(cx, cy, cz), cx == x and cy == y and cz == z -- (the middle came in for certain)
@@ -335,6 +334,7 @@ local function hit(side, single, filler)
     end
     return "ok"
   end
+  if right and (got ~= #gone or more > 0 or other > 0) then shaky = true end
   if right then for i = 1, #gone do M.free(gone[i][1], gone[i][2], gone[i][3]) end end
   M.free(x, y, z)
   if before and got <= 2 then tools.adapt(before, false) end
@@ -730,10 +730,36 @@ local function moreAhead(d)
   end
 end
 
+-- Trust, but verify: one scan over the slices just dug (they are 0..6 behind the robot). Whatever the item count got wrong
+-- and whatever fell in since then is on the map again, while the robot is still next to it.
+-- As many items as blocks are proof enough, so in solid ground it is done only at the ends of the lanes; `shaky` = something
+-- was crossed off without that proof. Once a check has found something, the next ones are done in any case.
+M.missed = 0
+local shaky, alert = false, 0
+local function lookBack(d, last)
+  if not canLook or layer.peel or not (last or shaky or alert > 0) then return end
+  shaky, alert = false, max(0, alert - 1)
+  local p, b, w, old = nav.pos, map.b, plan.aoe == 3 and 1 or 0, {}
+  local n = min(16, floor(64 / ((2 * w + 1) * map.rows))) - 1
+  local wx, wz = abs(DZ[d]) * w, abs(DX[d]) * w
+  local x0, x1 = max(b.minX, min(p.x, p.x - DX[d] * n) - wx), min(b.maxX, max(p.x, p.x - DX[d] * n) + wx)
+  local z0, z1 = max(b.minZ, min(p.z, p.z - DZ[d] * n) - wz), min(b.maxZ, max(p.z, p.z - DZ[d] * n) + wz)
+  if x0 > x1 or z0 > z1 then return end
+  for x = x0, x1 do for z = z0, z1 do old[#old + 1] = eyes.get(map, x, z) or 8 end end
+  if not eyes.look(map, x0, x1, z0, z1) then return end
+  local i, found = 0, 0
+  for x = x0, x1 do for z = z0, z1 do
+    i = i + 1
+    local v = eyes.get(map, x, z)
+    if old[i] < 8 and v > old[i] then found = found + map.pop[v] - map.pop[old[i]] end
+  end end
+  if found > 0 then M.missed = M.missed + found; calm, full, alert = 0, 0, 12 end
+end
+
 -- Dig and walk `steps` cells in direction d; lane = go on until the lane is empty ahead.
 -- Returns "done" | "rock" | "hover" | "blocked" | "moved" (somewhere else after a trip home) or a stop code.
 local function bore(d, steps, lane)
-  local n, stuck = 0, 0
+  local n, stuck, checked = 0, 0, 0
   while true do
     nav.face(d)
     if not canLook and compass > 0 and nav.hasGeolyzer() and state(nav.pos.x + DX[d], nav.pos.y, nav.pos.z + DZ[d]) == UNSEEN then
@@ -742,6 +768,7 @@ local function bore(d, steps, lane)
     end
     local r = cut(d)
     local last = n >= steps or r ~= "ok" or lane and not moreAhead(d)
+    if n - checked >= 6 or last and n > checked then lookBack(d, last); checked = n end
     local st = tidy(d, last)
     if st ~= "ok" then return st end
     if r == "rock" and n < steps then return "rock" end

@@ -1,5 +1,5 @@
--- MAXIM-ELECTRONICS // Keep List v1.0
--- The screen SYSTEM > KEEP LIST: which types of items go into the chest, and item ids that always do. loot.lua applies it.
+-- MAXIM-ELECTRONICS // Item Whitelist v1.1
+-- The screen WHITELIST: which types of items go into the chest, and item ids that always do. loot.lua applies it.
 -- Loaded only while it is open (RAM).
 
 local M = {}
@@ -9,7 +9,7 @@ local TYPES = { { "ore", "ORES, GEMS, DUSTS" }, { "stone", "STONE, COBBLESTONE" 
 local function askId(ui, sound, ids)
   local text, note = "", "Paste: Insert key or middle mouse"
   while true do
-    text = ui.prompt("KEEP LIST", "ADD ITEM ID", {
+    text = ui.prompt("WHITELIST", "ADD ITEM ID", {
       "minecraft:cobblestone = this item",
       "minecraft:stone:1 = only this kind (granite)",
       "chisel:* = everything from this mod", note }, "F3+H shows ids in the game", text, 80)
@@ -32,7 +32,7 @@ function M.screen(ui, sound, loot, save, idle)
     local n, rows = ADD + #ids, h - 5
     sel = math.min(sel, n)
     top = math.max(1, math.min(top, sel), sel - rows + 1)
-    ui.header("KEEP LIST", "IDS:" .. #ids)
+    ui.header("ITEM WHITELIST", "IDS:" .. #ids)
     ui.box(1, 2, w, h - 3, "GOES INTO THE CHEST")
     for i = top, math.min(n, top + rows - 1) do
       local t = TYPES[i]
@@ -53,7 +53,7 @@ function M.screen(ui, sound, loot, save, idle)
       local id = askId(ui, sound, ids)
       if id then ids[#ids + 1], sel, changed = id, n + 1, true end
     elseif sel > ADD and (k == "x" or k == "delete" or k == "enter") then
-      if ui.modal("KEEP LIST", { ids[sel - ADD], "Take it off the list?" }, { "REMOVE", "CANCEL" }) == 1 then table.remove(ids, sel - ADD); changed = true end
+      if ui.modal("WHITELIST", { ids[sel - ADD], "Take it off the list?" }, { "REMOVE", "CANCEL" }) == 1 then table.remove(ids, sel - ADD); changed = true end
     end
     if changed then
       loot.setKeep({ types = types, ids = ids })

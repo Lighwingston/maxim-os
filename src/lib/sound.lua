@@ -36,8 +36,8 @@ function M.arrived() blips(2) end
 function M.charged() blips(2); rest(0.15); blips(2) end
 function M.complete() for i = 1, 3 do blips(2); if i < 3 then rest(0.2) end end end
 
--- Low charge: one round of an alarm clock (pi-pi-pi-pi); the caller repeats it every few seconds
-function M.lowBattery() blips(4) end
+-- Low charge: pi-pi; the caller repeats it all the way to the charger
+function M.lowBattery() blips(2) end
 -- Error: three pairs
 function M.alert() for i = 1, 3 do blips(2); if i < 3 then rest(0.1) end end end
 
