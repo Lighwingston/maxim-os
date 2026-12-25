@@ -23,6 +23,8 @@ local floor, abs, min, max = math.floor, math.abs, math.min, math.max
 local MOVE, TURN, SWING, SWAP, LOOK, PLACE = 25, 12, 6, 5, 11, 13
 local GAP = 2       -- empty slices inside a run that are simply walked through
 local LANE = 6      -- slight preference for the first lanes, so that no single lane stays behind
+local STALL = 24    -- so many decisions in a row that brought nothing: the rest of the layer is given up
+local LOST = 6      -- so many places in a row that could not be reached: the others around here cannot either
 local SOLID = 3     -- so many full slices in a row: the ground is solid, no need to look before digging
 
 local FREE, BLOCK, UNSEEN, ROCK, OUT, LATER, ABOVE = 0, 1, 2, 3, 4, 5, 6
@@ -412,6 +414,7 @@ end
 local function takeAll(collect, anchor, limit)
   local b, noFill, noStand = map.b, {}, {}
   local lonely = false -- no 3x3 swing gets the rest: one by one
+  local lost = 0       -- places in a row that could not be reached
   local wide = b.maxX - b.minX >= 2 and b.maxZ - b.minZ >= 2 and (layer.peel or layer.taskYMax - layer.taskYMin >= 2)
   for _ = 1, 400 do
     local cells, p = collect(), nav.pos
@@ -490,10 +493,13 @@ local function takeAll(collect, anchor, limit)
     elseif not go(bc[1] + ba[1], bc[2] + ba[2], bc[3] + ba[3]) then -- no way there: hit it from another side
       noStand[eyes.keyOf(bc[1] + ba[1], bc[2] + ba[2], bc[3] + ba[3])] = true
       tries[k] = tries[k] - 1
+      lost = lost + 1
       local st = house()
       if st ~= "ok" then return st end
+      if lost >= LOST then break end
     else
       if ba[5] ~= "y" then nav.face(ba[5]) end
+      lost = 0
       local r
       if bMode == "fill" then
         r = patch(ba[4], bk)
@@ -956,10 +962,17 @@ function M.dig(L, planNow, context, isQuarry)
       end end
     end
   end
+  local stall, was = 0, nav.blocksDug
   while true do
     local st = house()
     if stopped(st) then return stopped(st) end
     map.pop = POPS[map.need]
+    -- Whatever happens, this ends: every decision digs something, shows something new, or counts towards the limit
+    stall, was = nav.blocksDug == was and stall + 1 or 0, nav.blocksDug
+    if stall > STALL then
+      if log then log("No progress, going on with the next layer") end
+      break
+    end
     local run = nextRun()
     if not run and not (later and not final and secondChance()) then break end
     if not run then run = nextRun() end
@@ -967,6 +980,8 @@ function M.dig(L, planNow, context, isQuarry)
     if run.look then
       st = lookAt(run)
       if stopped(st) then return stopped(st) end
+      local x, z = laneCell(run.lane, run.u)
+      if eyes.get(map, x, z) ~= nil then stall = stall - 1 end
     elseif run.few then
       if nav.pos.y > layer.walkY + 3 or nav.atHome() then
         local x, z = laneCell(run.lane, max(run.lane.lo + 1, min(run.lane.hi - 1, run.a)))
