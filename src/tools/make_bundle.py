@@ -25,6 +25,7 @@ DIGGER_FILES = COMMON_FILES + [
     ("digger/charger.lua", "/maxim/charger.lua"),
     ("digger/radar.lua", "/maxim/radar.lua"),
     ("digger/nav.lua", "/maxim/nav.lua"),
+    ("digger/miner.lua", "/maxim/miner.lua"),
     ("digger/remote.lua", "/maxim/remote.lua"),
     ("digger/main.lua", "/maxim/digger.lua"),
 ]

@@ -1,16 +1,21 @@
--- MAXIM-ELECTRONICS // Smart Tool Manager v4.0
--- Auto-detects equipped & stored tools via Inventory Controller,
--- supports sneaky (Shift+Dig) 1x1 surgical breaking with 3x3 tools,
--- O(1) in-memory slot tracking on swap, and block-to-tool classification that LEARNS:
--- CoFH hammers/excavators go by the block's material, which no component reports (harvestTool may be missing or
--- wrong on mod blocks). The swing time gives it away: a tool that suits the block digs ~8x faster than one that
--- does not (and only then breaks 3x3). What was learned per block is kept on disk.
+-- MAXIM-ELECTRONICS // Tools & Swings v5.0
+-- Which tool is on board, which one a block needs, and the swing itself.
+-- Facts read from the mods' code (OpenComputers 1.8.10, CoFHCore 4.6.6):
+--   * a hammer/excavator always digs 3x3 when it suits the centre block. Shift does NOT help: the robot lets go of it
+--     before the block breaks. The only ways to take one single block are a 1x1 tool or the hammer on soft ground.
+--   * a tool that does not suit the centre block takes only that one, ~8x slower; an excavator cannot break rock at all.
+--   * CoFH tools go by the block's material, which no component reports (harvestTool may be missing or wrong on mod
+--     blocks). The swing time gives it away; what was learned per block is kept on disk.
+--   * swings cost next to no energy, geo.analyze costs 10 (a move 15): blocks are only identified when it matters.
 
 local component = require("component")
 local computer = require("computer")
 local robot = require("robot")
+local sides = require("sides")
+local os = require("os")
 
 local M = {}
+local geo = nil
 
 local ic = nil
 local invSize = 16
@@ -27,6 +32,7 @@ local LEARN_HEAD = "#2\n"    -- files without it come from versions that learned
 local learned, learnedCount = {}, 0 -- block key -> "stone" | "soft": proven by a fast swing, kept on disk
 local trial = {}            -- block key -> { kind, until }: what the last slow swing suggests, only for a while
 local TRIAL_SEC = 300
+local minDur = 0.04         -- a tool with less durability left is worn out (cfg.minToolDurability)
 M.worn = nil                -- "soft" | "stone": this tool is on board but worn out (the digger goes home for a new one)
 local toolSlots = {}        -- slot -> { kind, aoe, name, label, damage, maxDamage }
 
@@ -187,44 +193,23 @@ function M.learnMiss(info)
   return kind
 end
 
--- Does the currently equipped 3x3 tool support Shift+Dig (sneaky=true) for 1x1 breaking?
--- Verified in bytecode: CoFH Hammers/Excavators & Thermal Fluxbore check isSneaking() natively;
--- GraviSuite Advanced Drill does not use sneak-left-click for 1x1.
-function M.supportsSneak1x1()
-  if currentAoe <= 1 then return true end
-  local n = string.lower(currentName or "")
-  if n:find("gravisuite", 1, true) or n:find("draconicevolution", 1, true) then
-    return false
-  end
-  return true
-end
-
 -- Does the equipped tool break `kind` ("stone" | "soft") at full speed, i.e. also as a 3x3 neighbour?
 function M.breaks(kind)
   return currentType == kind or (currentUniversal and (kind == "soft" or kind == "stone"))
 end
 function M.isUniversal() return currentUniversal end
 
--- Equip the exact right tool BEFORE swinging based on Geolyzer block info.
-function M.prepareForBlock(info, minDurability, preferAoe)
-  local kind = M.toolKindForBlock(info)
-  if not kind then return true, "clear" end
-  if kind == "bedrock" then return false, "bedrock" end
-  if kind == "none" then return true, kind end
-  if kind == "wood" then
-    if M.hasKind("wood", minDurability) then
-      M.equipKind("wood", minDurability, preferAoe)
-    else
-      M.equipKind("stone", minDurability, preferAoe)
-    end
-    return true, "wood"
-  end
-  if not M.equipKind(kind, minDurability, preferAoe) and kind == "soft" then
+-- Take the right tool for a block of this kind into the hand
+function M.prepare(kind, minDurability)
+  if kind == "none" or kind == nil then return true end
+  if kind == "tough" then kind = "stone" end
+  if kind == "wood" then return M.hasKind("wood", minDurability) and M.equipKind("wood", minDurability) or M.equipKind("stone", minDurability) end
+  if M.equipKind(kind, minDurability) then return true end
+  if kind == "soft" then
     M.worn = M.wornOut("soft") and "soft" or M.worn
-    -- Fallback to stone tool (e.g. Fluxbore/Drill/Hammer) if no shovel/excavator present
-    M.equipKind("stone", minDurability, preferAoe)
+    return M.equipKind("stone", minDurability) -- no shovel/excavator on board: anything else still digs, only slower
   end
-  return true, kind
+  return false
 end
 
 local function matchAny(str, list)
@@ -359,6 +344,7 @@ function M.init()
   else
     ic = nil
   end
+  geo = component.isAvailable("geolyzer") and component.geolyzer or nil
   M.inspectEquipped()
   M.scanInventory()
   loadLearned()
@@ -371,7 +357,7 @@ function M.isProtectedSlot(slot)
 end
 
 local function findToolSlot(targetKind, minDurability, preferAoe)
-  minDurability = minDurability or 0.04
+  minDurability = minDurability or minDur
   preferAoe = preferAoe or 3
   local bestSlot, bestInfo = nil, nil
   for slot, info in pairs(toolSlots) do
@@ -397,6 +383,20 @@ local function findToolSlot(targetKind, minDurability, preferAoe)
   return bestSlot, bestInfo
 end
 
+-- 3 if a 3x3 tool for this kind is on board, else 1 (leaves and logs always go one by one)
+function M.aoeFor(kind)
+  if kind ~= "soft" and kind ~= "stone" then return 1 end
+  if M.breaks(kind) and currentAoe == 3 then return 3 end
+  local _, info = findToolSlot(kind, minDur, 3)
+  return info and info.aoe or 1
+end
+
+-- Can one single block of this kind be taken? With a 1x1 tool (a pickaxe digs dirt too), or with the hammer on soft ground
+function M.canSingle(kind)
+  if kind ~= "soft" and kind ~= "stone" or M.hasKind(kind, minDur, 1) or M.hasKind("stone", minDur, 1) then return true end
+  return kind == "soft" and not currentUniversal and M.hasKind("stone", minDur)
+end
+
 -- Is a tool of this kind on board, but only worn out ones? (call after equipKind failed)
 function M.wornOut(kind)
   for slot, info in pairs(toolSlots) do if info.kind == kind and robot.count(slot) > 0 then return true end end
@@ -405,14 +405,13 @@ end
 
 function M.equipKind(targetKind, minDurability, preferAoe, forceSwap)
   if not ic then return false end
-  minDurability = minDurability or 0.04
+  minDurability = minDurability or minDur
   preferAoe = preferAoe or 3
 
   -- Hot path: durability()/select() cost a full tick each, so trust the tracked tool here;
   -- ensureHealthy() verifies the real durability every ~10 swings.
   if M.breaks(targetKind) and not forceSwap then
-    -- If caller wants 1x1 and our 3x3 tool supports Shift+Dig (sneaky), keep it equipped (0-tick swap!)
-    if currentAoe == preferAoe or (preferAoe == 1 and M.supportsSneak1x1()) then return true end
+    if currentAoe == preferAoe then return true end
     local betterSlot, betterInfo = findToolSlot(targetKind, minDurability, preferAoe)
     if not betterSlot or betterInfo.aoe ~= preferAoe then return true end
   end
@@ -428,8 +427,9 @@ function M.equipKind(targetKind, minDurability, preferAoe, forceSwap)
     end
   end
 
-  local prevDur = M.getDurability()
-  local hadEquipped = M.hasToolEquipped()
+  local okDur, prevDur, why = pcall(robot.durability)
+  if not okDur or type(prevDur) ~= "number" then prevDur = nil end
+  local hadEquipped = prevDur ~= nil or not (why and tostring(why):find("no tool", 1, true))
   local prevInfo = nil
   if hadEquipped then
     local estDmg = currentDamage
@@ -471,13 +471,8 @@ function M.swapAlternate(minDurability, preferAoe)
 end
 
 function M.hasKind(targetKind, minDurability, exactAoe)
-  if currentType == targetKind and M.hasToolEquipped() then
-    local dur = M.getDurability()
-    if dur == nil or dur > (minDurability or 0.04) then
-      if not exactAoe or currentAoe == exactAoe then
-        return true
-      end
-    end
+  if currentType == targetKind and currentLabel ~= "TOOL" and (not exactAoe or currentAoe == exactAoe) then
+    if currentMaxDamage == 0 or 1 - currentDamage / currentMaxDamage > (minDurability or minDur) then return true end
   end
   local slot, info = findToolSlot(targetKind, minDurability, exactAoe or 3)
   if not slot then return false end
@@ -485,41 +480,148 @@ function M.hasKind(targetKind, minDurability, exactAoe)
   return true
 end
 
-function M.snapshotCounts()
-  local counts = {}
-  for slot = 1, invSize do
-    counts[slot] = robot.count(slot)
+-------------------------------------------------------------------------------
+-- What the scanner calls "hardness" is all it can see. The blocks identified so far tell what a hardness means.
+local classes = { { 0.5, "soft" }, { 0.6, "soft" }, { 1.5, "stone" }, { 3, "stone" } } -- { hardness, kind, doubt }
+
+local function classOf(h, tol)
+  local best, bd = nil, tol
+  for i = 1, #classes do
+    local d = math.abs(classes[i][1] - h)
+    if d <= bd then best, bd = classes[i], d end
   end
-  return counts
+  return best
 end
 
--- Without a geolyzer the drops tell what a 3x3 swing did. Returns how many items came in, and the slot of the first.
-function M.gained(before)
-  local n, first = 0, nil
+-- Most likely kind of a block the scanner saw, its hardness, and is that good enough to swing at it? (No: a hardness never
+-- met before, or one that needed another tool last time.) tol = scan noise at that distance
+function M.kindOf(h, tol)
+  local c = classOf(h, tol)
+  if c then return c[2], c[1], not c[3] end
+  return h < 1.05 and "soft" or "stone", h, false
+end
+
+local function noteClass(h, kind)
+  for i = 1, #classes do
+    if classes[i][1] == h then classes[i][2], classes[i][3] = kind, nil return end
+  end
+  if #classes >= 24 then table.remove(classes, 5) end -- (the first four are the ordinary ground)
+  classes[#classes + 1] = { h, kind }
+end
+
+function M.analyze(side)
+  if not geo then return nil end
+  local ok, info = pcall(geo.analyze, side)
+  return (ok and type(info) == "table") and info or nil
+end
+
+-- Everything on board. count() is a direct call: no time, no energy. A 3x3 swing that brought in as many items as there
+-- were blocks left nothing behind, so nobody has to look.
+function M.items()
+  local n = 0
+  for slot = 1, invSize do n = n + robot.count(slot) end
+  return n
+end
+
+local SWING = { [sides.front] = robot.swing, [sides.up] = robot.swingUp, [sides.down] = robot.swingDown }
+M.onLearn = nil -- function(info, kind): a mod block turned out to need another tool
+function M.setMinDurability(d) minDur = d or minDur end
+
+-- One swing. h = hardness the scanner saw there (nil = unknown: use the tool in the hand), sure = its kind is certain.
+-- single = take only this one block. Returns
+--   "dug", items, suited (false = wrong tool: only the centre broke; nil = cannot tell), hardness | "air" | "entity"
+--   "bedrock" | "hard" (our tools cannot break it) | "edge" (single: only a 3x3 tool on board for it)
+function M.strike(side, h, sure, single)
+  local info, kind = nil, nil
+  if h and sure then kind = M.kindOf(h, 0.05) end
+  if kind and single and not M.hasKind(kind, minDur, 1) then kind = nil end -- hammer on dirt = one block, but on stone 3x3: be sure
+  if kind then
+  elseif (h or single) and geo then
+    info = M.analyze(side)
+    if info then
+      kind = M.toolKindForBlock(info)
+      if not kind then return "air" end
+      if kind == "bedrock" then return kind end
+      noteClass(info.hardness or 0, kind)
+      h = info.hardness
+    end
+  elseif h then kind = M.kindOf(h, 0.05) end
+  if single and (kind == "soft" or kind == "stone" or not kind) then -- (not kind: no scanner)
+    if kind and M.hasKind(kind, minDur, 1) then M.equipKind(kind, minDur, 1)
+    elseif M.hasKind("stone", minDur, 1) then M.equipKind("stone", minDur, 1)
+    elseif kind ~= "soft" or not M.equipKind("stone", minDur) or currentUniversal then return "edge", kind end -- (hammer on dirt: one block)
+  elseif kind then M.prepare(kind, minDur) end
+
+  for attempt = 1, 3 do
+    local n0, t0 = M.items(), computer.uptime()
+    local ok, what = SWING[side]()
+    if ok then
+      if what == "entity" then os.sleep(0.2); return "entity" end
+      local dt, got, suited = computer.uptime() - t0, M.items() - n0, nil
+      if h and (kind == "soft" or kind == "stone") then suited = M.judge({ hardness = h }, dt) end
+      if got >= 5 and currentAoe == 3 then suited = true end
+      if single then suited = nil
+      elseif info and suited == false then
+        local k = M.learnMiss(info)
+        if k then noteClass(h, k); if M.onLearn then M.onLearn(info, k) end end
+      elseif info and suited then
+        if attempt > 1 then M.learnHit(info) else M.learnGood(info) end
+      elseif suited == false then
+        local c = classOf(h, 0.05)
+        if c then c[3] = true end -- another block of the same hardness: identify the next one
+      end
+      return "dug", got, suited, h
+    end
+    if what == "air" or what == nil then return "air" end
+    -- This tool cannot break it. An excavator in front of rock is normal; anything else is looked at first.
+    if single then return "edge" end
+    local c = h and not info and classOf(h, 0.05)
+    if c then c[3] = true end
+    if attempt == 1 and currentType ~= "stone" and M.equipKind("stone", minDur) then kind = "stone"
+    elseif not info and geo then
+      info = M.analyze(side)
+      kind = info and M.toolKindForBlock(info)
+      if info and not kind then return "air" end
+      if kind == "bedrock" then return kind end
+      if not kind or M.breaks(kind) or not M.equipKind(kind, minDur) then if not M.swapAlternate(minDur) then break end end
+    elseif not M.swapAlternate(minDur) then break end
+  end
+  return "hard"
+end
+
+-- Put the block from this slot in front of / above / below the robot (it needs a neighbour block to stick to)
+local PLACE = { [sides.front] = robot.place, [sides.up] = robot.placeUp, [sides.down] = robot.placeDown }
+function M.place(side, slot)
+  robot.select(slot)
+  return PLACE[side]() and true or false
+end
+
+function M.detectDown() local solid, what = robot.detectDown(); return solid and what ~= "entity" end
+
+-- No scanner: the item that came out of a slow or poor swing tells which tool suits the ground here
+function M.adapt(before, slow)
+  if not ic or currentUniversal then return end
   for slot = 1, invSize do
-    if not toolSlots[slot] then
-      local d = robot.count(slot) - (before[slot] or 0)
-      if d > 0 then n = n + d; first = first or slot end
+    if not toolSlots[slot] and robot.count(slot) > (before[slot] or 0) then
+      local ok, stack = pcall(ic.getStackInInternalSlot, slot)
+      if ok and stack and stack.name then
+        local info = { name = stack.name, metadata = stack.damage }
+        local kind = M.toolKindForBlock(info)
+        if slow and kind == currentType then kind = M.learnMiss(info) end
+        if (kind == "soft" or kind == "stone") and kind ~= currentType then M.equipKind(kind, minDur) end
+      end
+      return
     end
   end
-  return n, first
 end
-
--- Only one block came out of a 3x3 swing: take the tool that suits what was picked up. slow = it also took long,
--- so if this tool was the expected one, the expectation was wrong.
-function M.adaptFromPickup(slot, slow, minDurability, preferAoe)
-  if not ic or not slot or currentUniversal then return false end
-  local ok, stack = pcall(ic.getStackInInternalSlot, slot)
-  if not ok or not stack or not stack.name then return false end
-  local info = { name = stack.name, metadata = stack.damage }
-  local kind = M.toolKindForBlock(info)
-  if slow and kind == currentType then kind = M.learnMiss(info) end
-  if kind ~= "soft" and kind ~= "stone" or kind == currentType then return false end
-  return M.equipKind(kind, minDurability, preferAoe)
+function M.counts()
+  local c = {}
+  for slot = 1, invSize do c[slot] = robot.count(slot) end
+  return c
 end
 
 function M.ensureHealthy(minDurability, preferAoe)
-  minDurability = minDurability or 0.04
+  minDurability = minDurability or minDur
   local dur = M.getDurability()
   if dur == nil then
     if ic and not M.hasToolEquipped() then

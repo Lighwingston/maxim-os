@@ -67,21 +67,43 @@ local function isJunk(slot, ic)
   return verdicts[slot]
 end
 
-local FILLER = { ["minecraft:cobblestone"] = true, ["minecraft:dirt"] = true, ["minecraft:stone"] = true }
+-- Blocks the robot places itself: as a bridge over a cave, or in the middle of a wall so that a 3x3 swing takes the rest
+-- of that kind (miner.lua). { kind, hardness }
+local FILLER = { ["minecraft:cobblestone"] = { "stone", 2 }, ["minecraft:stone"] = { "stone", 1.5 }, ["minecraft:netherrack"] = { "stone", 0.4 }, ["minecraft:dirt"] = { "soft", 0.5 } }
 
--- Throw junk out. all = false: full stacks only (most room per 0.5 s). One stack of filler blocks stays on board for
--- bridging over caves (not with a Hover Upgrade). Returns the number of stacks thrown.
+-- Slot with a filler block of this kind and its hardness, or nil. Costs a tick only for slots not looked at before.
+function M.filler(kind)
+  if not component.isAvailable("inventory_controller") then return nil end
+  for slot = 1, invSize do
+    if robot.count(slot) == 0 then verdicts[slot] = nil
+    elseif not tools.isProtectedSlot(slot) then
+      local f = FILLER[isJunk(slot, component.inventory_controller)]
+      if f and f[1] == kind then return slot, f[2] end
+    end
+  end
+end
+
+-- After placing a block from this slot: is it empty (or was it not what it seemed), look again before the next use.
+function M.used(slot, ok) if not ok or robot.count(slot) == 0 then verdicts[slot] = nil end end
+
+-- Throw junk out. all = false: full stacks only (most room per 0.5 s). One stack of filler blocks per kind stays on
+-- board. Returns the number of stacks thrown.
 function M.dropJunk(all)
   if not component.isAvailable("inventory_controller") then return 0 end
   local ic = component.inventory_controller
-  local dropped, prev, filler, most = 0, nil, nil, 0
-  for slot = 1, invSize do -- the biggest filler stack stays
+  local dropped, prev, keep, most = 0, nil, {}, {}
+  for slot = 1, invSize do -- the biggest filler stacks stay
     local n = robot.count(slot)
     if n == 0 then verdicts[slot] = nil
-    elseif not cfg.hasHoverUpgrade and n > most and not tools.isProtectedSlot(slot) and FILLER[isJunk(slot, ic)] then filler, most = slot, n end
+    elseif not tools.isProtectedSlot(slot) then
+      local f = FILLER[isJunk(slot, ic)]
+      if f and n > (most[f[1]] or 0) then keep[f[1]], most[f[1]] = slot, n end
+    end
   end
+  M.kept = {}
+  for _, slot in pairs(keep) do M.kept[slot] = true end
   for slot = 1, invSize do
-    if slot ~= filler and robot.count(slot) > 0 and not tools.isProtectedSlot(slot) then
+    if not M.kept[slot] and robot.count(slot) > 0 and not tools.isProtectedSlot(slot) then
       if isJunk(slot, ic) and (all or robot.space(slot) == 0) then
         prev = prev or robot.select()
         robot.select(slot)
@@ -90,10 +112,19 @@ function M.dropJunk(all)
     end
   end
   if prev then robot.select(prev) end
-  M.fillerSlot = filler
   return dropped
 end
 
-function M.reset() verdicts = {}; M.fillerSlot = nil end
+-- All slots with junk. What was dug on the way home stays on board and is thrown out in the pit, not into the chest.
+function M.junk()
+  local out, ic = {}, component.isAvailable("inventory_controller") and component.inventory_controller
+  for slot = 1, ic and invSize or 0 do
+    if robot.count(slot) > 0 and not tools.isProtectedSlot(slot) and isJunk(slot, ic) then out[slot] = true end
+  end
+  return out
+end
+
+M.kept = {} -- slots with filler blocks that stay on board
+function M.reset() verdicts, M.kept = {}, {} end
 
 return M

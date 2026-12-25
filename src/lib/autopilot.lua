@@ -126,7 +126,7 @@ local function keyOf(x, y, z) return (x + 32768) + (z + 32768) * 65536 + y * 429
 -- A* from s to goal; returns a list of directions (0..5), plus true if the goal is reached by it.
 local function plan(trip, sx, sy, sz, sdir)
   local gx, gy, gz = trip.x, trip.y, trip.z
-  local solid, noLift, extra, visits = trip.solid, trip.noLift, trip.extra, trip.visits
+  local solid, noLift, extra, visits, bumps = trip.solid, trip.noLift, trip.extra, trip.visits, trip.bumps
   local limit = math.max(400, math.min(4000, math.floor((computer.freeMemory() - 30000) / 130)))
   local hf, hk, n = {}, {}, 0           -- binary heap: f, key
   local info = {}                       -- key -> g * 8 + arrival direction
@@ -191,7 +191,7 @@ local function plan(trip, sx, sy, sz, sdir)
           local nx, nz = x + DX[d], z + DZ[d]
           local nk = keyOf(nx, ny, nz)
           if not solid[nk] or nk == goal then
-            local ng = g + 10 + ((d < 4 and from < 4 and d ~= from) and ((d - from) % 4 == 2 and 20 or 10) or 0)
+            local ng = g + 10 + bumps[d] + ((d < 4 and from < 4 and d ~= from) and ((d - from) % 4 == 2 and 20 or 10) or 0)
               + (visits[nk] or 0) + (extra and extra(nx, ny, nz) or 0)
             local old = info[nk]
             if not old or ng < math.floor(old / 8) then
@@ -309,7 +309,7 @@ end
 -- beside = true: if a block stands on the destination, any cell next to it will do (stats.beside is set then).
 function M.go(drive, x, y, z, beside)
   local frame = drive.frame or "typed"
-  local trip = { frame = frame, relative = frame ~= "map" and frame ~= "typed", x = x, y = y, z = z, solid = {}, count = 0, noLift = {}, visits = {}, extra = drive.extra }
+  local trip = { frame = frame, relative = frame ~= "map" and frame ~= "typed", x = x, y = y, z = z, solid = {}, count = 0, noLift = {}, visits = {}, bumps = { [0] = 0, 0, 0, 0, 0, 0 }, extra = drive.extra }
   local sx, sy, sz = drive.where()
   loadMap(trip, keyOf(sx, sy, sz))
   local flown, at = {}, { [keyOf(sx, sy, sz)] = 0 } -- steps so far without loops; cell -> number of steps to it
@@ -369,6 +369,9 @@ function M.go(drive, x, y, z, beside)
         else -- "entity": somebody stands there, no reason to avoid the place forever
           trip.solid[keyOf(nx, ny, nz)] = (reason == "entity") and "entity" or true
           trip.count = trip.count + 1
+          -- Unknown space counts as free, so the ground seems to be open one block further on, again and again. Every bump
+          -- makes this direction dearer: that only hits detours, the way to the destination needs its steps anyway.
+          if reason ~= "entity" then trip.bumps[d] = math.min(300, trip.bumps[d] + 5) end
           survey(trip, px, py, pz)
         end
         break

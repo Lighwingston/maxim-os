@@ -25,6 +25,7 @@ local ALL_FILES = {
   { src = "digger/charger.lua", dst = "/maxim/charger.lua",        roles = { digger = true } },
   { src = "digger/radar.lua",   dst = "/maxim/radar.lua",          roles = { digger = true } },
   { src = "digger/nav.lua",     dst = "/maxim/nav.lua",            roles = { digger = true } },
+  { src = "digger/miner.lua",   dst = "/maxim/miner.lua",          roles = { digger = true } },
   { src = "digger/remote.lua",  dst = "/maxim/remote.lua",         roles = { digger = true } },
   { src = "digger/main.lua",    dst = "/maxim/digger.lua",         roles = { digger = true } },
   { src = "complex/config.lua", dst = "/maxim/complex_config.lua", roles = { complex = true }, keep = true },
@@ -217,6 +218,17 @@ local function refreshLaunchers(role)
     writeFile("/home/.shrc", "/maxim/boot.lua\n/maxim/digger.lua\n")
   end
   M.cleanupDrive()
+end
+
+-- After an update by an older updater, which did not know the new files yet: download what is missing
+function M.fetchMissing()
+  local files = getRoleFiles(M.detectRole())
+  for i = 1, #files do
+    if not filesystem.exists(files[i].dst) then
+      local body = httpGet(M.DEFAULT_URL .. "/" .. files[i].src)
+      if body then writeFile(files[i].dst, files[i].keep and body or stripLua(body)) end
+    end
+  end
 end
 
 function M.applyOnline(ui, sound, info, targetMount)

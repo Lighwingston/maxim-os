@@ -1,4 +1,4 @@
--- MAXIM-ELECTRONICS // Task Geometry & Serpentine Lane Planner v5.0
+-- MAXIM-ELECTRONICS // Task Geometry & Lane Planner v6.0
 -- Pure Lua 5.2/5.3 logic (offline testable without OpenOS, shared with COMPLEX).
 -- One robot move can expose at most 9 new blocks, so the optimum is 1 swing + 1 move per 3x3 slice.
 -- A serpentine of 3-wide lanes reaches it; the planner only has to minimise turns and transit:
@@ -121,17 +121,13 @@ end
 
 local function laneListUp(minV, maxV, aoe)
   local out = {}
-  if aoe == 3 and maxV - minV + 1 == 4 then
-    -- A second wide lane would have an already-dug centre (nothing to hit): finish the 4th column 1x1.
-    return { { c = minV + 1, wide = true }, { c = maxV, wide = false } }
-  end
   local cs = M.planLanes(minV, maxV, aoe)
   for i = 1, #cs do out[i] = { c = cs[i], wide = (aoe == 3) } end
   return out
 end
 
 -- Lane list { c = centre, wide = bool } covering [minV..maxV].
--- wide = 3-block lane dug with full 3x3 swings, narrow = 1-block lane dug with Shift (sneaky) swings.
+-- wide = 3-block lane dug with 3x3 swings, narrow = 1-block lane for areas less than 3 wide (needs a 1x1 tool).
 -- Sizes that 3 does not divide need lanes that overlap finished ones: those must come LAST, otherwise the robot stands
 -- at the edge of a full 3x3 wall and takes 2x3 of it. rev = the lanes are dug from maxV to minV.
 local function laneList(minV, maxV, aoe, rev)
@@ -195,22 +191,15 @@ function M.planFromBounds(bounds, aoe, x, z, dir, key)
   }
 end
 
+-- Rooms of 1-2 rows: swings at a wall would cut the floor or the ceiling. Right under the dock the robot flies one row
+-- higher and digs straight down instead: 3x3 blocks of exactly one row.
+function M.isFlat(task) return task.mode ~= "quarry" and (task.height or 1) < 3 end
+function M.isPeeled(task) return M.isFlat(task) and task.vertical ~= "up" and (task.startY or 0) == 0 end
+
 function M.buildScanPlan(task, detectedAoe, x, z, dir, key)
   local aoe = M.resolveAoe(task, detectedAoe)
-  if task.mode ~= "quarry" and (task.height or 1) < 3 then aoe = 1 end -- a 3x3 swing would cut floor/ceiling
+  if M.isFlat(task) and not M.isPeeled(task) then aoe = 1 end -- a 3x3 wall swing would cut floor/ceiling
   return M.planFromBounds(M.computeBounds(task), aoe, x, z, dir, key)
-end
-
--- Exact `(x, z, dir)` for 0-indexed `segIdx` (0..segCount-1) and `stepIdx` (0..seg.steps-1)
-function M.segCellXZ(plan, segIdx, stepIdx)
-  local seg = plan.segments[segIdx + 1]
-  if not seg then return 0, 0, 0 end
-  local x, z = seg.x1, seg.z1
-  if seg.dir == 0 then x = x + stepIdx
-  elseif seg.dir == 1 then z = z + stepIdx
-  elseif seg.dir == 2 then x = x - stepIdx
-  else z = z - stepIdx end
-  return x, z, seg.dir
 end
 
 -- Has column (x, z) been dug in the current pass? (COMPLEX zone map)
@@ -228,61 +217,59 @@ function M.isCleared(plan, segIdx, stepIdx, x, z)
   return false
 end
 
+-- First rows (0 = top row of the task, or the lowest one when digging upwards) of the 3-row windows that cover rows
+-- first..h-1: full ones, and the overlap at the end.
+local function windowRow(first, h, idx)
+  if h - first < 3 then return idx == 1 and math.max(0, h - 3) or nil end
+  local rows = M.planLanes(first, h - 1, 3)
+  return rows[idx] and rows[idx] - 1 or nil
+end
+
+-- Layer number passIdx: the robot walks in row walkY and digs the window yMin..yMax. Its own rows are workMin..workMax;
+-- the others were dug before (freeMin.. / ..freeMax) or belong to the next layer.
+-- task.shift (0..2, found by the scanner): the layers start this much lower, at the real top of the ground, so that the
+-- robot stands in the middle of the wall. The few blocks above that get a layer of their own.
 function M.planPass(task, passIdx, detectedAoe)
-  local aoe = M.resolveAoe(task, detectedAoe)
-  local step = (task.stepY ~= 1 or aoe == 3) and 3 or 1
-  local offset = (passIdx - 1) * step
-  local top = math.floor(task.startY or 0)
-  local shift = step == 3 and task.vertical ~= "up" and task.shift or 0 -- the ground starts this much lower (found by the scanner)
-  local baseY = top - shift
+  local aoe3 = M.resolveAoe(task, detectedAoe) == 3
+  local quarry, up = task.mode == "quarry", task.vertical == "up"
+  local h = quarry and 100000 or math.max(1, math.floor(task.height or 1))
+  local base = math.floor(task.startY or 0)
+  local shift = up and 0 or task.shift or 0
+  local L = { taskYMin = quarry and -9999 or up and base or base - h, taskYMax = up and base + h - 1 or base - 1, aoe3 = aoe3 }
 
-  if task.mode == "quarry" then
-    if step == 3 then
-      local wy = baseY - (offset + 2)
-      return {
-        walkY = wy, yMin = wy - 1, yMax = wy + 1,
-        taskYMin = -9999, taskYMax = top - 1,
-        digUp = true, digDown = true, aoe3 = (aoe == 3),
-      }
-    else
-      local wy = baseY - (offset + 1)
-      return {
-        walkY = wy, yMin = wy, yMax = wy,
-        taskYMin = -9999, taskYMax = top - 1,
-        digUp = false, digDown = false, aoe3 = false,
-      }
+  if M.isFlat(task) then
+    if aoe3 and M.isPeeled(task) then
+      if passIdx > h then return nil end
+      local y = base - passIdx
+      L.walkY, L.yMin, L.yMax, L.workMin, L.workMax, L.freeMin, L.peel = y + 1, y, y + 1, y, y, y + 1, true
+      return L
     end
+    if passIdx > 1 then return nil end
+    L.walkY = L.taskYMin
+    L.yMin, L.yMax, L.workMin, L.workMax = L.taskYMin, L.taskYMax, L.taskYMin, L.taskYMax
+    return L
   end
 
-  local h = math.max(1, math.floor(task.height or 1) - shift)
-  local taskYMin = (task.vertical == "up") and baseY or (baseY - h)
-  local taskYMax = (task.vertical == "up") and (baseY + h - 1) or (top - 1)
-  local use3 = (step == 3 and h >= 3)
-  if not use3 then
-    if passIdx > h then return nil end
-    local wy = (task.vertical == "up") and (baseY + passIdx - 1) or (baseY - passIdx)
-    return {
-      walkY = wy, yMin = wy, yMax = wy,
-      taskYMin = taskYMin, taskYMax = taskYMax,
-      digUp = false, digDown = false, aoe3 = false,
-    }
-  end
-
-  local yCenters
-  if task.vertical == "up" then
-    yCenters = M.planLanes(baseY, baseY + h - 1, 3)
+  local row, first, last -- window row, first and last own row
+  if shift > 0 and passIdx == 1 then row, first, last = 0, 0, shift - 1
   else
-    yCenters = M.planLanes(baseY - h, baseY - 1, 3)
-    for i = 1, #yCenters do yCenters[i] = 2 * baseY - h - 1 - yCenters[i] end -- mirrored: full layers from the top, overlap last
+    local idx = passIdx - (shift > 0 and 1 or 0)
+    if quarry then row = shift + 3 * (idx - 1); first = row
+    else
+      row = windowRow(shift, h, idx)
+      if not row then return nil end
+      first = idx > 1 and windowRow(shift, h, idx - 1) + 3 or shift
+    end
+    last = row + 2
   end
-
-  local wy = yCenters[passIdx]
-  if not wy then return nil end
-  return {
-    walkY = wy, yMin = wy - 1, yMax = wy + 1,
-    taskYMin = taskYMin, taskYMax = taskYMax,
-    digUp = true, digDown = true, aoe3 = (aoe == 3),
-  }
+  if up then
+    L.yMin, L.yMax, L.workMin, L.workMax = base + row, base + row + 2, base + first, base + last
+    L.walkY, L.freeMax = L.yMin + 1, L.workMin - 1
+  else
+    L.yMin, L.yMax, L.workMin, L.workMax = base - row - 3, base - row - 1, base - 1 - last, base - 1 - first
+    L.walkY, L.freeMin = L.yMin + 1, L.workMax + 1
+  end
+  return L
 end
 
 function M.formatSummary(task)
@@ -293,11 +280,6 @@ function M.formatSummary(task)
   end
   local dir = (task.vertical == "up") and "UP" or "DN"
   return string.format("RM %dx%dx%d %s %s%s", task.width, task.length, task.height, dir, orig, yTag)
-end
-
-function M.estimateBlocks(task)
-  local area = task.width * task.length
-  return (task.mode == "quarry") and (area * 60) or (area * task.height)
 end
 
 return M

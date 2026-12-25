@@ -15,7 +15,6 @@ return {
 
   -- Tool management
   minToolDurability = 0.04, -- 4% durability triggers spare swap or return home
-  slowSwingSec = 1.25,      -- Swing slower than this triggers Hammer <-> Excavator check (avoids hard-ore false swaps)
 
   -- Set to true if you install a Hover Upgrade (Tier 1 or 2)
   hasHoverUpgrade = false,

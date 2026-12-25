@@ -1,4 +1,4 @@
--- MAXIM-ELECTRONICS // DIGGER v7.0 (Low-RAM 384KB-safe entrypoint)
+-- MAXIM-ELECTRONICS // DIGGER v8.0 (Low-RAM 384KB-safe entrypoint)
 -- Lazy-loads `remote.lua` ONLY when paired or when Link menu is opened,
 -- and keeps core runner compact so 384KB robots never OOM at boot!
 
@@ -17,16 +17,21 @@ local component = require("component")
 local fs = require("filesystem")
 local os = require("os")
 
--- Updaters older than 0.5.0 do not know these files: take them from the update floppy that is still inserted.
-for _, name in ipairs({ "loot", "charger", "autopilot" }) do
+-- Older updaters do not know these files: take them from the update floppy that is still inserted, or from the internet.
+for _, name in ipairs({ "loot", "charger", "autopilot", "miner" }) do
   local dst = "/maxim/" .. name .. ".lua"
   if not fs.exists(dst) and fs.mounts then
     for _, path in fs.mounts() do
       local src = path .. dst
       if path:sub(1, 5) == "/mnt/" and fs.exists(src) and fs.copy(src, dst) then break end
     end
+    if not fs.exists(dst) and component.isAvailable("internet") then
+      local ok, upd = pcall(require, "updater")
+      if ok and upd.fetchMissing then pcall(upd.fetchMissing) end
+      package.loaded["updater"] = nil
+    end
     if not fs.exists(dst) then
-      io.stderr:write("Missing " .. dst .. ": insert the update floppy and run its deploy.lua\n")
+      io.stderr:write("Missing " .. dst .. ": insert a NEW update floppy and run its deploy.lua\n")
       return
     end
   end
@@ -41,6 +46,7 @@ computer.freeMemory()
 local tasks = require("tasks")
 local nav = require("nav")
 local loot = require("loot")
+local miner = require("miner")
 computer.freeMemory()
 
 -- The autopilot is loaded only when a charger is saved or its screen is opened (RAM).
@@ -143,7 +149,7 @@ local function loadCharger()
 end
 
 local function saveCheckpoint()
-  job.pose = nav.getPose()
+  job.pose, job.atHome = nav.getPose(), nav.atHome()
   job.blocksDug = nav.blocksDug
   job.yaw = nav.compassYaw()
   job.moveCost = nav.moveCost
@@ -199,7 +205,7 @@ local function drawTelemetry(task, plan, passInfo, st)
 end
 
 local function navCtx(task)
-  return { passIdx = job.passIdx, startY = task.startY or 0, vertical = task.vertical or "down", baseY = job.baseY }
+  return { passIdx = job.passIdx, startY = task.startY or 0, vertical = task.vertical or "down", lane = job.laneIdx }
 end
 
 -- Error dialog: red light, alarm until somebody answers
@@ -225,7 +231,7 @@ end
 -- Remote charger trip from the dock. Returns "ok" or a stop code.
 local function chargeTrip()
   local yaw = nav.compassYaw()
-  nav.releaseRadar() -- RAM for the route planner
+  miner.reset(); nav.releaseRadar() -- RAM for the route planner
   local res = charger.trip(job)
   nav.setCompassYaw(yaw)
   nav.reserve = charger.reserve(job)
@@ -235,8 +241,11 @@ local function chargeTrip()
   return ui.batteryPct() < cfg.fullEnergyPct and chargeTrip() or "ok"
 end
 
+local function junkSlots(task) return task.trashJunk and loot.junk() or {} end
+local function countOf(set) local n = 0; for _ in pairs(set) do n = n + 1 end return n end
+
+-- Home, empty the inventory, charge, check the tools. Ends at the dock: the miner picks the nearest work from there.
 local function performHomeService(task, plan, passInfo, reason)
-  local savedPose = nav.getPose()
   if task.trashJunk then loot.dropJunk(true) end -- the chest gets useful items only
   addLog("Home: " .. reason)
   drawTelemetry(task, plan, passInfo, "TO HOME")
@@ -252,14 +261,15 @@ local function performHomeService(task, plan, passInfo, reason)
   job.trips = job.trips + 1; saveCheckpoint()
 
   drawTelemetry(task, plan, passInfo, "DUMPING")
-  local dumped, dumpSt = nav.dumpToChest(task.trashJunk and loot.fillerSlot or nil)
-  while dumpSt == "no_chest" and nav.usedSlots() > tools.slotCount() + (loot.fillerSlot and 1 or 0) do
+  local junk = junkSlots(task)
+  local dumped, dumpSt = nav.dumpToChest(junk)
+  while dumpSt == "no_chest" and nav.usedSlots() > tools.slotCount() + countOf(junk) do
     addLog("Chest missing!")
     drawTelemetry(task, plan, passInfo, "NO CHEST")
     if alarmModal("CHEST MISSING", { "No container on " .. string.upper(cfg.chestSide) .. " side.", "Place chest at Home, then RETRY." }, { "RETRY", "ABORT" }) == 2 then
       return "abort"
     end
-    dumped, dumpSt = nav.dumpToChest(task.trashJunk and loot.fillerSlot or nil)
+    dumped, dumpSt = nav.dumpToChest(junk)
   end
   loot.reset()
   addLog("Dumped " .. dumped .. " stacks"); sound.arrived()
@@ -317,10 +327,6 @@ local function performHomeService(task, plan, passInfo, reason)
   if lowUntil then sound.charged() else sound.back() end
   lowUntil = nil
   drawTelemetry(task, plan, passInfo, "RESUMING")
-  job.atHome = false
-  local ok, err = nav.goToWork(savedPose, plan, passInfo, navCtx(task), false, false)
-  if not ok then addLog("Back to work: " .. tostring(err)) end
-  nav.face(savedPose.dir)
   saveCheckpoint()
   return "ok"
 end
@@ -343,7 +349,6 @@ end
 
 local warnedBlind = false
 local STOP = { abort = "aborted", pause = "paused", stuck = "stuck" }
-local FAR, REACH = 130, 9 -- next blocks more than 13 moves away: look what is left below within 9 blocks first
 
 local function runTask(task)
   local det = tools.getMaxAoe()
@@ -351,14 +356,13 @@ local function runTask(task)
   local ctx = navCtx(task)
   local plan, passInfo = nil, nil
   local lastDraw, lastDurDug, stepCnt = 0, nav.blocksDug, 0
-  local eyes = nil
 
+  -- "moved" = everything is fine, but the robot is at the dock now
   local function service(reason)
     saveCheckpoint()
     local res = performHomeService(task, plan, passInfo, reason)
-    if eyes then eyes = nav.eyes() or eyes end -- the scanner module is loaded anew after a trip to the charger
     lastDraw = 0
-    return res
+    return res == "ok" and "moved" or res
   end
 
   -- Inventory / battery / tool check: "ok" or a stop code
@@ -380,11 +384,12 @@ local function runTask(task)
   end
 
   -- Everything that is not digging, throttled: polling keys costs a tick, so it runs every 3rd step (~2.5 s)
-  local function housekeeping()
+  local function housekeeping(tx, ty, tz)
     stepCnt = stepCnt + 1
+    job.laneIdx, job.stepIdx = miner.lane, miner.done
     if stepCnt % 8 == 0 then saveCheckpoint() end
     local now = computer.uptime()
-    if now - lastDraw >= 5 then drawTelemetry(task, plan, passInfo, "DIGGING"); lastDraw = now end
+    if now - lastDraw >= 5 then drawTelemetry(task, plan, passInfo, miner.state); lastDraw = now end
     if stepCnt % 3 == 0 then
       local key = ui.waitKey(0)
       local rc = popRemoteCmd()
@@ -393,14 +398,13 @@ local function runTask(task)
         elseif rc.cmd == "PAUSE" then key = "p"
         elseif rc.cmd == "ABORT" then key = "h"
         elseif rc.cmd == "SERVICE" then
-          local r = service("Remote dump")
-          if r ~= "ok" then return r end
+          return service("Remote dump")
         end
       end
       if key == "space" then key = enterHoldLoop(task, plan, passInfo) end
       if key == "p" or key == "h" then return key == "p" and "pause" or "abort" end
     end
-    return checkService()
+    return checkService(tx, ty, tz)
   end
 
   if nav.hasGeolyzer() and not nav.isCompassCalibrated() then
@@ -418,345 +422,37 @@ local function runTask(task)
     ui.modal("NO GEOLYZER", { nav.radarError and "Not enough memory to use the Geolyzer. Add a memory stick." or "Without a Geolyzer the robot cannot see blocks. It digs slower and leaves some mixed blocks." }, { "DIG ANYWAY" }, 10)
   end
 
-  nav.onLearn = function(info, kind)
+  tools.onLearn = function(info, kind)
     sound.learned()
     addLog((info.name:match(":(.+)$") or info.name) .. " -> " .. (kind == "soft" and "SHOVEL" or kind == "stone" and "HAMMER" or "one by one"))
   end
+  miner.init(tools, nav, loot, housekeeping, addLog)
 
-  local ahead = {} -- layer number -> map
+  -- Less than 3 blocks wide or high: hammer and excavator would cut into what stands around. Ask before doing that.
+  local size = tasks.computeBounds(task)
+  local narrow = size.maxX - size.minX < 2 or size.maxZ - size.minZ < 2 or tasks.isFlat(task) and not tasks.isPeeled(task) or tasks.resolveAoe(task, det) == 1
+  if narrow and not tools.canSingle("stone") and task.wider == nil then
+    if alarmModal("NO 1x1 PICKAXE", { "This area needs a normal pickaxe: 3x3 tools reach out of it.", "Put one into the robot, or let it dig wider." }, { "ABORT", "DIG WIDER" }, 60) == 1 then
+      tools.scanInventory()
+      if not tools.canSingle("stone") then return "aborted" end
+    else task.wider = true end
+  end
+  miner.wider = task.wider == true
+
   while true do
-    -- Fresh layer: cheapest serpentine from here. Interrupted layer: the very same serpentine (saved key).
-    local fresh = job.laneIdx == 0 and job.stepIdx == 0
-    local known = fresh and ahead[job.passIdx] or nil -- this layer was already seen while flying over it
-    plan = tasks.buildScanPlan(task, det, nav.pos.x, nav.pos.z, nav.dir, (not fresh or known) and job.planKey or nil)
+    miner.survey(task, det)
+    plan = tasks.buildScanPlan(task, det, nav.pos.x, nav.pos.z, nav.dir, job.laneIdx > 0 and job.planKey or nil)
     job.planKey = plan.key
     passInfo = tasks.planPass(task, job.passIdx, plan.aoe)
     curPlan, curPassInfo = plan, passInfo
     if not passInfo then addLog("Task complete"); return "done" end
-    if fresh then
-      addLog(string.format("P%d Y%d %d lanes%s", job.passIdx, passInfo.walkY, plan.laneCount, nav.eyes() and " GEO" or nav.hasGeolyzer() and "" or " BLIND"))
-      sound.note()
-    end
-    passInfo.deep = isQuarry -- a quarry may dig below the current layer while travelling
-    ctx.passIdx, ctx.baseY, job.baseY = job.passIdx + ((task.shift or 0) > 0 and 1 or 0), nil, nil -- (> 1: free way above this layer)
-    nav.setPass(plan, passInfo, up)
-    local final, stop = false, nil
-    local big = math.max(plan.bounds.maxX - plan.bounds.minX, plan.bounds.maxZ - plan.bounds.minZ) > 31
-    local partial = false -- some lane could not be finished: look at the layer again after the cleanup
-
-    -- Bedrock in the walking row: walk one row higher for the rest of the layer and make it the last one.
-    -- At most one row above the layer: that level is already open, so 3x3 swings down finish the bumpy floor.
-    local topY = passInfo.yMax + 1
-    local function walkAt(y)
-      if not isQuarry or y > topY or not nav.moveToY(y) then return false end
-      passInfo.walkY, passInfo.yMin, passInfo.yMax = y, y - 1, y + 1
-      nav.setPass(plan, passInfo, up, true)
-      final = true
-      return true
-    end
-    local function raise() return walkAt(passInfo.walkY + 1) end
-
-    eyes = nav.eyes()
-    if not eyes and job.mapped then job.laneIdx, job.stepIdx = 0, 0 end -- blind now: the lanes were not dug in order
-    job.mapped = eyes ~= nil
-
-    -- Dig one run: from cell (run.x, run.z) run.n moves in direction run.dir. Returns a stop code or nil.
-    local function digRun(run)
-      local dir, wide, s0, s1 = run.dir, run.wide, 0, run.n
-      local sdx, sdz = dir == 0 and 1 or dir == 2 and -1 or 0, dir == 1 and 1 or dir == 3 and -1 or 0
-      local tx, tz = run.x, run.z
-      local ok, err = true, nil
-      stop = checkService(tx, passInfo.walkY, tz)
-      if stop ~= "ok" then return STOP[stop] end
-      if nav.pos.y ~= passInfo.walkY or nav.atHome() then
-        drawTelemetry(task, plan, passInfo, "MOVING")
-        job.atHome = false
-        ok, err = nav.goToWork({ x = tx, y = passInfo.walkY, z = tz }, plan, passInfo, ctx, fresh, wide)
-        fresh = false
-        if not ok and err == "hard" and not up then -- an unbreakable block under the entry: go down a bit further along the lane
-          for s = 2, math.min(s1, 8), 2 do
-            local ex, ez = tx + sdx * s, tz + sdz * s
-            if nav.moveToY(math.min((task.startY or 0) - 1, passInfo.walkY + 3))
-              and nav.goToWork({ x = ex, y = passInfo.walkY, z = ez }, plan, passInfo, ctx, true, wide) then
-              ok = nav.goTo(tx, passInfo.walkY, tz)
-              if not ok and nav.goTo(ex, passInfo.walkY, ez) then ok, s0, partial = true, s, true end
-              if ok then break end
-            end
-          end
-        end
-        if not ok and err == "bedrock" and isQuarry then
-          -- Hit bedrock while going down: whatever is above it is the last layer
-          if not walkAt(math.max(nav.pos.y, passInfo.walkY)) then return "bottom" end
-          ok, err = nav.moveToXZ(tx, tz, plan.axis)
-          if ok and nav.pos.y ~= passInfo.walkY then ok = nav.moveToY(passInfo.walkY) or walkAt(nav.pos.y) end
-        end
-      else
-        -- Along the finished lane first, then dig sideways into the new one; the other way round if the lane is not free
-        local alongX = plan.axis == "x"
-        local legs = { alongX, not alongX }
-        if run.map and eyes.laneBlocked(run.map, alongX and tx or tz) then legs = { not alongX, alongX } end
-        for l = 1, 2 do
-          local onX = legs[l]
-          if ok and onX == alongX then
-            ok, err = nav.moveToXZ(onX and tx or nav.pos.x, onX and nav.pos.z or tz)
-            if ok then ok, err = nav.moveToY(passInfo.walkY) end
-            if err == "bedrock" and walkAt(math.max(nav.pos.y, passInfo.walkY + 1)) then ok = true end
-          end
-          while ok and onX ~= alongX and (onX and nav.pos.x ~= tx or not onX and nav.pos.z ~= tz) do
-            local d = onX and (tx > nav.pos.x and 0 or 2) or not onX and (tz > nav.pos.z and 1 or 3)
-            if not wide then nav.face(d); nav.work(d, false, passInfo, false) end
-            local left = onX and math.abs(tx - nav.pos.x) or math.abs(tz - nav.pos.z)
-            ok, err = nav.advance(d, wide, passInfo, left == 1, wide)
-            if not ok and err == "bedrock" and raise() then ok = true end
-            if not ok and err == "hard" then ok = nav.goTo(tx, passInfo.walkY, tz) end -- walk around it
-          end
-        end
-      end
-      if not ok and err == "hover_limit" then -- a deep cave: cross it low, climb behind it
-        if nav.moveToXZ(tx, tz) or nav.moveToXZ(tx, tz, "z") then ok = nav.moveToY(passInfo.walkY) end
-        if not ok and nav.pos.x == tx and nav.pos.z == tz then -- even the start of the lane hangs over the cave
-          local n, there = nav.cross(dir, s1 - s0, passInfo.walkY)
-          if there then ok, s0 = true, s0 + n end
-        end
-      end
-      if not ok then
-        addLog("Lane " .. run.i .. ": " .. tostring(err))
-        partial = true
-      end
-      if run.step then job.stepIdx = run.step + s0 end
-      stop = checkService()
-      if stop ~= "ok" then return STOP[stop] end
-      if not ok then
-        if run.map then eyes.checkRun(run.map, run, true) end -- not again; the cleanup tries what is left
-        return
-      end
-
-      local ahead = nav.work(dir, wide, passInfo, s0 == s1)
-      local s, crossed = s0, false
-      while s < s1 do
-        if ahead == "bedrock" and not raise() then break end
-        local n = 1
-        if ahead == "hard" then
-          -- Unbreakable but not bedrock (warded, too hard): climb over it, the lane goes on behind it
-          n, partial = 2, true
-          if s + 2 > s1 or not nav.hop(dir) then break end
-          ok, ahead = true, nav.work(dir, wide, passInfo, s + 2 == s1)
-        else
-          ok, ahead = nav.advance(dir, wide, passInfo, s + 1 == s1)
-          if not ok and ahead == "hover_limit" then
-            n, ok = nav.cross(dir, s1 - s, passInfo.walkY)
-            crossed = true
-            if ok then ahead = nav.work(dir, wide, passInfo, s + n == s1) end
-          end
-        end
-        if ok then
-          s = s + n
-          if run.step then job.stepIdx = run.step + s end
-          if run.map then eyes.passed(run.map, run, (sdx ~= 0 and nav.pos.x or nav.pos.z) - sdx - sdz) end
-          stop = housekeeping()
-          if stop ~= "ok" then return STOP[stop] end
-          if not run.map and nav.eyes() then return "eyes" end
-          if nav.pos.x ~= tx + sdx * s or nav.pos.z ~= tz + sdz * s or nav.pos.y ~= passInfo.walkY then
-            partial = true; break -- could not get back into this lane after a home trip
-          end
-        elseif ahead ~= "bedrock" and ahead ~= "hard" then
-          addLog("Blocked: " .. tostring(ahead)); partial = true; break
-        end
-      end
-      if run.map then
-        local here = sdx ~= 0 and nav.pos.x or nav.pos.z
-        -- In a big area the last look at the layer does not reach everything: there every run is checked when it is done
-        local clean = s == s1 and not partial and not crossed and s0 == 0 and not big
-        eyes.checkRun(run.map, run, true, clean, s < s1 and partial and not final and here or nil, not final)
-      end
-      -- Finish this run before turning into the next one: lane ends and the area's edges stay clean
-      if not final and nav.leftCount() > 0 then
-        local p = nav.getPose()
-        local _, st = nav.cleanLeftovers(wide, nil, housekeeping, 1)
-        if st ~= "ok" then return STOP[st] end
-        if not run.map then nav.goTo(p.x, p.y, p.z) end
-      end
-    end
-
-    -- Fly to a place from where more of the layer can be seen. Returns a stop code or nil.
-    local function scout(map, run)
-      -- Right above the place but far too high (at the dock of a deep pit): go down there first
-      if nav.pos.x == run.x and nav.pos.z == run.z and math.abs(nav.pos.y - passInfo.walkY) <= 3 then eyes.giveUp(map, run) return end
-      stop = checkService(run.x, passInfo.walkY, run.z)
-      if stop ~= "ok" then return STOP[stop] end
-      drawTelemetry(task, plan, passInfo, "SCOUTING"); lastDraw = computer.uptime()
-      job.atHome = false
-      if not nav.goToWork({ x = run.x, y = passInfo.walkY, z = run.z }, plan, passInfo, ctx, false, false)
-        and (nav.pos.x ~= run.x or nav.pos.z ~= run.z or map.noWay) then eyes.giveUp(map, run)
-      elseif nav.pos.y ~= passInfo.walkY then map.noWay = true end
-      fresh = false
-      stop = housekeeping()
-      if stop ~= "ok" then return STOP[stop] end
-    end
-
-    -- With eyes: nearest blocks first, and everything around and below before leaving for a distant place.
-    -- depth = how many layers below the current one this is, box = the part of that layer to dig
-    local function digMapped(map, box, depth)
-      local y = passInfo.walkY
-      local lookedAt = nil
-      while true do
-        if passInfo.walkY ~= y then map.yMin, map.yMax, y = passInfo.yMin, passInfo.yMax, passInfo.walkY end -- raised over bedrock
-        eyes.look(map, box)
-        stop = checkService() -- looking around costs energy too
-        if stop ~= "ok" then return STOP[stop] end
-        if depth == 0 then nav.map = map end
-        local run = eyes.nextRun(map, box)
-        local here = math.floor(nav.pos.x / 8) .. ":" .. math.floor(nav.pos.z / 8)
-        if (not run or run.cost > FAR) and not up and not final and depth < (cfg.hasHoverUpgrade and 8 or 2) and here ~= lookedAt
-          and not nav.atHome() and nav.pos.y <= y + 1 then
-          lookedAt = here
-          local sub = tasks.planPass(task, job.passIdx + depth + 1, plan.aoe)
-          if sub then
-            local along, across = nav.pos.x, nav.pos.z
-            if plan.axis == "z" then along, across = across, along end
-            local near = { u0 = along - REACH, u1 = along + REACH, v0 = across - REACH, v1 = across + REACH }
-            local below = ahead[job.passIdx + depth + 1] or eyes.newMap(plan, sub.yMin, sub.yMax)
-            eyes.look(below, near)
-            local fill = eyes.fill(below, near)
-            if fill > 0 and fill < 0.4 then -- a mound, not the ground
-              local base, baseTop = passInfo, topY
-              sub.deep = isQuarry
-              passInfo, curPassInfo, topY = sub, sub, sub.yMax + 1
-              ctx.baseY = ctx.baseY or base.walkY
-              job.baseY = ctx.baseY
-              nav.setPass(plan, sub, up)
-              local r = digMapped(below, near, depth + 1)
-              passInfo, curPassInfo, topY, final = base, base, baseTop, false
-              if depth == 0 then ctx.baseY, job.baseY = nil, nil end
-              nav.setPass(plan, base, up)
-              nav.moveToY(base.walkY) -- back up first: next to the pile there may be solid ground
-              if r and r ~= "bottom" then return r end
-              run = eyes.nextRun(map, box)
-            end
-          end
-        end
-        if not run and not eyes.again(map) then return end
-        if not run then os.sleep(0) -- failed runs are back: choose again
-        elseif run.look then
-          local r = scout(map, run)
-          if r then return r end
-        elseif run.cost < 40 + run.i * 3 and run.n > 6 or not eyes.checkRun(map, run) then -- a long run right here was just looked at
-          run.map = map
-          if depth == 0 then -- progress = the lanes that are really finished, plus the current one if it is next in line
-            local seg = plan.segments[run.i]
-            job.laneIdx, job.stepIdx = eyes.firstOpen(map) - 1, 0
-            if job.laneIdx == run.i - 1 and run.dir == seg.dir then run.step = math.abs(run.x - seg.x1) + math.abs(run.z - seg.z1) end
-          end
-          local before = partial
-          partial = false
-          local r = digRun(run)
-          if r then return r end
-          if partial then eyes.fail(map, run) end
-          partial = partial or before
-        end
-      end
-    end
-
-    if not eyes then
-      for sg = job.laneIdx, plan.segCount - 1 do
-        local seg = plan.segments[sg + 1]
-        local s0 = (sg == job.laneIdx) and job.stepIdx or 0
-        local x, z, dir = tasks.segCellXZ(plan, sg, s0)
-        job.laneIdx, job.stepIdx = sg, s0
-        local r = digRun({ x = x, z = z, dir = dir, n = seg.steps - 1 - s0, wide = seg.wide, i = sg + 1, step = s0 })
-        if r == "bottom" then addLog("Bedrock reached"); return "done" end
-        if r and r ~= "eyes" then return r end
-        eyes = nav.eyes() -- the first dug block shows the scanner its direction: use the map from here on
-        if eyes then job.mapped = true; break end
-      end
-    end
-    ahead[job.passIdx], nav.map = nil, nil
-    local map = eyes and (known or eyes.newMap(plan, passInfo.yMin, passInfo.yMax))
-    local again, shift = false, 0
-    if map then
-      local first = not task.shift and not up and passInfo.aoe3 and job.laneIdx == 0
-      if first then map.high = map.high or { {}, {} } end
-      eyes.look(map)
-      -- The ground may start lower than the dock. The layers begin at its real top, so that the robot stands in the
-      -- middle of the wall instead of in front of the air above it. Decided once, in the first layer with ground; a big
-      -- area is looked at completely for that.
-      if first and map.count > 0 then
-        local most = isQuarry and 2 or math.min(2, passInfo.yMin - passInfo.taskYMin)
-        while map.unseen > 0 and eyes.emptyRows(map, most) > 0 do
-          local r = scout(map, eyes.nextRun(map, nil, true))
-          if r then return r end
-          eyes.look(map)
-        end
-        shift = eyes.emptyRows(map, most)
-        if shift > 0 then
-          addLog("Ground starts " .. shift .. " lower")
-          again = true
-        elseif eyes.isGround(map) then task.shift = 0 end -- (only air so far: decide in the next layer)
-      end
-      if not again then map.high = nil end
-    end
-    if map and not again then
-      if map.unseen > 0 and map.count < map.seen * 0.35 and not next(ahead) then -- wide and mostly air: look at the next layers on the same flight
-        map = eyes.newMap(plan, passInfo.yMin, passInfo.yMax)
-        map.ahead = {}
-        for i = 1, 3 do
-          local p = tasks.planPass(task, job.passIdx + i, plan.aoe)
-          if p then
-            local m = eyes.newMap(plan, p.yMin, p.yMax)
-            if not task.shift and not up then m.high = { {}, {} } end
-            map.ahead[i], ahead[job.passIdx + i] = m, m
-          end
-        end
-        eyes.look(map)
-      end
-      -- just a few blocks and all of them in sight: the cleanup takes them one by one
-      if not (map.unseen == 0 and map.count <= math.min(24, map.seen / 4) and eyes.checkLayer(map)) then
-        local r = digMapped(map, nil, 0)
-        if r == "bottom" then addLog("Bedrock reached"); return "done" end
-        if r then return r end
-      end
-    end
-    fresh = false
-
-    if again then -- take the few blocks above the ground, then start over with the lower layers
-      local lift = passInfo.yMax - shift + 1
-      passInfo.yMin = lift
-      nav.setPass(plan, passInfo, up)
-      eyes.markHigh(map, shift)
-      if nav.leftCount() > 0 then
-        job.atHome = false
-        local _, st = nav.cleanLeftovers(false, nil, housekeeping, 1)
-        if st ~= "ok" then return STOP[st] end
-      end
-      -- Plan all layers again from the real top of the ground (only now: after a power cut in between it is decided again)
-      task.shift = math.floor(task.startY or 0) - lift
-      job.passIdx, ahead = 1, {}
-    else
-
-    -- Leftovers (other material, cave edges). The bumpy bedrock floor is best effort: 3+ blocks per swing only.
-    -- Every layer is scanned once more when its lanes are done, so nothing is taken for granted.
-    for _ = 1, 3 do
-      if not final and map then
-        for _ = 1, 3 do
-          local _, low = eyes.checkLayer(map)
-          if not low then break end
-          stop = checkService()
-          if stop ~= "ok" then return STOP[stop] end
-        end
-      end
-      if nav.leftCount() == 0 then break end
-      drawTelemetry(task, plan, passInfo, "CLEANUP")
-      if nav.atHome() then nav.moveToY(passInfo.walkY) end
-      job.atHome = false
-      local n, st = nav.cleanLeftovers(plan.aoe == 3 and passInfo.aoe3, addLog, housekeeping, final and 3 or 1)
-      if st ~= "ok" then return STOP[st] end
-      if n > 0 then addLog("Cleaned " .. n) end
-      if final or (n == 0 and not partial) then break end
-    end
-
-    if final then addLog("Bedrock reached"); return "done" end
-    job.passIdx = job.passIdx + 1; job.laneIdx = 0; job.stepIdx = 0
-    end
+    addLog(string.format("P%d Y%d %d lanes%s", job.passIdx, passInfo.walkY, plan.laneCount, nav.eyes() and " GEO" or " BLIND"))
+    sound.note()
+    local r = miner.dig(passInfo, plan, navCtx(task), isQuarry)
+    passInfo = miner.layer() or passInfo -- (one row higher over bedrock)
+    if STOP[r] then return STOP[r] end
+    if r == "bottom" then addLog("Bedrock reached"); return "done" end
+    if r == "ok" then job.passIdx, job.laneIdx, job.stepIdx = job.passIdx + 1, 0, 0 end -- else: once more, after a trip to the charger
     saveCheckpoint(); computer.freeMemory(); os.sleep(0)
   end
 end
@@ -845,7 +541,7 @@ local function runQueue(isFresh)
   job.passIdx = math.max(2, job.passIdx)
   local home = goHome(lastTask, curPlan or tasks.buildScanPlan(lastTask, tools.getMaxAoe()))
   nav.releaseRadar()
-  if home then nav.dumpToChest(lastTask.trashJunk and loot.fillerSlot or nil); loot.reset(); clearCheckpoint() end
+  if home then nav.dumpToChest(junkSlots(lastTask)); loot.reset(); clearCheckpoint() end
   curPlan, curPassInfo = nil, nil; sendTelem("COMPLETE", true); sound.complete()
   ui.modal("TASKS COMPLETE", { "Cleared: " .. nav.blocksDug, "Trips: " .. job.trips }, { "OK" }, 6)
   sendTelem("IDLE", true)
@@ -1027,8 +723,9 @@ local function main()
   sound.enabled = (cfg.soundEnabled ~= false)
   ui.keySound = sound.key
   ui.setBuildLabel(getLocalVersionLabel())
-  tools.init(); nav.init(cfg, tools)
+  tools.init(); tools.setMinDurability(cfg.minToolDurability); nav.init(cfg, tools)
   loot.init(cfg, tools, function(name) addLog("Kept unknown: " .. name); sound.note() end)
+  nav.onPlace = loot.used
   chargerHooks = {
     log = addLog, save = saveCheckpoint, popCmd = popRemoteCmd,
     draw = function(st)
