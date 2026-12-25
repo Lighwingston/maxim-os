@@ -6,11 +6,15 @@
 --   Shift (sneaky) is taken back before the block breaks: it only gives 1x1 when the block breaks at once (speed >= 30 x hardness)
 --   swing: hardness*1.5/toolSpeed seconds of the CENTRE block only = floor(t*20)+2 ticks
 --   3x3 only when the centre's MATERIAL suits the tool (CoFH ignores harvestTool for that) and not sneaking;
+--   a block that breaks at once is broken inside the click, while the fake player still stands in the middle of the robot
+--   and looks south (OpenComputers never turns its head): a swing to the east or west then cuts the north-south plane, a
+--   slice that contains the robot's own way instead of the wall in front of it (P.speed = tool speed, e.g. Efficiency)
 --   neighbours need a matching tool class or material and at least 1/8 of the centre's break speed.
 local P = ...            -- params table supplied by digger_sim.py
 local S = { ticks = 0, moves = 0, blockedMoves = 0, turns = 0, swings = 0, airSwings = 0, dug = 0, calls = 0,
             outOfBounds = 0, wrongTool = 0, homeTrips = 0, log = {}, lost = 0, hoverFail = 0, scans = 0, equips = 0 }
 local OWN = nil -- blocks the robot placed itself (bridges, pillars)
+local PROF, PCAT, CPU = nil, nil, nil
 local MAX_TICKS = P.maxTicks or 4000000
 
 -------------------------------------------------------------------------------
@@ -184,8 +188,14 @@ local TOOLS = {
   shovel    = { name = "minecraft:diamond_shovel", label = "Diamond Shovel", speed = 8, dig = { shovel = true }, mats = { ground = true } },
   pickaxe   = { name = "minecraft:diamond_pickaxe", label = "Diamond Pickaxe", speed = 8, dig = { pickaxe = true }, mats = { rock = true } },
 }
-local equipped = TOOLS[P.tools[1]]
-for i = 2, #P.tools do slots[i - 1] = { tool = TOOLS[P.tools[i]], n = 1 } end
+if P.wear then TOOLS.excavator.damage = 2200 end
+if P.speed then for _, t in pairs(TOOLS) do t.speed = P.speed end end
+local equipped = nil
+local function giveTools()
+  equipped = TOOLS[P.tools[1]]
+  for i = 2, #P.tools do slots[i - 1] = { tool = TOOLS[P.tools[i]], n = 1 } end
+end
+if not P.lateTools then giveTools() end -- lateTools: they are put in when the program already runs
 
 local tripAt
 S.eMove, S.eTurn, S.eScan, S.eAnalyze, S.eIdle, S.eUsed = 0, 0, 0, 0, 0, 0
@@ -194,6 +204,23 @@ local function use(what, e) energy = energy - e; S[what] = S[what] + e; S.eUsed 
 local function tick(n, rate)
   if P.crashTrip and tripAt and not S.rebooted and S.ticks >= tripAt + P.crashTrip then P.crashAt = 0 end
   S.ticks = S.ticks + n
+  if P.cpu then -- how much does the program think between two calls? In 1000 Lua instructions
+    if not CPU then CPU = { 0, 0, 0 }; debug.sethook(function() CPU[1] = CPU[1] + 1; CPU[2] = CPU[2] + 1; if CPU[1] == 300 then S.slowest = debug.traceback("", 2):sub(1, 700) end end, "", 1000) end
+    if CPU[1] >= 100 then CPU[3] = CPU[3] + 1 end
+    S.cpuMax = math.max(S.cpuMax or 0, CPU[1]); S.cpu = CPU[2]; S.cpuLong = CPU[3]; CPU[1] = 0
+  end
+  if P.profile then -- where does the time go? component call + the line of the digger that made it
+    local what, where = "?", nil
+    for lv = 2, 14 do
+      local i = debug.getinfo(lv, "Sln")
+      if not i then break end
+      if i.short_src:find("sim") then if i.name and i.name ~= "call" then what = i.name end
+      elseif not where and i.currentline > 0 then where = i.short_src:gsub('[%[%]"]', ""):gsub("string ", "") .. ":" .. i.currentline end
+    end
+    local k2 = what .. " " .. tostring(where)
+    PROF = PROF or {}; PROF[k2] = (PROF[k2] or 0) + n
+    PCAT = PCAT or {}; PCAT[what] = (PCAT[what] or 0) + n
+  end
   if S.crashed or (P.crashAt and not S.rebooted and S.ticks >= P.crashAt) then S.cutWhileRefused = S.cutWhileRefused or S.refusing; S.crashed = true; error("SIM: power cut", 0) end
   use("eIdle", 0.25 * n * (rate or 1))
   local off = math.abs(R.x - (CH and CH[1] or 0)) + math.abs(R.y - (CH and CH[2] or 0)) + math.abs(R.z - (CH and CH[3] or 0))
@@ -255,14 +282,53 @@ local function store(item)
   end
   S.lost = S.lost + 1
 end
+-- Things lying around: { x, y, z (exact), item, n, born }. P.back = "merge": a new drop swallows what lies closer than
+-- 0.75 blocks (up to P.stackMax per stack) and the robot picks up the new one. P.back = "all": everything within 2 blocks.
+local ground = {}
+local function throw(item, n, side)
+  local dx, dy, dz = offs(side)
+  ground[#ground + 1] = { x = R.x + 0.5 + dx * 0.9 + rnd() * 0.1, y = R.y + 0.5 + dy * 0.75, z = R.z + 0.5 + dz * 0.9 + rnd() * 0.1, item = item, n = n, born = S.ticks }
+end
+local function settle(g) -- it falls to the ground
+  while g.y > -depth - 5 and passable(get(math.floor(g.x), math.floor(g.y) - 1, math.floor(g.z))) do g.y = g.y - 1 end
+  g.y = math.floor(g.y) + 0.1
+end
+local function pick(item, x, y, z)
+  if not P.back then return end
+  local px, py, pz, room = x + 0.25 + rnd() * 0.5, y + 0.25 + rnd() * 0.5, z + 0.25 + rnd() * 0.5, (P.stackMax or 64) - 1
+  for i = #ground, 1, -1 do
+    local g = ground[i]
+    if S.ticks - g.born > 6000 then table.remove(ground, i)
+    elseif S.ticks - g.born >= 20 then
+      settle(g)
+      local n = 0
+      if P.back == "all" then if math.abs(g.x - R.x - 0.5) < 2.6 and math.abs(g.y - R.y - 0.5) < 2.6 and math.abs(g.z - R.z - 0.5) < 2.6 then n = g.n end
+      elseif g.item == item and g.n < (P.stackMax or 64) and room > 0 and math.abs(g.x - px) < 0.75 and math.abs(g.y - py) < 0.75 and math.abs(g.z - pz) < 0.75 then n = math.min(room, g.n); room = room - n end
+      if n > 0 then
+        for _ = 1, n do local l = S.lost; store(g.item); if S.lost > l then S.lost = l; n = n - 1 end end -- (a full robot leaves it there)
+        S.cameBack = (S.cameBack or 0) + n
+        g.n = g.n - n
+        if g.n <= 0 then table.remove(ground, i) end
+      end
+    end
+  end
+end
 local function breakAt(x, y, z)
   local k = get(x, y, z)
   if x < b.minX or x > b.maxX or z < b.minZ or z > b.maxZ or y < P.yMin or y > P.yMax then
     local shaft = y < 0 and y > P.yMax and math.abs(x) <= 2 and math.abs(z) <= 2 and x >= b.minX and x <= b.maxX and z >= b.minZ and z <= b.maxZ -- 3x3 way down from the dock
-    if not shaft and not (x == 0 and z == 0 and y < 0 and y > P.yMax) then S.outOfBounds = S.outOfBounds + 1 end
+    if not shaft and not (x == 0 and z == 0 and y < 0 and y > P.yMax) then
+      S.outOfBounds = S.outOfBounds + 1
+      for lv = 3, 14 do local i = debug.getinfo(lv, "n"); if i and i.name == "walkHome" then S.oobHome = (S.oobHome or 0) + 1; break end end
+      if S.outOfBounds <= 3 then -- who did that?
+        local w = {}
+        for lv = 3, 12 do local i = debug.getinfo(lv, "Sl"); if i and i.currentline > 0 and not i.short_src:find("sim") then w[#w + 1] = i.short_src:gsub('[%[%]"]', ""):gsub("string ", "") .. ":" .. i.currentline end end
+        S.oob = (S.oob or "") .. string.format(" %s at %d,%d,%d from %d,%d,%d dir %d (%s)", k, x, y, z, R.x, R.y, R.z, R.d, table.concat(w, " "))
+      end
+    end
   end
   set(x, y, z, false); S.dug = S.dug + 1; energy = energy - 0.05; S.eUsed = S.eUsed + 0.05
-  if BLOCKS[k].drop ~= false then store(BLOCKS[k].drop or BLOCKS[k].name) end
+  if BLOCKS[k].drop ~= false then store(BLOCKS[k].drop or BLOCKS[k].name); pick(BLOCKS[k].drop or BLOCKS[k].name, x, y, z) end
 end
 local function digSpeed(bl) return equipped and equipped.mats[bl.mat] and equipped.speed or 1 end
 local function effective(bl) return equipped ~= nil and equipped.mats[bl.mat] == true and (bl.lvl or 0) <= 3 end
@@ -289,7 +355,8 @@ function comp.swing(side, _, sneaky)
   end
   if P.wear and equipped == TOOLS.excavator then equipped.damage = math.min(3000, (equipped.damage or 100) + P.wear) end
   S.swings = S.swings + 1
-  if side == 3 and matches and equipped.aoe and not sneaky and dy == 0 then -- would standing one block over have hit more of this wall?
+  local turned = dy == 0 and digSpeed(bl) >= 30 * bl.h * (wet and 5 or 1) and (R.d + (P.yaw or 0)) % 2 == 0
+  if side == 3 and matches and equipped.aoe and not sneaky and not turned then -- would standing one block over have hit more of this wall?
     local function plane(oy, oc)
       local n = 0
       for a = -1, 1 do for c = -1, 1 do
@@ -310,11 +377,12 @@ function comp.swing(side, _, sneaky)
     if digSpeed(bl) < 30 * bl.h then sneaky = false end -- too slow to break at once: Shift is already released
   end
   tick(math.floor(t * 20) + 2, 0.4)
+  if turned and matches and equipped.aoe and not sneaky then S.turned = (S.turned or 0) + 1 end
   if matches and equipped.aoe and not sneaky then
     local ref = digSpeed(bl) / bl.h
     for a = -1, 1 do for c = -1, 1 do
       local ox, oy, oz
-      if dy ~= 0 then ox, oy, oz = a, 0, c elseif dx ~= 0 then ox, oy, oz = 0, a, c else ox, oy, oz = a, c, 0 end
+      if dy ~= 0 then ox, oy, oz = a, 0, c elseif (dx ~= 0) ~= turned then ox, oy, oz = 0, a, c else ox, oy, oz = a, c, 0 end
       if a ~= 0 or c ~= 0 then
         local k2 = get(x + ox, y + oy, z + oz)
         if k2 and not passable(k2) then
@@ -349,13 +417,15 @@ function comp.space(s) return 64 - comp.count(s) end
 function comp.select(s) call(); if s then R.sel = s end; return R.sel end
 function comp.inventorySize() call(); return P.slots end
 function comp.durability() call(); if not equipped then return nil, "no tool equipped" end; return equipped.damage and 1 - equipped.damage / 3000 or 0.9 end
-function comp.drop()
+function comp.drop(side)
   local st = slots[R.sel]
   if st and not st.tool then
     slots[R.sel] = nil
-    local home, good = R.x == 0 and R.y == 0 and R.z == 0, USEFUL[st.item]
+    local home, good = R.x == 0 and R.y == 0 and R.z == 0 and side == 3 and R.d == 2, USEFUL[st.item] -- (the chest is behind the dock)
     local f = home and (good and "chestUseful" or st.item == "modgeo:oil_bed" and "chestUnknown" or "chestJunk") or (good and "thrownUseful" or "thrownJunk")
+    if P.noThrow and not home then S.refused = (S.refused or 0) + 1; slots[R.sel] = st; tick(12); return true end -- a server that forbids it gives the items back
     S[f] = (S[f] or 0) + st.n
+    if not home then S.thrown = (S.thrown or 0) + 1; throw(st.item, st.n, side) end
     tick(12); return true
   end
   tick(1); return false
@@ -368,7 +438,7 @@ local robot = {
   swing = function(f, s) return comp.swing(3, f, s) end, swingUp = function(f, s) return comp.swing(1, f, s) end, swingDown = function(f, s) return comp.swing(0, f, s) end,
   forward = function() return comp.move(3) end, back = function() return comp.move(2) end, up = function() return comp.move(1) end, down = function() return comp.move(0) end,
   turnLeft = function() return comp.turn(false) end, turnRight = function() return comp.turn(true) end,
-  drop = comp.drop, dropUp = comp.drop, dropDown = comp.drop, placeDown = function() return comp.place(0) end, placeUp = function() return comp.place(1) end, place = function() return comp.place(3) end,
+  drop = function() return comp.drop(3) end, dropUp = function() return comp.drop(1) end, dropDown = function() return comp.drop(0) end, placeDown = function() return comp.place(0) end, placeUp = function() return comp.place(1) end, place = function() return comp.place(3) end,
 }
 
 local yaw = P.yaw or 0
@@ -418,7 +488,11 @@ local ic = {
     call()
     local st = slots[s or R.sel]
     if not st then return nil end
-    if st.tool then return { name = st.tool.name, label = st.tool.label, size = 1, damage = st.tool.damage or 100, maxDamage = 3000 } end
+    if st.tool then
+      local lvl = P.speed and not P.plain and math.floor(math.sqrt(math.max(0, P.speed - 9)) + 0.5) or 0 -- diamond 8 + level^2 + 1
+      return { name = st.tool.name, label = st.tool.label, size = 1, damage = st.tool.damage or 100, maxDamage = 3000,
+        enchantments = lvl > 0 and { { name = "enchantment.unbreaking", label = "Unbreaking III", level = 3 }, { name = "enchantment.digging", label = "Efficiency", level = lvl } } or nil }
+    end
     return { name = st.item, label = st.item, size = st.n, damage = 0, maxDamage = 0 }
   end,
   getInventorySize = function() call(); return 54 end,
@@ -483,7 +557,8 @@ local finished, resumed = false, false
 function ui.modal(title, lines)
   S.log[#S.log + 1] = "[modal] " .. title .. " " .. table.concat(lines or {}, " / ")
   if title == "JOB ABORTED" or title == "TASKS COMPLETE" then finished = true end
-  if title == "NO 1x1 PICKAXE" then S.asked = true; return P.wider and 2 or 1 end
+  if title == "RESUME TASK" and P.lateTools and not equipped then giveTools() end
+  if title:find("PICKAXE") or title:find("TOOL") and P.lateTools then S.asked = true; return P.wider and 2 or 1 end
   if title == "TOOL ALERT" and P.wear then TOOLS.excavator.damage = nil; S.newTools = (S.newTools or 0) + 1; return 1 end
   if title == "RETURN BLOCKED" or title == "CHEST MISSING" or title == "TOOL ALERT" or title == "NO ROUTE TO CHARGER" or title == "CHEST FULL" then return 2 end
   return 1
@@ -591,6 +666,11 @@ S.noStone = true -- nothing on board that could be put into the middle of a ston
 for i = 1, P.slots do
   local st = slots[i]
   if st and (st.item == "minecraft:cobblestone" or st.item == "minecraft:netherrack" or st.item == "granite") then S.noStone = false end
+end
+if P.profile then
+  local function top(t, m) local o = {}; for k2, n in pairs(t) do o[#o + 1] = { k2, n } end; table.sort(o, function(a, c) return a[2] > c[2] end)
+    local s = {}; for i = 1, math.min(m, #o) do s[i] = string.format("%5.1f%% %s", o[i][2] / S.ticks * 100, o[i][1]) end return table.concat(s, "\n") end
+  S.prof, S.pcat = top(PROF, 45), top(PCAT, 20)
 end
 S.poseOk = (nv.pos.x == R.x and nv.pos.y == R.y and nv.pos.z == R.z and nv.dir == R.d)
 S.home = (R.x == 0 and R.y == 0 and R.z == 0)

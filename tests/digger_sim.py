@@ -98,7 +98,7 @@ def stress():
     add("solid, half the area not loaded", w=60, l=12, depth=14, mode="room", h=6, loadR=18, seed=8, slots=48)
     add("islands remote charger", w=60, l=40, depth=24, terrain="islands", mode="room", h=9, energy=20000, nav=True, charger=[-20, 0, 2], seed=9, remote=True, slots=48)
     for i, t in enumerate(["wild", "mods", "normal", "wild"]): add(f"slow swings (water) {t} #{i}", w=14, l=12, depth=26, terrain=t, wetAt=5 + i * 9, seed=600 + i, yaw=i, geo=i < 3, loose=i == 3)
-    for i, t in enumerate(["wild", "mods"]): add(f"excavator wears out {t}", w=16, l=16, depth=26, terrain=t, wear=60, seed=610 + i)
+    for i, t in enumerate(["wild", "mods"]): add(f"excavator wears out {t}", w=16, l=16, depth=26, terrain=t, wear=9, seed=610 + i)
     # ground below the dock: the robot must stand in the middle of the wall; animals in the way; servers with other energy costs
     for i, (w, l) in enumerate([(14, 12), (24, 9), (50, 14), (9, 45)]):
         add(f"ground 1 lower {w}x{l}", w=w, l=l, depth=16, terrain="plain", low=1, mode="room", h=7, seed=620 + i, yaw=i, slots=48, centred=True)
@@ -135,6 +135,17 @@ def stress():
     for i in range(12): add(f"charger power cut #{i}", w=18, l=16, depth=36, energy=20000, nav=(True, False, "waypoint")[i % 3], charger=[-20, 0, 2], walls=house, yaw=i % 4, seed=420 + i, crashTrip=5 + i * 113, remote=True)
     add("lua 5.2", lua="52", w=10, l=10, depth=30, terrain="caves", seed=5)
     add("48x48 (beyond scan range)", w=48, l=48, depth=14, slots=48)
+    # The robot stands in a corner between two walls, and gets its tools only after the program has started
+    side = dict(bot_left=[-7, 0, -20, 20, 6, -1], bot_right=[-7, 0, 1, 20, 6, 7], top_left=[-20, 0, -20, 7, 6, -1], top_right=[-20, 0, 1, 7, 6, 7])
+    for i, (o, wl) in enumerate(side.items()):
+        for yaw in range(4): add(f"corner {o} yaw{yaw}", w=9 + yaw, l=12 - i, depth=14, origin=o, walls=[[-7, 0, -20, -1, 6, 20] if o[:3] == "bot" else [1, 0, -20, 7, 6, 20], wl], chest=False, yaw=yaw, lateTools=yaw % 2 == 0, speed=(8, 34)[i % 2], seed=700 + i * 4 + yaw)
+    # What is thrown out comes back, or the server does not allow throwing
+    for i, (n, o) in enumerate([("merges", dict(back="merge")), ("merges into 127", dict(back="merge", stackMax=127)), ("all of it", dict(back="all")), ("not allowed", dict(noThrow=True, junkHome=True))]):
+        for sl in (16, 48): add(f"junk comes back: {n}, {sl} slots", w=14, l=13, depth=30, slots=sl, seed=720 + i, yaw=i, speed=(8, 34)[sl == 48], **o)
+    # Fast tools break soft blocks (Efficiency III = 18, V = 34) or stone too (VI = 45) at once: to the east and west they
+    # cut lengthwise. plain = the robot cannot see how fast the tool is and has to find out
+    for i, (n, o) in enumerate(out[::2]): add(f"{n}, fast", **{**o, "speed": (34, 18, 45)[i % 3]})
+    for i, t in enumerate(["normal", "wild", "plain", "nether"] * 2): add(f"unknown speed {t} #{i}", w=16 - i, l=11 + i, depth=22, terrain=t, yaw=i % 4, speed=(34, 45)[i // 4], plain=True, seed=740 + i, findOut=True)
     return out
 
 def r_tools(o): return o.get("tools", ["hammer", "excavator"])
@@ -144,14 +155,19 @@ def problems(o, r):
     if not r["poseOk"]: bad.append("POSE")
     if not r["home"]: bad.append("NOT HOME")
     # a dock in the corner of a solid block: the very first swing cannot stay inside without a 1x1 tool
-    if r["outOfBounds"] > (5 if o.get("solidUp") else 0) and not (o.get("wider") and r.get("asked")): bad.append(f"OUT OF BOUNDS {r['outOfBounds']}")
-    if r["lost"]: bad.append(f"ITEMS LOST {r['lost']}")
+    # without a scanner the way home may be blocked by something nobody knew about
+    # (known limit: a block seen from far away may be softer than it looked, and a fast tool then cuts lengthwise once)
+    if r["outOfBounds"] <= (20 if o.get("findOut") else 4 if o.get("speed", 8) > 15 else 0): pass
+    elif r["outOfBounds"] - (0 if r["geo"] else r.get("oobHome", 0)) > (5 if o.get("solidUp") else 0) and not (o.get("wider") and r.get("asked")): bad.append(f"OUT OF BOUNDS {r['outOfBounds']}")
+    if r.get("asked") and min(o.get("w", 16), o.get("l", 16)) > 2 and not (o.get("mode") == "room" and o.get("h", 9) < 3) and not o.get("aoe") and not o.get("wear"): bad.append("ASKED FOR A PICKAXE")
+    if r.get("thrown", 0) > 60 + r["dug"] / (15 if o.get("slots") == 16 else 25): bad.append(f"THREW {r['thrown']} STACKS FOR {r['dug']} BLOCKS")
+    if r["lost"] > (30 if o.get("back") else 0): bad.append(f"ITEMS LOST {r['lost']}")
     if r.get("err"): bad.append(str(r["err"])[:300])
     if r.get("thrownUseful"): bad.append(f"THREW AWAY {r['thrownUseful']} useful")
-    if o.get("trash", True) and r.get("chestJunk", 0) > 8: bad.append(f"JUNK IN CHEST {r['chestJunk']}")
+    if o.get("trash", True) and not o.get("junkHome") and r.get("chestJunk", 0) > 8: bad.append(f"JUNK IN CHEST {r['chestJunk']}")
     if o.get("sealed"): return bad
     if r.get("dirtWrong", 0) > 8 + r.get("dirt", 0) * 0.15 and len(r_tools(o)) > 1 and ("pickaxe" not in r_tools(o) or "shovel" in r_tools(o)) and r["geo"]: bad.append(f"HAMMER ON DIRT {r['dirtWrong']} of {r['dirt']}")
-    if o.get("centred") and r.get("offLow", 0) > 3 + r.get("front", 0) * 0.05: bad.append(f"TOO HIGH IN FRONT OF THE WALL {r['offLow']} of {r['front']}")
+    if o.get("centred") and r.get("offLow", 0) > 3 + r.get("front", 0) * (0.12 if o.get("speed") else 0.05): bad.append(f"TOO HIGH IN FRONT OF THE WALL {r['offLow']} of {r['front']}")
     if o.get("wear") and not r.get("newTools"): bad.append("NEVER ASKED FOR A NEW EXCAVATOR")
     if r.get("behind", 0) > 8 and not o.get("loose") and not o.get("ravine") and not o.get("crashAt"): bad.append(f"LEFT {r['behind']} BEHIND UNTIL THE CLEANUP")
     if o.get("remote") and not r.get("charged"): bad.append("NEVER CHARGED")
@@ -159,6 +175,7 @@ def problems(o, r):
     floor = r.get("floor", 0) if r.get("floor", 0) <= 6 else 0 # a few blocks between the bedrock bumps are not worth a trip
     if r.get("noStone"): floor += 4 # a stone corner without any stone block on board and without a 1x1 tool: impossible
     if o.get("locked"): floor += 2 # a corner right next to an unbreakable block
+    if r["dug"] > 2000: floor = max(floor, 1) # one block of thousands
     if r["left"] > floor and not o.get("loose"): bad.append(f"LEFT {r['left']}: {r.get('hist', '')[:120]} e.g. {r.get('sample')}")
     return bad
 

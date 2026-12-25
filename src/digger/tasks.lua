@@ -163,24 +163,27 @@ local function buildSerpentine(b, aoe, key)
 end
 
 -- Transit + dig + turn time in ticks (move/turn = 10, 3x3 swing ~ 7, narrow cell ~ 4 swings).
-local function variantCost(segs, x, z, dir)
+-- slow = share of the ground that a fast tool would only cut lengthwise along these lanes (tools.lengthwise)
+local function variantCost(segs, x, z, dir, slow)
   local s1 = segs[1]
   local cost = (math.abs(s1.x1 - x) + math.abs(s1.z1 - z)) * 10
   if dir then local d = (s1.dir - dir) % 4; cost = cost + (d == 3 and 1 or d) * 10 end
   for i = 1, #segs do
-    cost = cost + segs[i].steps * (segs[i].wide and 17 or 38)
+    cost = cost + segs[i].steps * (segs[i].wide and 17 + 9 * slow or 38)
     if i > 1 then cost = cost + 20 end
   end
   return cost
 end
 
 -- `key` pins a variant (resume after reboot / COMPLEX map); otherwise the cheapest one from the pose is used.
-function M.planFromBounds(bounds, aoe, x, z, dir, key)
+-- bad = { x = 0..1 } or { z = 0..1 }: the axis to avoid, and how much
+function M.planFromBounds(bounds, aoe, x, z, dir, key, bad)
   local eff = (aoe == 3 and bounds.maxX - bounds.minX >= 2 and bounds.maxZ - bounds.minZ >= 2) and 3 or 1
   if not key then
     local best = math.huge
     for k = 1, 8 do
-      local c = variantCost(buildSerpentine(bounds, eff, k), x or 0, z or 0, dir)
+      local segs, _, axis = buildSerpentine(bounds, eff, k)
+      local c = variantCost(segs, x or 0, z or 0, dir, bad and bad[axis] or 0)
       if c < best then best, key = c, k end
     end
   end
@@ -196,10 +199,10 @@ end
 function M.isFlat(task) return task.mode ~= "quarry" and (task.height or 1) < 3 end
 function M.isPeeled(task) return M.isFlat(task) and task.vertical ~= "up" and (task.startY or 0) == 0 end
 
-function M.buildScanPlan(task, detectedAoe, x, z, dir, key)
+function M.buildScanPlan(task, detectedAoe, x, z, dir, key, bad)
   local aoe = M.resolveAoe(task, detectedAoe)
   if M.isFlat(task) and not M.isPeeled(task) then aoe = 1 end -- a 3x3 wall swing would cut floor/ceiling
-  return M.planFromBounds(M.computeBounds(task), aoe, x, z, dir, key)
+  return M.planFromBounds(M.computeBounds(task), aoe, x, z, dir, key, bad)
 end
 
 -- Has column (x, z) been dug in the current pass? (COMPLEX zone map)

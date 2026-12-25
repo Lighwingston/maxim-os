@@ -3,6 +3,9 @@
 -- Facts read from the mods' code (OpenComputers 1.8.10, CoFHCore 4.6.6):
 --   * a hammer/excavator always digs 3x3 when it suits the centre block. Shift does NOT help: the robot lets go of it
 --     before the block breaks. The only ways to take one single block are a 1x1 tool or the hammer on soft ground.
+--   * a fast tool (Efficiency) breaks soft blocks at once, inside the click. The robot's fake player still looks south
+--     then, whatever the robot faces: a swing to the east or west cuts lengthwise, 3 long, 3 high and only 1 wide. North,
+--     south, up and down are right, and so is every block that takes longer. See M.lengthwise().
 --   * a tool that does not suit the centre block takes only that one, ~8x slower; an excavator cannot break rock at all.
 --   * CoFH tools go by the block's material, which no component reports (harvestTool may be missing or wrong on mod
 --     blocks). The swing time gives it away; what was learned per block is kept on disk.
@@ -26,6 +29,8 @@ local currentName = ""
 local currentDamage = 0
 local currentMaxDamage = 0
 local currentUniversal = false
+local currentEff = 0        -- level of its Efficiency enchantment
+local used = 0              -- blocks dug since the durability of this tool was read
 local lastMissing = {}      -- kind -> true: no such tool on board (avoids rescanning the inventory every swing)
 local LEARN_PATH = "/maxim/digger_blocks.txt"
 local LEARN_HEAD = "#2\n"    -- files without it come from versions that learned wrong things: start over
@@ -35,6 +40,9 @@ local TRIAL_SEC = 300
 local minDur = 0.04         -- a tool with less durability left is worn out (cfg.minToolDurability)
 M.worn = nil                -- "soft" | "stone": this tool is on board but worn out (the digger goes home for a new one)
 local toolSlots = {}        -- slot -> { kind, aoe, name, label, damage, maxDamage }
+local once = {}             -- tool kind -> { breaks this hardness at once, needs longer for this one, the same by the time a swing took }
+M.swings = 0
+M.eastWest = nil            -- robot directions 0/2 (0) or 1/3 (1) are the world's east and west (nil = not known yet)
 
 local STONE_PATTERNS = {
   "hammer", "pickaxe", "drill", "bore", "mattock", "vajra", "paxel", "aiot"
@@ -221,9 +229,27 @@ local function matchAny(str, list)
   return false
 end
 
+-- Level of the Efficiency enchantment
+local function efficiency(stack)
+  for _, e in pairs(type(stack.enchantments) == "table" and stack.enchantments or {}) do
+    if type(e) == "table" and e.name == "enchantment.digging" then return tonumber(e.level) or 0 end
+  end
+  return 0
+end
+
+-- What to expect of a tool: speed = 5..13 of the material, + level^2 + 1; at once = speed of 30 x hardness. Swings correct it.
+local function expect(kind, eff)
+  local o = once[kind]
+  if o and o.eff == eff then return end
+  local plus = eff > 0 and eff * eff + 1 or 0
+  once[kind] = { (5 + plus) / 30, (13 + plus) / 30, nil, eff = eff }
+end
+
 local function setUniversal()
   local n = string.lower(currentName .. " " .. currentLabel)
   currentUniversal = currentType == "stone" and matchAny(n, UNIVERSAL_PATTERNS)
+  if not currentUniversal then expect(currentType, currentEff) -- (nobody knows how fast a drill is)
+  elseif not once.stone or once.stone.eff then once.stone = {} end
 end
 
 function M.classifyItem(stack)
@@ -260,10 +286,18 @@ end
 
 function M.getDurability()
   local ok, dur = pcall(robot.durability)
+  used = 0
   if ok and type(dur) == "number" then
+    currentDamage = math.floor((1 - dur) * currentMaxDamage + 0.5)
     return dur
   end
   return nil
+end
+
+-- Time to read the durability again? It takes a tick, and a block wears a tool down by one point at most.
+function M.checkDue()
+  local left = currentMaxDamage > 0 and currentMaxDamage * (1 - minDur) - currentDamage or 1000
+  return used >= math.max(60, math.min(1000, left / 2))
 end
 
 function M.hasToolEquipped()
@@ -304,6 +338,7 @@ function M.inspectEquipped()
         currentName = stack.name or ""
         currentDamage = stack.damage or 0
         currentMaxDamage = stack.maxDamage or 0
+        currentEff = efficiency(stack)
         setUniversal()
       end
     end
@@ -329,7 +364,9 @@ function M.scanInventory()
             label = stack.label or stack.name,
             damage = stack.damage or 0,
             maxDamage = stack.maxDamage or 0,
+            eff = efficiency(stack),
           }
+          if not once[kind] then expect(kind, toolSlots[slot].eff) end
         end
       end
     end
@@ -393,6 +430,7 @@ end
 
 -- Can one single block of this kind be taken? With a 1x1 tool (a pickaxe digs dirt too), or with the hammer on soft ground
 function M.canSingle(kind)
+  if M.atOnce(kind) then return true end
   if kind ~= "soft" and kind ~= "stone" or M.hasKind(kind, minDur, 1) or M.hasKind("stone", minDur, 1) then return true end
   return kind == "soft" and not currentUniversal and M.hasKind("stone", minDur)
 end
@@ -427,29 +465,20 @@ function M.equipKind(targetKind, minDurability, preferAoe, forceSwap)
     end
   end
 
-  local okDur, prevDur, why = pcall(robot.durability)
-  if not okDur or type(prevDur) ~= "number" then prevDur = nil end
-  local hadEquipped = prevDur ~= nil or not (why and tostring(why):find("no tool", 1, true))
-  local prevInfo = nil
-  if hadEquipped then
-    local estDmg = currentDamage
-    if prevDur and currentMaxDamage and currentMaxDamage > 0 then
-      estDmg = math.floor((1.0 - prevDur) * currentMaxDamage + 0.5)
-    end
-    prevInfo = {
-      kind = currentType,
-      aoe = currentAoe,
-      name = currentName,
-      label = currentLabel,
-      damage = estDmg,
-      maxDamage = currentMaxDamage,
-    }
-  end
-
-  local prevSlot = robot.select()
+  -- Two calls = two ticks per change: what the other tool looks like is known (checkDue), and it does not matter which
+  -- slot stays selected. (An empty hand leaves an empty slot, and findToolSlot() looks for that.)
+  local prevInfo = {
+    kind = currentType,
+    aoe = currentAoe,
+    name = currentName,
+    label = currentLabel,
+    damage = currentDamage,
+    maxDamage = currentMaxDamage,
+    eff = currentEff,
+    used = used,
+  }
   robot.select(slot)
   local ok, swapped = pcall(ic.equip)
-  robot.select(prevSlot)
 
   if ok and swapped then
     currentType = info.kind
@@ -458,6 +487,7 @@ function M.equipKind(targetKind, minDurability, preferAoe, forceSwap)
     currentName = info.name or ""
     currentDamage = info.damage or 0
     currentMaxDamage = info.maxDamage or 0
+    used, currentEff = info.used or 0, info.eff or 0
     setUniversal()
     toolSlots[slot] = prevInfo
     return true
@@ -527,6 +557,60 @@ local SWING = { [sides.front] = robot.swing, [sides.up] = robot.swingUp, [sides.
 M.onLearn = nil -- function(info, kind): a mod block turned out to need another tool
 function M.setMinDurability(d) minDur = d or minDur end
 
+-- Does a 3x3 swing at the front in direction d cut lengthwise instead of across? h = hardness of the middle block (the
+-- scanner is off by up to 0.07), unsure = its kind is not certain.
+-- true | false | nil = cannot tell yet: the next swing of that sort shows it (learnCut)
+function M.lengthwise(d, kind, h, unsure)
+  if M.eastWest and d % 2 ~= M.eastWest or h and h > 10 then return false end
+  if unsure then
+    local a, b = M.lengthwise(d, "soft", h or 0.4), M.lengthwise(d, "stone", h or 0.4)
+    if a == b and (h or a == false) then return a end
+    return nil
+  end
+  local o = once[currentUniversal and "stone" or kind]
+  h = h or kind == "soft" and 0.6 or 1.5
+  local lo, hi = o and o[1], o and math.min(o[2] or 99, o[3] or 99)
+  if hi == 99 or lo and hi and hi <= lo then hi = nil end
+  local off = lo and hi and math.min(0.1, (hi - lo) / 2) or 0.1
+  if hi and h >= hi - off then return false end
+  if lo and h <= lo + off then return M.eastWest and true or nil end
+  return nil
+end
+
+-- Does the tool for this kind break such a block at once? true | false | nil = not known yet
+function M.atOnce(kind, h)
+  local o = once[currentUniversal and "stone" or kind]
+  h = h or kind == "soft" and 0.6 or 1.5
+  if o and h >= math.min(o[2] or 99, o[3] or 99) then return false end
+  return o and o[1] and h <= o[1] + 0.05 or nil
+end
+
+-- What a swing in direction d has shown: long = it cut lengthwise. The number of items may be right by chance, so three
+-- swings in a row have to say the same before anything changes.
+function M.learnCut(d, kind, h, long)
+  kind = currentUniversal and "stone" or kind
+  h = h or kind == "soft" and 0.6 or 1.5
+  if long and M.eastWest and M.eastWest ~= d % 2 then return end
+  local o = once[kind] or {}
+  once[kind] = o
+  local v = o.votes or 0 -- > 0: this many swings said lengthwise, < 0: across; o.at = the hardness they were about
+  if M.lengthwise(d, kind, h) == long then -- as expected. Is it a contradiction to those votes?
+    if v > 0 and not long and h <= o.at or v < 0 and long and h >= o.at then o.votes = 0 end
+    return
+  end
+  if long and v <= 0 or not long and v >= 0 then v, o.at = 0, h end
+  v, o.at = v + (long and 1 or -1), long and math.max(o.at, h) or math.min(o.at, h)
+  o.votes = v
+  if math.abs(v) < 3 then return end
+  o.votes = 0
+  if long then
+    M.eastWest, o[1], o[2], o[3] = d % 2, math.max(o[1] or 0, h), o[2] and o[2] > h and o[2] or nil, o[3] and o[3] > h and o[3] or nil
+  elseif M.eastWest == d % 2 then
+    o[2] = math.min(o[2] or h, h)
+    if o[1] and o[1] >= h then o[1] = nil end
+  elseif not M.eastWest and o[1] and h <= o[1] then M.eastWest = (d + 1) % 2 end
+end
+
 -- One swing. h = hardness the scanner saw there (nil = unknown: use the tool in the hand), sure = its kind is certain.
 -- single = take only this one block. Returns
 --   "dug", items, suited (false = wrong tool: only the centre broke; nil = cannot tell), hardness | "air" | "entity"
@@ -546,20 +630,31 @@ function M.strike(side, h, sure, single)
       h = info.hardness
     end
   elseif h then kind = M.kindOf(h, 0.05) end
+  local shift = nil
   if single and (kind == "soft" or kind == "stone" or not kind) then -- (not kind: no scanner)
-    if kind and M.hasKind(kind, minDur, 1) then M.equipKind(kind, minDur, 1)
+    if kind and M.atOnce(kind, h) and M.equipKind(kind, minDur) then shift = true -- broken before the robot lets go of Shift
+    elseif kind and M.hasKind(kind, minDur, 1) then M.equipKind(kind, minDur, 1)
     elseif M.hasKind("stone", minDur, 1) then M.equipKind("stone", minDur, 1)
     elseif kind ~= "soft" or not M.equipKind("stone", minDur) or currentUniversal then return "edge", kind end -- (hammer on dirt: one block)
   elseif kind then M.prepare(kind, minDur) end
 
   for attempt = 1, 3 do
     local n0, t0 = M.items(), computer.uptime()
-    local ok, what = SWING[side]()
+    local ok, what = SWING[side](nil, shift)
     if ok then
       if what == "entity" then os.sleep(0.2); return "entity" end
       local dt, got, suited = computer.uptime() - t0, M.items() - n0, nil
+      M.slow = dt >= 0.24 -- certainly not broken at once
+      used, M.swings = used + math.max(1, got), M.swings + 1
       if h and (kind == "soft" or kind == "stone") then suited = M.judge({ hardness = h }, dt) end
       if got >= 5 and currentAoe == 3 then suited = true end
+      if M.slow and suited then -- the time tells how fast the tool is, and so what it breaks at once
+        local c, h = currentUniversal and "stone" or currentType, h or currentType == "soft" and 0.6 or 2
+        once[c] = once[c] or {}
+        once[c][3] = h / math.max(1, math.floor(dt * 20 + 0.5) - 3)
+        if once[c][1] and once[c][1] >= h then once[c][1] = nil end
+      end
+      if shift and got > 1 and currentAoe == 3 and once[kind] then once[kind][1] = nil end -- not at once after all
       if single then suited = nil
       elseif info and suited == false then
         local k = M.learnMiss(info)

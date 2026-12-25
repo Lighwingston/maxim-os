@@ -1,6 +1,9 @@
--- MAXIM-ELECTRONICS // Loot Filter v1.0
--- A robot cannot choose what it picks up: every swing collects all drops. So junk is thrown out again in the pit,
--- a whole stack per call (0.5 s), and only when slots run short - far cheaper than carrying it home.
+-- MAXIM-ELECTRONICS // Loot Filter v2.0
+-- A robot cannot choose what it picks up: every swing collects all drops. So junk is thrown out again in the pit when the
+-- robot is really full, everything in one go (0.5 s per stack) - far cheaper than carrying it home.
+-- On some servers things on the ground join new drops and come back that way. A full stack cannot join anything, so full
+-- stacks go first and halves stay on board until they are full too. If junk comes back all the same, it is taken to the
+-- dock and thrown there, and if the server does not let a robot throw things at all, it goes into the chest: M.mode.
 -- Useful = ores, gems, dusts, crystals...; junk = stone, dirt, sand...; anything unknown is KEPT and logged once.
 
 local robot = require("robot")
@@ -86,33 +89,70 @@ end
 -- After placing a block from this slot: is it empty (or was it not what it seemed), look again before the next use.
 function M.used(slot, ok) if not ok or robot.count(slot) == 0 then verdicts[slot] = nil end end
 
--- Throw junk out. all = false: full stacks only (most room per 0.5 s). One stack of filler blocks per kind stays on
--- board. Returns the number of stacks thrown.
-function M.dropJunk(all)
-  if not component.isAvailable("inventory_controller") then return 0 end
+-- Throw junk out, the biggest stacks first: all full ones, then halves until `room` slots are free (nil = everything).
+-- One stack of filler blocks per kind stays on board. Returns the number of stacks thrown.
+local function throw(room, fn)
   local ic = component.inventory_controller
-  local dropped, prev, keep, most = 0, nil, {}, {}
-  for slot = 1, invSize do -- the biggest filler stacks stay
+  local list, keep, most, free = {}, {}, {}, 0
+  for slot = 1, invSize do
     local n = robot.count(slot)
-    if n == 0 then verdicts[slot] = nil
-    elseif not tools.isProtectedSlot(slot) then
+    if n == 0 then verdicts[slot] = nil; free = free + 1
+    elseif not tools.isProtectedSlot(slot) and isJunk(slot, ic) then
       local f = FILLER[isJunk(slot, ic)]
       if f and n > (most[f[1]] or 0) then keep[f[1]], most[f[1]] = slot, n end
+      list[#list + 1] = { slot, n }
     end
   end
-  M.kept = {}
-  for _, slot in pairs(keep) do M.kept[slot] = true end
-  for slot = 1, invSize do
-    if not M.kept[slot] and robot.count(slot) > 0 and not tools.isProtectedSlot(slot) then
-      if isJunk(slot, ic) and (all or robot.space(slot) == 0) then
-        prev = prev or robot.select()
-        robot.select(slot)
-        if robot.dropDown() then dropped = dropped + 1; verdicts[slot] = nil end
+  table.sort(list, function(a, b) return a[2] > b[2] end)
+  local before, dropped = tools.items(), 0
+  for i = 1, #list do
+    local slot = list[i][1]
+    if slot ~= keep.stone and slot ~= keep.soft and (not room or free < room or robot.space(slot) == 0) then
+      robot.select(slot)
+      if fn() then
+        dropped, free = dropped + 1, free + 1
+        verdicts[slot] = nil
+        if dropped == 1 and tools.items() >= before then M.mode = "chest"; verdicts = {}; return 0 end -- it was given back
       end
     end
   end
-  if prev then robot.select(prev) end
   return dropped
+end
+
+M.mode = "pit" -- where the junk goes: "pit" | "dock" | "chest"
+local last, back = nil, 0 -- junk on board after the last time and the swings until then; how often it came back
+
+local function junkItems()
+  local n = 0
+  for slot in pairs(M.junk()) do n = n + robot.count(slot) end
+  return n
+end
+
+-- The robot is full: throw junk out here. swings = how many the robot has made so far
+function M.makeRoom(swings)
+  if M.mode ~= "pit" or not component.isAvailable("inventory_controller") then return end
+  local have = junkItems()
+  if last then -- full again after a few swings, with far more junk than they can bring in: it came back
+    local n = swings - last[2]
+    back = n < 12 and have - last[1] > n * 9 + 64 and back + 1 or 0
+    if back >= 2 then M.mode = "dock"; return end
+  end
+  throw(math.max(6, math.floor(invSize / 3)), robot.dropDown)
+  last = { junkItems(), swings }
+end
+
+-- Everything out: at the end of a job, or at the dock (fn = robot.drop, away from the pit)
+function M.dropAll(fn)
+  if M.mode == "chest" or not component.isAvailable("inventory_controller") then return 0 end
+  last = nil
+  return throw(nil, fn or robot.dropDown)
+end
+
+-- The same to the front. false = there is a wall
+function M.dropAhead()
+  if robot.detect() then return false end
+  M.dropAll(robot.drop)
+  return true
 end
 
 -- All slots with junk. What was dug on the way home stays on board and is thrown out in the pit, not into the chest.
@@ -124,7 +164,6 @@ function M.junk()
   return out
 end
 
-M.kept = {} -- slots with filler blocks that stay on board
-function M.reset() verdicts, M.kept = {}, {} end
+function M.reset() verdicts, last = {}, nil end
 
 return M

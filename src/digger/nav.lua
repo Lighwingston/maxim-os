@@ -197,9 +197,12 @@ local function dig(side, x, y, z)
   local b, h, r, got = zone.b, geo and 1 or nil, nil, nil -- (h = have it identified: the right tool from the first swing on)
   local alongX = side == sides.front and M.dir % 2 == 0
   local alongZ = side == sides.front and not alongX
-  if not alongX and (x <= b.minX or x >= b.maxX) or not alongZ and (z <= b.minZ or z >= b.maxZ) or side == sides.front and (y <= zone.low or y >= zone.yMax) then
+  local rimX, rimZ = x <= b.minX or x >= b.maxX, z <= b.minZ or z >= b.maxZ
+  local out = not alongX and rimX or not alongZ and rimZ or side == sides.front and (y <= zone.low or y >= zone.yMax)
+  local long = (alongX and rimX or alongZ and rimZ) and tools.lengthwise(M.dir, nil, nil, true) ~= false -- (a fast tool cuts soft blocks lengthwise)
+  if out or long then
     r, got = tools.strike(side, h, false, true) -- at the rim of the task a 3x3 swing would reach out of it: just this block
-    if r == "edge" and M.strict then return r end
+    if r == "edge" and M.strict and (out or tools.lengthwise(M.dir, got) ~= false) then return r end
   end
   if not r or r == "edge" then r, got = tools.strike(side, h, false) end -- (no tool for that: getting through comes first)
   if r == "dug" then
@@ -425,6 +428,7 @@ end
 -- drop back to the last grip, walk along the edge and try the next column.
 -- Every try costs energy: stop looking while there is still enough for the safe way (dock column, pillar of filler).
 local function climb(ty, b)
+  local tried = nil
   for _ = 1, 40 do
     local need, slack = M.returnEnergyNeeded()
     if (computer.energy() or 0) < need - M.reserve - slack * 0.6 then return false end
@@ -432,10 +436,18 @@ local function climb(ty, b)
     local ok, err = M.moveToY(ty)
     M.strict = false
     if ok then return true end
+    if err == "edge" and tried ~= M.pos.y and b.maxX - b.minX > 1 and b.maxZ - b.minZ > 1 then -- something is left up there: a 3x3 swing from one block further in takes it
+      local x, z = M.pos.x, M.pos.z
+      tried = M.pos.y
+      if M.moveToXZ(math.max(b.minX + 1, math.min(b.maxX - 1, x)), math.max(b.minZ + 1, math.min(b.maxZ - 1, z))) then tools.strike(sides.up, geo and 1 or nil) end
+      if not M.moveToXZ(x, z) then return false end
+      goto again
+    end
     if err ~= "hover_limit" and err ~= "edge" or not step(sides.down) then return false end
     local x, z = M.pos.x, M.pos.z
     M.face(z == b.minZ and x < b.maxX and 0 or x == b.maxX and z < b.maxZ and 1 or z == b.maxZ and x > b.minX and 2 or 3)
     if not step(sides.front) then return false end
+    ::again::
   end
   return false
 end
@@ -451,36 +463,6 @@ local function pillar(ty)
     if not step(sides.up) then return false end
     if M.pos.y < ty and not placeFiller() then return false end
   end
-  return true
-end
-
--- Go to the dock. Returns true ONLY when really at (0, 0, 0).
-local function walkHome(plan, ctx)
-  local b = plan and plan.bounds or nil
-  local first = crossAxis(plan) -- finished lanes lie sideways of the current one, so go across first
-  if M.pos.y ~= 0 and b then
-    if ctx.vertical == "up" then
-      -- crawl under the uncut ceiling when high up (wall/ceiling contact), else use the finished layer below
-      local lvl = (ctx.passIdx > 1 and M.pos.y <= 8) and M.pos.y - 3 or M.pos.y
-      if M.pos.y > 8 and zone then lvl = zone.yMax end
-      M.moveToY(math.max(0, lvl))
-      reach(0, 0, first)
-    else
-      local top = math.min(-1, ctx.startY - 1)
-      if ctx.passIdx > 1 then M.moveToY(math.min(top, M.pos.y + 3)) end -- finished layer above: free way
-      local sx, sz = shaftXZ(b)
-      reach(sx, sz, first)
-      if not climb(top, b) then pillar(top) end -- then along the wall / under the ceiling to the dock column
-      local mx, mz = M.shaftMid(b)
-      if ctx.startY < 0 and mx == 0 and mz == 0 and not cfg.hasHoverUpgrade and M.moveToXZ(1, 0, first) then M.moveToY(0) end -- up at the shaft's wall
-    end
-  end
-  if M.pos.x ~= 0 or M.pos.z ~= 0 then reach(0, 0, first, b and ctx.vertical ~= "up" and ctx.startY == 0 and M.pos.y == -1) end
-  if M.pos.x == 0 and M.pos.z == 0 then
-    if mayBridge then pillar(0) else M.moveToY(0) end
-  end
-  if not M.atHome() then return false end
-  M.face(0)
   return true
 end
 
@@ -509,6 +491,40 @@ local function backtrack(least)
     if least <= 0 and dy ~= -1 and step(sides.up) then return true end
   end
   return false
+end
+
+-- Go to the dock. Returns true ONLY when really at (0, 0, 0).
+local function walkHome(plan, ctx)
+  local b = plan and plan.bounds or nil
+  local first = crossAxis(plan) -- finished lanes lie sideways of the current one, so go across first
+  if M.pos.y ~= 0 and b then
+    if ctx.vertical == "up" then
+      -- crawl under the uncut ceiling when high up (wall/ceiling contact), else use the finished layer below
+      local lvl = (ctx.passIdx > 1 and M.pos.y <= 8) and M.pos.y - 3 or M.pos.y
+      if M.pos.y > 8 and zone then lvl = zone.yMax end
+      M.moveToY(math.max(0, lvl))
+      reach(0, 0, first)
+    else
+      local top = math.min(-1, ctx.startY - 1)
+      local y = ctx.passIdx > 1 and math.min(top, M.pos.y + 3) or M.pos.y -- finished layer above: free way
+      for i = 1, 4 do -- (under a bump of bedrock: back to where it can rise)
+        local ok, err = M.moveToY(y)
+        if ok or err ~= "bedrock" and err ~= "hard" or not backtrack(i * i - i) then break end
+      end
+      local sx, sz = shaftXZ(b)
+      reach(sx, sz, first)
+      if not climb(top, b) then pillar(top) end -- then along the wall / under the ceiling to the dock column
+      local mx, mz = M.shaftMid(b)
+      if ctx.startY < 0 and mx == 0 and mz == 0 and not cfg.hasHoverUpgrade and M.moveToXZ(1, 0, first) then M.moveToY(0) end -- up at the shaft's wall
+    end
+  end
+  if M.pos.x ~= 0 or M.pos.z ~= 0 then reach(0, 0, first, b and ctx.vertical ~= "up" and ctx.startY == 0 and M.pos.y == -1) end
+  if M.pos.x == 0 and M.pos.z == 0 then
+    if mayBridge then pillar(0) else M.moveToY(0) end
+  end
+  if not M.atHome() then return false end
+  M.face(0)
+  return true
 end
 
 function M.returnHome(plan, ctx)

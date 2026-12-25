@@ -244,12 +244,26 @@ local function chargeTrip()
   return ui.batteryPct() < cfg.fullEnergyPct and chargeTrip() or "ok"
 end
 
-local function junkSlots(task) return task.trashJunk and loot.junk() or {} end
+-- Junk does not go into the chest: it stays on board until the robot is full (loot.lua)
+local function junkSlots(task) return task.trashJunk and loot.mode ~= "chest" and loot.junk() or {} end
+
+-- Junk that comes back in the pit is thrown at the dock, to a side where nothing is dug
+local function junkAtDock(task)
+  if not task.trashJunk or loot.mode ~= "dock" then return end
+  local b, chest = tasks.computeBounds(task), ({ front = 0, right = 1, back = 2, left = 3 })[cfg.chestSide or "back"]
+  for d = 0, 3 do
+    if d ~= chest and not tasks.inBoundsXZ(b, d == 0 and 1 or d == 2 and -1 or 0, d == 1 and 1 or d == 3 and -1 or 0) then
+      nav.face(d)
+      if loot.dropAhead() then nav.face(0); return end
+    end
+  end
+  nav.face(0)
+  loot.mode = "chest" -- walls all around
+end
 local function countOf(set) local n = 0; for _ in pairs(set) do n = n + 1 end return n end
 
 -- Home, empty the inventory, charge, check the tools. Ends at the dock: the miner picks the nearest work from there.
 local function performHomeService(task, plan, passInfo, reason)
-  if task.trashJunk then loot.dropJunk(true) end -- the chest gets useful items only
   addLog("Home: " .. reason)
   drawTelemetry(task, plan, passInfo, "TO HOME")
   if reason == "Low battery" then
@@ -264,6 +278,7 @@ local function performHomeService(task, plan, passInfo, reason)
   job.trips = job.trips + 1; saveCheckpoint()
 
   drawTelemetry(task, plan, passInfo, "DUMPING")
+  junkAtDock(task)
   local junk = junkSlots(task)
   local dumped, dumpSt = nav.dumpToChest(junk)
   while dumpSt == "no_chest" and nav.usedSlots() > tools.slotCount() + countOf(junk) do
@@ -358,7 +373,7 @@ local function runTask(task)
   local isQuarry, up = task.mode == "quarry", task.vertical == "up"
   local ctx = navCtx(task)
   local plan, passInfo = nil, nil
-  local lastDraw, lastDurDug, stepCnt = 0, nav.blocksDug, 0
+  local lastDraw, stepCnt = 0, 0
 
   -- "moved" = everything is fine, but the robot is at the dock now
   local function service(reason)
@@ -371,16 +386,17 @@ local function runTask(task)
   -- Inventory / battery / tool check: "ok" or a stop code
   -- tx, ty, tz: where the robot wants to go next, so it leaves early enough for the way home from there
   local function checkService(tx, ty, tz)
-    local free = nav.freeSlots()
-    if task.trashJunk and free <= math.max(3, cfg.minFreeSlots) then
-      if loot.dropJunk(false) < 4 then loot.dropJunk(true) end -- full stacks first: most room per throw
+    local free, full = nav.freeSlots(), math.max(3, cfg.minFreeSlots) -- (three kinds of ore in one swing need three slots)
+    if task.trashJunk and free <= full then
+      local mode = loot.mode
+      loot.makeRoom(tools.swings)
+      if loot.mode ~= mode then addLog(loot.mode == "dock" and "Junk comes back: to the dock" or "Junk cannot be thrown: to the chest") end
       free = nav.freeSlots()
     end
     if nav.needsLowEnergyReturn(tx, ty, tz) then return service("Low battery") end
-    if free <= math.max(3, cfg.minFreeSlots) then return service("Inventory full") end
+    if free <= full then return service("Inventory full") end
     if tools.worn then return service("Tool low") end
-    if nav.blocksDug - lastDurDug >= 90 then
-      lastDurDug = nav.blocksDug
+    if tools.checkDue() then
       if not tools.ensureHealthy(cfg.minToolDurability, plan.aoe) then return service("Tool low") end
     end
     return "ok"
@@ -390,7 +406,7 @@ local function runTask(task)
   local function housekeeping(tx, ty, tz)
     stepCnt = stepCnt + 1
     job.laneIdx, job.stepIdx = miner.lane, miner.done
-    if stepCnt % 8 == 0 then saveCheckpoint() end
+    if stepCnt % 16 == 0 then saveCheckpoint() end
     local now = computer.uptime()
     if now - lastDraw >= 5 then drawTelemetry(task, plan, passInfo, miner.state); lastDraw = now end
     if stepCnt % 3 == 0 then
@@ -432,10 +448,14 @@ local function runTask(task)
   miner.init(tools, nav, loot, housekeeping, addLog)
 
   -- Less than 3 blocks wide or high: hammer and excavator would cut into what stands around. Ask before doing that.
-  local size = tasks.computeBounds(task)
-  local narrow = size.maxX - size.minX < 2 or size.maxZ - size.minZ < 2 or tasks.isFlat(task) and not tasks.isPeeled(task) or tasks.resolveAoe(task, det) == 1
-  if narrow and not tools.canSingle("stone") and task.wider == nil then
-    if alarmModal("NO 1x1 PICKAXE", { "This area needs a normal pickaxe: 3x3 tools reach out of it.", "Put one into the robot, or let it dig wider." }, { "ABORT", "DIG WIDER" }, 60) == 1 then
+  local size, flat = tasks.computeBounds(task), tasks.isFlat(task) and not tasks.isPeeled(task)
+  while not tools.hasToolEquipped() and tools.slotCount() == 0 do
+    if alarmModal("NO TOOL", { "There is no hammer, pickaxe or shovel in the robot.", "Put one in, then press RETRY." }, { "RETRY", "ABORT" }) == 2 then return "aborted" end
+    tools.inspectEquipped(); tools.scanInventory(); det = tools.getMaxAoe()
+  end
+  if (math.min(size.width, size.length) < 3 or flat or tasks.resolveAoe(task, det) == 1) and not tools.canSingle("stone") and task.wider == nil then
+    local why = (size.width < 3 or size.length < 3) and string.format("The area is only %d x %d.", size.width, size.length) or flat and "The room is only " .. (task.height or 1) .. " high." or "Tool AoE is set to 1x1."
+    if alarmModal("NO 1x1 PICKAXE", { why .. " A 3x3 tool reaches out of it.", "Put a normal pickaxe in, or dig wider." }, { "ABORT", "DIG WIDER" }, 60) == 1 then
       tools.scanInventory()
       if not tools.canSingle("stone") then return "aborted" end
     else task.wider = true end
@@ -444,7 +464,9 @@ local function runTask(task)
 
   while true do
     miner.survey(task, det)
-    plan = tasks.buildScanPlan(task, det, nav.pos.x, nav.pos.z, nav.dir, job.laneIdx > 0 and job.planKey or nil)
+    if nav.compassYaw() then tools.eastWest = nav.compassYaw() % 2 end
+    local bad = tools.eastWest and { [tools.eastWest == 0 and "x" or "z"] = miner.quick } -- fast tools dig best to the north and south
+    plan = tasks.buildScanPlan(task, det, nav.pos.x, nav.pos.z, nav.dir, job.laneIdx > 0 and job.planKey or nil, bad)
     job.planKey = plan.key
     passInfo = tasks.planPass(task, job.passIdx, plan.aoe)
     curPlan, curPassInfo = plan, passInfo
@@ -493,6 +515,7 @@ end
 local function runQueue(isFresh)
   if #job.queue == 0 then return end
   if isFresh then for _, t in ipairs(job.queue) do t.shift = nil end end -- new place, new ground
+  tools.inspectEquipped(); tools.scanInventory() -- they may have been put in after the start
   if isFresh then nav.setPose(0, 0, 0, 0); job.atHome = true; charger.prepare(job, isFresh == "local") end
   nav.moveCost = job.moveCost or nav.moveCost
   nav.thrift, lastDug = 1, nil
@@ -540,11 +563,11 @@ local function runQueue(isFresh)
   end
 
   local lastTask = job.queue[#job.queue]
-  if lastTask.trashJunk then loot.dropJunk(true) end
+  if lastTask.trashJunk and loot.mode == "pit" then loot.dropAll() end
   job.passIdx = math.max(2, job.passIdx)
   local home = goHome(lastTask, curPlan or tasks.buildScanPlan(lastTask, tools.getMaxAoe()))
   nav.releaseRadar()
-  if home then nav.dumpToChest(junkSlots(lastTask)); loot.reset(); clearCheckpoint() end
+  if home then junkAtDock(lastTask); nav.dumpToChest(junkSlots(lastTask)); loot.reset(); clearCheckpoint() end
   curPlan, curPassInfo = nil, nil; sendTelem("COMPLETE", true); sound.complete()
   ui.modal("TASKS COMPLETE", { "Cleared: " .. nav.blocksDug, "Trips: " .. job.trips }, { "OK" }, 6)
   sendTelem("IDLE", true)
